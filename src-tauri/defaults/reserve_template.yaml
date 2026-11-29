@@ -1,11 +1,27 @@
-# Шаблон запасного канала DPI GUI (PRP 18.11.26 «Вкладка Канал»).
+# Шаблон запасного канала DPI GUI (v2 — PMASQUE, 28.11.26).
 # ПУБЛИЧНЫЙ файл: едет в бандле всем юзерам, СЕКРЕТОВ НЕ СОДЕРЖИТ —
-# плейсхолдеры __...__ подставляются из wg_creds.json (импорт WG .conf юзера).
-# Механика валидирована стендом wg_test 18.11.26: fallback-группа TR (пул нод)
-# + Proton WireGuard outbound через dialer-proxy; выход NL.
-# WG-эксперимент 18.11.26: Proton WireGuard outbound через dialer-proxy.
-# Цель: доказать/опровергнуть замену openvpn+gost+маршрутов одним процессом mihomo.
-# Порты 7899/9099 — изолированные, боевой 7897 и оракул 7898 не задеваются.
+# плейсхолдеры __...__ подставляются из wg_creds.json (импорт WG .conf юзера)
+# и warp_account.json (учётка MASQUE — только из AppData).
+#
+# ИСТОРИЯ / ПОЧЕМУ ПЕРЕПИСАН:
+#  v1 — Proton WireGuard через `dialer-proxy: TR` (пул паблик-нод igareck).
+#       28.11 живой стенд доказал тупик: ноды выбираются health-check'ом, но
+#       WG-handshake уходит в никуда (`dial tcp 10.2.0.2->142.251.x: context
+#       deadline exceeded`) — паблик-ноды не релеят UDP WireGuard.
+#  v2 (этот) — WARP MASQUE (CONNECT-IP h2, TCP:443) ПРЯМО, без такси, и
+#       Proton WireGuard через `dialer-proxy: WARP-MASQUE`. Замер 28.11.26:
+#       после ~10с прогрева loc=NL, colo=AMS, yt 204, googlevideo 204,
+#       aistudio 302, openrouter GET 200 + POST 401, firefly 200,
+#       скорость Hetzner 1.9 МБ/с. БЕЗ единой паблик-ноды.
+#
+# Нюансы (не убирать):
+#  - НЕ добавлять tls:true — у masque TLS встроен (mihomo#3366);
+#  - sni consumer-masque... — SNI CONNECT-запроса;
+#  - НЕ добавлять remote-dns-resolve/dns ВНУТРЬ wireguard-outbound
+#    (проверено check_awg_text, ломает WG-хендшейк);
+#  - MTU 1280 — обязателен: 1420 роняет большие TLS-пакеты;
+#  - MASQUE здесь — ТОЛЬКО транспорт для Proton WG; loc/colo CF-ноды не
+#    определяет выход: геолокацию задаёт Proton-выход (NL).
 mixed-port: 7897
 allow-lan: false
 mode: rule
@@ -19,17 +35,18 @@ dns:
   default-nameserver: [1.1.1.1, 8.8.8.8]
   nameserver: [https://dns.google/dns-query, https://1.1.1.1/dns-query]
 
-proxy-providers:
-  igareck-vless:
-    type: file
-    path: "./providers/igareck_vless.yaml"
-    health-check: {enable: true, url: "https://www.youtube.com/generate_204", expected-status: 204, interval: 600, timeout: 4000, lazy: true}
-  igareck-ss:
-    type: file
-    path: "./providers/igareck_ss.yaml"
-    health-check: {enable: true, url: "https://www.youtube.com/generate_204", expected-status: 204, interval: 600, timeout: 4000, lazy: true}
-
 proxies:
+  - name: "WARP-MASQUE"
+    type: masque
+    server: __WARP_MASQUE_SERVER__
+    port: 443
+    private-key: "__WARP_MASQUE_PRIVATE_KEY__"
+    public-key: __WARP_MASQUE_PUBLIC_KEY__
+    ip: __WARP_MASQUE_IP__
+    network: h2
+    sni: consumer-masque.cloudflareclient.com
+    remote-dns-resolve: true
+    dns: [1.1.1.1, 8.8.8.8]
   - name: "PROTON-WG"
     type: wireguard
     server: __SERVER__
@@ -39,16 +56,18 @@ proxies:
     ip: __ADDRESS__
     allowed-ips: ["0.0.0.0/0"]
     udp: true
-    # MTU 1280 — обязателен для WG поверх TCP-нод-такси: 1420 роняет большие
-    # TLS-пакеты (хендшейки) при живых мелких 204-пробах. Проверено живьём 20.11.26.
     mtu: 1280
-    dialer-proxy: "TR"
+    dialer-proxy: "WARP-MASQUE"
     persistent-keepalive: __KEEPALIVE__
 
 proxy-groups:
-  - name: "TR"
-    type: select
-    use: [igareck-vless, igareck-ss]
+  - name: "PMASQUE"
+    type: fallback
+    url: "https://redirector.googlevideo.com/generate_204"
+    expected-status: 204
+    interval: 120
+    max-failed-times: 2
+    proxies: ["PROTON-WG"]
 
 rules:
   - MATCH,PROTON-WG

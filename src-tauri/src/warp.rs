@@ -24,6 +24,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::engine::Engine as _;
@@ -467,9 +468,124 @@ pub fn parse_trace(text: &str) -> Result<(String, String), String> {
 
 // ---------- Генерация warp_profile.yaml ----------
 
+/// Сколько нод такси материализуется в конфиг (явные TAXI-N + WARP-N).
+/// Замер 28.11.26: 240 нод в fallback тоже сходятся к живой (US/ORD), но
+/// отбор занимает минуты. Top-16 по TCP-латентности даёт холодный старт 14с
+/// (SLA §9 ≤15с) и полный рабочий набор (yt 200, googlevideo 204, openrouter
+/// 200, firefly 200, 1.3 МБ/с).
+const WARP_TAXI_POOL: usize = 16;
+/// Таймаут одной TCP-пробы при отборе пула.
+const TAXI_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
+
+/// Отбор N живейших нод пула по TCP-латентности (параллельно). Это НЕ
+/// health-вердикт (MASQUE-проходимость проверяет fallback группы уже внутри
+/// mihomo), а отсев мёртвых TCP — иначе fallback тратит минуты на 240 нод.
+fn pick_taxi_nodes(n: usize) -> Vec<serde_yaml::Value> {
+    use std::sync::mpsc;
+    let mut all: Vec<serde_yaml::Value> = Vec::new();
+    for f in ["igareck_vless.yaml", "igareck_ss.yaml"] {
+        let path = crate::proxy_core::proxy_dir().join("providers").join(f);
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) else { continue };
+        if let Some(list) = doc.get("proxies").and_then(|p| p.as_sequence()) {
+            all.extend(list.iter().cloned());
+        }
+    }
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let (tx, rx) = mpsc::channel();
+    let total = all.len();
+    for (idx, node) in all.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let server = node.get("server").and_then(|s| s.as_str()).unwrap_or("");
+            let port = node.get("port").and_then(|p| p.as_u64()).unwrap_or(0);
+            if server.is_empty() || port == 0 || port > 65535 {
+                return;
+            }
+            let Ok(addr) = format!("{}:{}", server, port).parse() else { return };
+            let t0 = std::time::Instant::now();
+            if std::net::TcpStream::connect_timeout(&addr, TAXI_PROBE_TIMEOUT).is_ok() {
+                let _ = tx.send((t0.elapsed(), idx, node));
+            }
+        });
+    }
+    drop(tx);
+    let mut alive: Vec<(Duration, usize, serde_yaml::Value)> = rx.into_iter().collect();
+    log::info!("[WARP] TCP-проба пула: {}/{} нод живы, беру top-{}", alive.len(), total, n);
+    alive.sort_by_key(|(lat, _, _)| *lat);
+    // Один и тот же IP/хост часто встречается в пуле по несколько раз (дубли
+    // VLESS/SS с разными UUID) — если взять top-N как есть, 16 «независимых»
+    // туннелей окажутся 4 физическими нодами, и fallback некуда переключаться
+    // (провал 28.11.26: WARP 502 на всех 16). Оставляем по одному representative
+    // на уникальный server:port, сохраняя порядок по latency.
+    let mut seen = std::collections::HashSet::new();
+    alive.retain(|(_, _, node)| {
+        let key = format!(
+            "{}:{}",
+            node.get("server").and_then(|v| v.as_str()).unwrap_or(""),
+            node.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
+        );
+        seen.insert(key)
+    });
+    alive.into_iter().take(n).map(|(_, _, node)| node).collect()
+}
+
+/// Материализация пула: явные `TAXI-N` (ноды как есть) + `WARP-N` (masque h2
+/// поверх TAXI-N через dialer-proxy).
+///
+/// ПОЧЕМУ ТАК (замер 28.11.26, живой стенд): mihomo НЕ резолвит `dialer-proxy`
+/// в имена нод из `use:` провайдеров (`fatal: dialer-proxy [...] not found`),
+/// а `url` группы не проверяет ноды из `use:` вообще — только `health-check`
+/// провайдера, который смотрел на cdn-cgi/trace и залипал на первой ноде
+/// навсегда. Явные `proxies:` дают честный end-to-end health-check САМОГО
+/// masque-туннеля и нативное переключение за секунды.
+fn taxi_and_warp_blocks(
+    nodes: &[serde_yaml::Value],
+    acct: &WarpAccount,
+) -> Result<(String, String), String> {
+    let mut taxi = String::new();
+    let mut warp = String::new();
+    let mut members: Vec<String> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let idx = i + 1;
+        let mut node = node.clone();
+        node["name"] = serde_yaml::Value::String(format!("TAXI-{}", idx));
+        let dumped = serde_yaml::to_string(&node)
+            .map_err(|e| format!("нода {} не сериализуется: {}", idx, e))?;
+        // serde_yaml::to_string даёт ключи с нулевой колонки — приводим к
+        // элементу списка proxies: первый ключ «- », остальные с отступом 4.
+        for (li, line) in dumped.lines().enumerate() {
+            if li == 0 {
+                taxi.push_str(&format!("  - {}\n", line));
+            } else {
+                taxi.push_str(&format!("    {}\n", line));
+            }
+        }
+        let ipv6_line = if acct.ipv6.trim().is_empty() {
+            String::new()
+        } else {
+            format!("    ipv6: {}\n", acct.ipv6)
+        };
+        warp.push_str(&format!(
+            "  - name: \"WARP-{idx}\"\n    type: masque\n    server: {server}\n    port: 443\n    private-key: \"{pk}\"\n    public-key: {pub_}\n    ip: {ip}\n{ipv6}    mtu: 1280\n    udp: true\n    network: h2\n    sni: consumer-masque.cloudflareclient.com\n    dialer-proxy: \"TAXI-{idx}\"\n    remote-dns-resolve: true\n    dns: [1.1.1.1, 8.8.8.8]\n",
+            idx = idx,
+            server = acct.server,
+            pk = acct.private_key,
+            pub_ = acct.peer_public_key,
+            ip = acct.ip,
+            ipv6 = ipv6_line,
+        ));
+        members.push(format!("\"WARP-{}\"", idx));
+    }
+    Ok((format!("{}\n{}", taxi, warp), format!("[{}]", members.join(", "))))
+}
+
 /// warp_profile.yaml из шаблона + учётки: плейсхолдеры → креды, хвост rules
 /// заменяется правилами компилятора групп (Этап A; ревью спеца п.6) — в
-/// шаблоне остаётся только trace-правило www.cloudflare.com→WARP.
+/// шаблоне v3 остаётся только www.cloudflare.com → WARP-GROUP; здоровье
+/// группы проверяется end-to-end через googlevideo/generate_204 (не trace).
 pub fn generate_warp_config() -> Result<PathBuf, String> {
     let acct = load_account().ok_or(
         "Нет WARP-учётки (или она старого wgcf-формата) — нажми «Зарегистрировать» \
@@ -480,19 +596,23 @@ pub fn generate_warp_config() -> Result<PathBuf, String> {
     let art = crate::routing::compile_from_fs(
         &modes,
         true,
-        Some("WARP"),
+        Some("WARP-GROUP"),
         &[],
         crate::proxy_core::PROXY_PORT,
     )?;
-    let out = assemble_warp_config(
-        tpl,
-        &acct.private_key,
-        &acct.peer_public_key,
-        &acct.server,
-        &acct.ip,
-        &acct.ipv6,
-        &art.mihomo_rules,
-    )?;
+
+    // Пул такси: явные TAXI-N + WARP-N. Пустой пул = нет файлов провайдеров →
+    // честная ошибка, а не молчаливый конфиг без единого outbound'а.
+    let nodes = pick_taxi_nodes(WARP_TAXI_POOL);
+    if nodes.is_empty() {
+        return Err(String::from(
+            "Пул такси пуст — нет providers/igareck_vless.yaml или igareck_ss.yaml в AppData/proxy \
+(перезапусти приложение: ensure_proxy_files перезапишет их из бандла)",
+        ));
+    }
+    let blocks = taxi_and_warp_blocks(&nodes, &acct)?;
+
+    let out = assemble_warp_config(tpl, &blocks.0, &blocks.1, &art.mihomo_rules)?;
 
     let path = warp_profile_path();
     if let Some(parent) = path.parent() {
@@ -503,34 +623,20 @@ pub fn generate_warp_config() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Чистая (тестируемая) сборка текста warp-профиля: подстановка креды +
-/// перестановка rules. Инцидент 02:33 20.11: правила компилятора хранятся с
-/// нулевой колонки — без отступа здесь yaml рвался и mihomo падал до старта.
-/// Учётка без ipv6: строка `ipv6: __IPV6__` удаляется целиком (пустой плейс-
-/// холдер превратился бы в yaml-null — mihomo на парсинге падает).
+/// Чистая (тестируемая) сборка текста warp-профиля: подстановка блока прокси
+/// (TAXI-N + WARP-N) + перестановка rules. Инцидент 02:33 20.11: правила
+/// компилятора хранятся с нулевой колонки — без отступа здесь yaml рвался и
+/// mihomo падал до старта. Пустой ipv6 в шаблоне не встречается (его пишет
+/// сам taxi_and_warp_blocks построчно) — плейсхолдеров __IPV6__ больше нет.
 fn assemble_warp_config(
     tpl: &str,
-    private_key: &str,
-    peer_public_key: &str,
-    server: &str,
-    ip: &str,
-    ipv6: &str,
+    proxies_block: &str,
+    members: &str,
     rules: &[String],
 ) -> Result<String, String> {
-    let base = if ipv6.trim().is_empty() {
-        tpl.lines()
-            .filter(|l| !l.contains("__IPV6__"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        tpl.to_string()
-    };
-    let mut out = base
-        .replace("__PRIVATE_KEY__", private_key)
-        .replace("__PUBLIC_KEY__", peer_public_key)
-        .replace("__SERVER__", server)
-        .replace("__IP__", ip)
-        .replace("__IPV6__", ipv6);
+    let mut out = tpl
+        .replace("__PROXIES_BLOCK__", proxies_block)
+        .replace("__GROUP_MEMBERS__", members);
 
     let mut lines: Vec<String> = out.lines().map(|l| l.to_string()).collect();
     let Some(ri) = lines.iter().position(|l| l.trim() == "rules:") else {
@@ -588,13 +694,7 @@ pub fn validate_warp_config() -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let leftovers: [&str; 5] = [
-        "__PRIVATE_KEY__",
-        "__PUBLIC_KEY__",
-        "__SERVER__",
-        "__IP__",
-        "__IPV6__",
-    ];
+    let leftovers: [&str; 3] = ["__PROXIES_BLOCK__", "__GROUP_MEMBERS__", "__PRIVATE_KEY__"];
     if leftovers.iter().any(|p| text.contains(p)) {
         return Err(format!(
             "{}: в конфиге остались плейсхолдеры — учётка не подставилась",
@@ -794,22 +894,20 @@ mod warp_tests {
     #[test]
     fn assemble_indents_compiler_rules_on_real_template() {
         let rules = vec![
-            String::from("- DOMAIN-SUFFIX,aistudio.google.com,WARP"),
-            String::from("- DOMAIN-SUFFIX,openrouter.ai,WARP"),
+            String::from("- DOMAIN-SUFFIX,aistudio.google.com,WARP-GROUP"),
+            String::from("- DOMAIN-SUFFIX,openrouter.ai,WARP-GROUP"),
             String::from("- MATCH,DIRECT"),
         ];
+        let block = "  - name: \"TAXI-1\"\n    type: vless\n    server: 1.2.3.4\n    port: 443\n\n  - name: \"WARP-1\"\n    type: masque\n    server: 162.159.198.2\n    port: 443\n    private-key: \"MHcCAQEEpriv=\"\n    public-key: MFkwEwYHpub=\n    ip: 172.16.0.2\n    ipv6: 2606:4700:110::/128\n    mtu: 1280\n    network: h2\n    sni: consumer-masque.cloudflareclient.com\n    dialer-proxy: \"TAXI-1\"\n    remote-dns-resolve: true\n    dns: [1.1.1.1, 8.8.8.8]\n";
         let out = assemble_warp_config(
             include_str!("../defaults/warp_template.yaml"),
-            "MHcCAQEEpriv=",
-            "MFkwEwYHpub=",
-            "162.159.198.2",
-            "172.16.0.2",
-            "2606:4700:110::/128",
+            block,
+            "[\"WARP-1\"]",
             &rules,
         )
         .expect("сборка на реальном шаблоне");
-        // Плейсхолдеров нет, креда на месте, masque-маркеры живы:
-        for ph in ["__PRIVATE_KEY__", "__PUBLIC_KEY__", "__SERVER__", "__IP__", "__IPV6__"] {
+        // Плейсхолдеров нет, блок на месте, masque-маркеры живы:
+        for ph in ["__PROXIES_BLOCK__", "__GROUP_MEMBERS__", "__PRIVATE_KEY__"] {
             assert!(!out.contains(ph), "остался плейсхолдер {}", ph);
         }
         assert!(out.contains("private-key: \"MHcCAQEEpriv=\""));
@@ -818,6 +916,8 @@ mod warp_tests {
         assert!(out.contains("type: masque"));
         assert!(out.contains("network: h2"));
         assert!(out.contains("ipv6: 2606:4700:110::/128"));
+        assert!(out.contains("dialer-proxy: \"TAXI-1\""));
+        assert!(out.contains("proxies: [\"WARP-1\"]"));
         assert!(!out.contains("wireguard"), "WG-хвостов быть не должно");
         assert!(!out.contains("reserved"), "reserved у masque нет");
         // Trace-правило осталось первым в rules:
@@ -831,49 +931,72 @@ mod warp_tests {
         for l in it {
             assert!(!l.starts_with('-'), "нулевая колонка: «{}»", l);
         }
-        assert!(tail.contains("  - DOMAIN-SUFFIX,aistudio.google.com,WARP"));
+        assert!(tail.contains("  - DOMAIN-SUFFIX,aistudio.google.com,WARP-GROUP"));
         assert!(tail.contains("  - MATCH,DIRECT"));
     }
 
-    /// Учётка без ipv6: строка ipv6 из шаблона удаляется, а не превращается
-    /// в yaml-null (mihomo на парсинге падает).
+    /// Критерий здоровья группы — googlevideo, НЕ trace и НЕ youtube/204.
+    /// Регрессия 28.11.26: на trace группа залипала на DME; на youtube/204
+    /// DME проходил ложно (реальный youtube.com на нём таймаутит).
     #[test]
-    fn assemble_drops_ipv6_line_when_empty() {
-        let out = assemble_warp_config(
-            include_str!("../defaults/warp_template.yaml"),
-            "k=",
-            "p=",
-            "162.159.198.2",
-            "172.16.0.2",
-            "",
-            &[],
+    fn template_health_check_is_googlevideo() {
+        let tpl = include_str!("../defaults/warp_template.yaml");
+        assert!(tpl.contains("https://redirector.googlevideo.com/generate_204"),
+            "health-check группы должен быть googlevideo (точный критерий)");
+        assert!(!tpl.contains("cdn-cgi/trace\n    interval"),
+            "trace-health-check вернулся — залипнет на DMO");
+        assert!(tpl.contains("max-failed-times: 2"), "нужен max-failed-times: 2");
+        assert!(tpl.contains("store-selected: false"),
+            "store-selected:false обязателен — иначе cache.db фиксирует мёртвую ноду");
+    }
+
+    /// Плейсхолдеры заменяются `.replace()` — встреча в комментарии создаёт
+    /// второй «блок прокси» прямо в теле шаблона и ломает YAML (инцидент 28.11).
+    #[test]
+    fn template_placeholders_appear_once() {
+        let tpl = include_str!("../defaults/warp_template.yaml");
+        assert_eq!(tpl.matches("__PROXIES_BLOCK__").count(), 1,
+            "__PROXIES_BLOCK__ должен быть ровно один (в секции proxies)");
+        assert_eq!(tpl.matches("__GROUP_MEMBERS__").count(), 1,
+            "__GROUP_MEMBERS__ должен быть ровно один (в группе)");
+    }
+
+    /// Пустой ipv6 в учётке: строка ipv6 не появляется вовсе (yaml-null ломает
+    /// парсинг mihomo), а tunnel-ipv4 остаётся.
+    #[test]
+    fn taxi_blocks_drop_ipv6_when_account_has_none() {
+        let acct = WarpAccount {
+            private_key: String::from("k="),
+            peer_public_key: String::from("p="),
+            server: String::from("162.159.198.2"),
+            ip: String::from("172.16.0.2"),
+            ipv6: String::new(),
+            device_id: String::from("d"),
+            token: String::from("t"),
+            source: String::from("test"),
+        };
+        let nodes: Vec<serde_yaml::Value> = serde_yaml::from_str(
+            "- name: a\n  type: vless\n  server: 1.2.3.4\n  port: 443\n",
         )
-        .expect("сборка без v6");
-        assert!(!out.contains("ipv6: __IPV6__"));
-        assert!(!out.contains("__IPV6__"));
-        // tunnel-ipv4 остался на месте:
-        assert!(out.contains("ip: 172.16.0.2"));
+        .unwrap();
+        let (block, members) = taxi_and_warp_blocks(&nodes, &acct).unwrap();
+        assert!(!block.contains("ipv6:"), "ipv6-строки быть не должно: {}", block);
+        assert!(block.contains("ip: 172.16.0.2"));
+        assert!(block.contains("dialer-proxy: \"TAXI-1\""));
+        assert!(members.contains("\"WARP-1\""));
     }
 
     #[test]
     fn assemble_rejects_template_without_rules_section() {
-        let err = assemble_warp_config("mixed-port: 7897\n", "k=", "p=", "s", "1.2.3.4", "", &[])
+        let err = assemble_warp_config("mixed-port: 7897\n", "x", "[]", &[])
             .expect_err("нет rules — честная ошибка");
         assert!(err.contains("rules"));
     }
 
     #[test]
     fn assemble_rejects_wrong_first_rule() {
-        let err = assemble_warp_config(
-            "rules:\n  - MATCH,DIRECT\n",
-            "k=",
-            "p=",
-            "s",
-            "1.2.3.4",
-            "",
-            &[],
-        )
-        .expect_err("первая строка не trace — честная ошибка");
+        let err = assemble_warp_config("rules:\n  - MATCH,DIRECT\n", "x", "[]", &[])
+            .expect_err("первая строка не trace — честная ошибка");
         assert!(err.contains("trace-правило"));
     }
 }

@@ -2,8 +2,9 @@
 //! а что нет — вместо того чтобы вручную тестить и верить агенту на слово»).
 //!
 //! Каждый канал реестра тестируется ЖИВЬЁМ на реальных HTTP-пробах:
-//! ютуб-путь (generate_204), медиа-домен googlevideo, гео (aistudio),
-//! страна выхода (cloudflare meta), скорость (cloudflare __down 10 МБ).
+//! ютуб-путь (generate_204), медиа-домен googlevideo, гео (gemini, aistudio —
+//! JS-шелл <200б = Unverified по §7), страна выхода (cloudflare meta),
+//! скорость (Google Storage Range 10 МБ — НЕ Cloudflare: PoP внутри CF врёт).
 //!
 //! Принципы (план «21.11.26 Плашка „Тест каналов"», не нарушать):
 //! - тест НЕ трогает активный канал: он тестируется на своём боевом порту
@@ -358,7 +359,7 @@ fn probe_status(port: u16, url: &str, ok_status: impl Fn(u16) -> bool, what: &st
 }
 
 /// Страны, для которых гео-обход невозможен в принципе (ТСПУ/РКН на DPI-уровне
-/// режет вы国师). Если выход канала в одной из них — гео-проба провалена
+/// режет выход канала по стране). Если выход канала в одной из них — гео-проба провалена
 /// независимо от HTTP-кодов (ревью спеца 24.11.26, раздел 2 Вопрос 2).
 const GEO_BLOCKED_COUNTRIES: &[&str] = &["RU", "BY", "CN", "HK", "IR", "KP", "SY", "CU"];
 
@@ -496,7 +497,7 @@ fn probe_geo(port: u16, country: &Option<String>) -> Probe {
             let body = read_body_limited(resp, 64 * 1024);
             let low = body.to_lowercase();
             if st == 403 || low.contains("/available-regions") || crate::diagnostics_probe::body_looks_region_restricted(&low) {
-                ai_detail = format!("aistudio: блок (HTTP {}或 regional)", st);
+                ai_detail = format!("aistudio: блок (HTTP {} или regional-ограничение)", st);
             } else if st >= 200 && st < 400 {
                 if crate::site_probe::visible_text_len(&low) < MIN_VISIBLE_GEO {
                     ai_detail = format!("aistudio: SPA-шелл ({}б видимого текста) — Unverified", crate::site_probe::visible_text_len(&low));
@@ -511,19 +512,33 @@ fn probe_geo(port: u16, country: &Option<String>) -> Probe {
         Err(e) => { ai_detail = format!("aistudio: {}", reqwest_err_short(&e)); }
     }
     // Gemini — доп. проверка (браузерный UA, как RegionRestrictionCheck).
+    // aistudio отдаёт JS-оболочку (<200б видимого текста) — это честно
+    // Unverified, НЕ «открыт» (§7). Поэтому gemini — единственный позитивный
+    // критерий здесь, и две попытки: живой канал изредка рвёт первый хендшейк
+    // (анти-флейк, 28.11.26: paid passes YouTube/OpenRouter, geo падал только
+    // на первой попытке gemini). Обе попытки честно пишутся в detail.
     if !ai_ok {
-        match client.get("https://gemini.google.com/")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120")
-            .send()
-        {
-            Ok(resp) => {
-                let st = resp.status().as_u16();
-                if st >= 200 && st < 400 {
-                    ai_ok = true; // gemini жив — достаточно
-                    ai_detail.push_str("; gemini: 200");
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            match client.get("https://gemini.google.com/")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120")
+                .send()
+            {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    if st >= 200 && st < 400 {
+                        ai_ok = true; // gemini жив — достаточно
+                        ai_detail.push_str(&format!("; gemini: {} (попытка {})", st, attempt + 1));
+                        break;
+                    }
+                    ai_detail.push_str(&format!("; gemini: HTTP {}", st));
+                }
+                Err(e) => {
+                    ai_detail.push_str(&format!("; gemini: {} (попытка {})", reqwest_err_short(&e), attempt + 1));
                 }
             }
-            Err(_) => {} // не критично
         }
     }
     if ai_ok {
@@ -580,15 +595,24 @@ fn probe_country(port: u16) -> (Option<String>, Probe) {
     }
 }
 
-/// Скорость: 10 МБ с cloudflare __down; чтение по чанкам с бюджетом —
-/// медленный канал (psiphon) даёт честную скорость по частичному скачиванию.
+/// Скорость: 10 МБ с НЕ-Cloudflare хоста (Google Storage, вне сети CF),
+/// чтение чанками с бюджетом — медленный канал даёт честную скорость по
+/// частичному скачиванию. Range нужен, чтобы не качать весь 150-МБ архив.
+///
+/// ПОЧЕМУ НЕ speed.cloudflare.com (замер 28.11.26, диагноз спеца п.4): сервер
+/// speed.cloudflare.com стоит ВНУТРИ ближайшего PoP Cloudflare (для РФ — DME),
+/// поэтому через AWG/WARP он отдавал 33–38 МБ/с, когда youtube.com на том же
+/// туннеле таймаутил — зелёная цифра маскировала мёртвый канал.
+/// ПОЧЕМУ НЕ ash-speed.hetzner.com: 28.11.26 хост недоступен даже напрямую
+/// (curl 000/6с) — это давало «честный» провал на живом канале. Google Storage
+/// отвечает 206 по Range и напрямую (проверено), и через туннели.
 fn probe_speed(port: u16) -> Probe {
     let client = match proxied_client(port, Duration::from_secs(30)) {
         Ok(c) => c,
         Err(e) => return Probe { ok: false, detail: format!("скорость: {}", e) },
     };
-    let url = format!("https://speed.cloudflare.com/__down?bytes={}", SPEED_BYTES);
-    let mut resp = match client.get(&url).send() {
+    let url = "https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.85/linux64/chrome-linux64.zip";
+    let mut resp = match client.get(url).header("Range", format!("bytes=0-{}", SPEED_BYTES - 1)).send() {
         Ok(r) => r,
         Err(e) => return Probe { ok: false, detail: format!("скорость: {}", reqwest_err_short(&e)) },
     };
@@ -1035,6 +1059,32 @@ mod live {
 
     /// Реальный путь test_channel для одного канала: стенд → прогрев → пробы.
     fn run_stand(id: &str) -> Result<Stand, String> {
+        // Стенд обязан тестировать ТЕКУЩИЕ генераторы, а не вчерашние боевые
+        // файлы (28.11.26: после правки шаблонов конфиги на диске остались от
+        // 24.11 — тест «WG» показал смерть старого `dialer-proxy: TR`, хотя
+        // код уже генерировал PMASQUE). ensure_proxy_files делает то же при
+        // старте приложения; в ignored-тестах приложение не запускается.
+        // AppHandle в тесте недоступен (tauri/test feature выключен) — зовём
+        // генераторы напрямую: ровно то, что ensure_proxy_files делает при
+        // старте приложения, только без emit_log.
+        if crate::reserve::has_wg_creds() && crate::warp::has_warp_account() {
+            crate::reserve::generate_reserve_config()
+                .map_err(|e| format!("регенерация PMASQUE перед стендом: {}", e))?;
+        }
+        if crate::warp::has_warp_account() {
+            crate::warp::generate_warp_config()
+                .map_err(|e| format!("регенерация WARP перед стендом: {}", e))?;
+            crate::psiphon::generate_psiphon_config()
+                .map_err(|e| format!("регенерация Psiphon перед стендом: {}", e))?;
+        }
+        if crate::awg::has_account() {
+            crate::awg_config::generate_awg_config()
+                .map_err(|e| format!("регенерация AWG перед стендом: {}", e))?;
+            if crate::reserve::has_wg_creds() {
+                crate::awg_config::generate_pawg_config()
+                    .map_err(|e| format!("регенерация PAWG перед стендом: {}", e))?;
+            }
+        }
         let combat_path = combat_config_path(id)?;
         let combat_text = match &combat_path {
             Some(p) => std::fs::read_to_string(p)

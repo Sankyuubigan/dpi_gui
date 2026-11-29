@@ -31,10 +31,12 @@ const AWG_H2: u32 = 2;
 const AWG_H3: u32 = 3;
 const AWG_H4: u32 = 4;
 
-/// Лимит эндпоинтов в конфиге: fallback-группа держит trace-пробу на каждом
-/// (interval 300), 6 хватит с запасом — первый (8.39.125.77:4500) проверен
-/// живьём (2мс коннект).
-const MAX_AWG_ENDPOINTS: usize = 6;
+/// Лимит эндпоинтов в конфиге. Замер 28.11.26 по всем 19 bundled-эндпоинтам:
+/// живой РОВНО ОДИН — `162.159.192.62:4500` (colo=HEL, googlevideo 204);
+/// остальные 18 на этот момент дают DME/мёртвый. При потолке 6 живой HEL-эндпоинт
+/// (6-й в bundled-списке) едва попадал — подняли до 19, чтобы шортлист входил
+/// целиком и fallback сам находил живой. Проба на каждом — googlevideo/204.
+const MAX_AWG_ENDPOINTS: usize = 19;
 
 /// Парсинг списка эндпоинтов: строки `ip:port`, пустые и #-комментарии пропускаются,
 /// мусорные строки отбрасываются (порт не число / пустой ip).
@@ -353,11 +355,25 @@ mod tests {
 
     #[test]
     fn test_proxies_block_caps_at_max() {
-        // 10 эндпоинтов → в блоке ровно MAX (6): AWG 7 не существует
-        let eps: Vec<String> = (1..=10).map(|i| format!("10.0.0.{}:4500", i)).collect();
+        // Эндпоинтов больше потолка → в блоке ровно MAX, лишние не попадают.
+        let eps: Vec<String> = (1..=30).map(|i| format!("10.0.0.{}:4500", i)).collect();
         let block = build_proxies_block(&eps, &dummy_account(), None).unwrap();
-        assert!(block.contains("name: \"AWG 6\""));
-        assert!(!block.contains("name: \"AWG 7\""));
+        assert!(block.contains(&format!("name: \"AWG {}\"", MAX_AWG_ENDPOINTS)));
+        assert!(!block.contains(&format!("name: \"AWG {}\"", MAX_AWG_ENDPOINTS + 1)));
+    }
+
+    // Регрессия 28.11.26: bundled-шортлист (19 эндпоинтов) обязан входить ЦЕЛИКОМ —
+    // при старом потолке 6 живой HEL-эндпоинт (162.159.192.62:4500, №6 в списке)
+    // едва попадал, а при добавлении новых выше него — выпадал вовсе.
+    #[test]
+    fn test_bundled_endpoints_fit_entirely() {
+        let text = include_str!("../defaults/awg_endpoints.txt");
+        let eps = parse_endpoints(text);
+        assert!(eps.len() <= MAX_AWG_ENDPOINTS,
+            "bundled-шортлист {} эндпоинтов не влезает в потолок {} — подними MAX_AWG_ENDPOINTS",
+            eps.len(), MAX_AWG_ENDPOINTS);
+        let block = build_proxies_block(&eps, &dummy_account(), None).unwrap();
+        assert!(block.contains(&format!("name: \"AWG {}\"", eps.len())));
     }
 
     // Собранный из РЕАЛЬНОГО шаблона профиль (с докой-комментарием «НЕ

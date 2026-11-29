@@ -270,10 +270,12 @@ pub fn paid_profile_delete(file_id: &str, app: &AppHandle) -> Result<Value, Stri
 /// Синхронизация WG-записи в реестре каналов: креды глобальные, канал один —
 /// запись с file = WG_CHANNEL_ID. Есть (по file) → обновить имя; нет → добавить.
 /// Активный канал не трогаем: импорт кредов сам по себе не переключает канал.
-/// Канон имени WG-канала (21.11.26: имя канала = метод, переименование руками
-/// убрано). Провайдер кредов не вшивается в имя — у любого юзера свой .conf;
+/// Канон имени WG-канала (28.11.26): имя = реальный метод. Старое имя
+/// «WireGuard через паблик Xray/V2Ray» врёт — публичные такси больше НЕ
+/// участвуют: канал = Proton WireGuard через прямой WARP MASQUE (PMASQUE).
+/// Провайдер кредов не вшивается в имя — у любого юзера свой .conf;
 /// страну выхода показывает «Тест каналов».
-pub const WG_CHANNEL_NAME: &str = "WireGuard через паблик Xray/V2Ray";
+pub const WG_CHANNEL_NAME: &str = "WG через WARP MASQUE (PMASQUE)";
 
 pub fn wg_channel_sync(app: &AppHandle) -> Result<Value, String> {
     let mut reg = read_registry();
@@ -443,7 +445,7 @@ pub fn reconcile_builtin_channels(app: &AppHandle) {
     // Реестр: единый find-or-push/retain для всех 5 встроенных каналов.
     // Порядок: WG, WARP, AWG, pawg, Psiphon — как в UI.
     let rows: [(&str, &str, &str, bool); 5] = [
-        (WG_CHANNEL_ID, "WireGuard через паблик Xray/V2Ray", "wg", has_wg),
+        (WG_CHANNEL_ID, WG_CHANNEL_NAME, "wg", has_wg),
         (WARP_CHANNEL_ID, "WARP (Cloudflare)", "warp", has_warp),
         (AWG_CHANNEL_ID, "WARP AWG", "awg", has_awg),
         (PAWG_CHANNEL_ID, "AWG Proton WARP", "pawg", pawg_possible),
@@ -1118,6 +1120,14 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
                     "Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»",
                 ));
             }
+            // PMASQUE (28.11): WG ходит поверх прямого WARP MASQUE — гейт ДО
+            // убийства Koala/mihomo, иначе при отсутствии учётки остаёмся без
+            // канала вообще (требование «гейты до убийства» из AGENTS.md §8).
+            if !crate::warp::has_warp_account() {
+                return Err(String::from(
+                    "Нет WARP-учётки для PMASQUE — зарегистрируй WARP-канал (1 клик) на вкладке «Канал»",
+                ));
+            }
             GUARD_ON.store(false, Ordering::SeqCst);
             kill_koala(app);
             kill_mihomo_any();
@@ -1138,13 +1148,13 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
                 emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
             }
             crate::reserve::start_guard(app.clone());
-            emit_log(app, "Запасной канал: гард самолечения запущен.".into());
+            emit_log(app, "PMASQUE-канал: гард здоровья запущен (204×3 → рестарт).".into());
             if let Ok(mut g) = CHANNEL.lock() {
                 g.mode = mode.to_string();
             }
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from("Запасной (WG)"));
+                .unwrap_or_else(|| String::from(WG_CHANNEL_NAME));
             Ok(format!("Канал «{}» включён.", name))
         }
         "__warp__" => {

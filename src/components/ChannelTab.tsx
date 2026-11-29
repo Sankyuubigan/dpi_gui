@@ -494,7 +494,7 @@ function refreshRegistry() {
                   title={
                     p.type === "wg"
                       ? hasCreds
-                        ? "WireGuard-канал юзера через один mihomo (гард самолечения)"
+                        ? "WG через WARP MASQUE (PMASQUE): Proton WireGuard + прямой MASQUE-траспорт Cloudflare (TCP:443), без публичных такси. Нужны и WG-креды, и WARP-учётка. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
                         : "Нет WireGuard-кредов — импортируй .conf в списке ниже"
                         : isWarp
                           ? hasWarpAccount
@@ -502,7 +502,7 @@ function refreshRegistry() {
                             : "Нет WARP-учётки — нажми «Зарегистрировать» в карточке ниже"
                           : isAwg
                             ? hasAwgAccount
-                              ? "WARP-ключи + amnezia-junk (AWG): ютуб и geo-домены через туннель, остальное напрямую. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
+                              ? "WARP-ключи + amnezia-junk (AWG): ТОЛЬКО YouTube/медиа, гео не обходит (выход RU). СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
                               : "Нет AWG-учётки — нажми «Зарегистрировать» в карточке ниже"
                             : isPawg
                               ? awg?.pawg_available
@@ -564,14 +564,12 @@ function refreshRegistry() {
               </span>
               {mode === "__wg__" && (
                 <span className="text-gray-600">
-                  — выход: <b>{(channel.reserve?.exit_cc || "?").toUpperCase()}</b>
-                  {channel.reserve?.node && (
-                    <span className="text-gray-500" title={channel.reserve.node}>
-                      {" "}· нода: {String(channel.reserve.node).slice(0, 40)}
-                    </span>
+                  — транспорт: <b>WARP MASQUE</b> → Proton WG · выход: <b>{(channel.reserve?.exit_cc || "?").toUpperCase()}</b>
+                  {channel.reserve?.guard_on && (
+                    <span className="text-gray-500"> · гард 204×3 включён</span>
                   )}
-                  {typeof channel.reserve?.heals === "number" && channel.reserve.heals > 0 && (
-                    <span className="text-gray-500"> · самолечений: {channel.reserve.heals}</span>
+                  {typeof channel.reserve?.restarts === "number" && channel.reserve.restarts > 0 && (
+                    <span className="text-gray-500"> · рестартов: {channel.reserve.restarts}</span>
                   )}
                   {channel.reserve?.last_error && (
                     <span className="text-red-600" title={channel.reserve.last_error}>
@@ -979,12 +977,11 @@ function refreshRegistry() {
             </div>
           )}
           <p className="mt-2 text-xs text-gray-400">
-            Что это: бесплатный VPN-туннель Cloudflare (MASQUE поверх TCP:443 — UDP не нужен,
-            работает там, где WireGuard порезан провайдером) как четвёртый канал. Селективно:
-            домены группы «geo» (aistudio, Adobe и т.п. — вкладка «Настройки → Маршрутизатор»)
-            идут через WARP, всё остальное — напрямую, банки и госуслуги видят твой обычный IP.
-            Выходная страна — как повезёт (edge Cloudflare): честно показывается в статусе
-            канала; loc=RU → жёлтая плашка «гео не сменит».
+            Что это: туннель Cloudflare MASQUE поверх TCP:443 (UDP не нужен) через
+            живые такси-ноды: 16 явных WARP-N с fallback-пробой googlevideo. Как
+            четвёртый канал: селективно домены группы «geo» (aistudio, Adobe и т.п.
+            — вкладка «Настройки → Маршрутизатор») идут через WARP, остальное —
+            напрямую. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9): вечерний пик флапает.
           </p>
           <p className="mt-1 text-xs text-gray-400">
             Регистрация: если ни канал, ни обход сейчас не включены, программа на время запроса
@@ -1068,11 +1065,11 @@ function refreshRegistry() {
           )}
           <p className="mt-2 text-xs text-gray-400">
             Что это: туннель Cloudflare WARP по протоколу AmneziaWG (обфусцированный WireGuard
-            с junk-пакетами — проходит там, где обычный WireGuard распознаётся DPI и режется).
-            Шестой канал «AWG Proton WARP» — это WireGuard-профиль Proton (креды
-            юзера), завёрнутый в AWG-туннель (dialer-proxy): выход — обычный NL-IP
-            Proton (гео-обход), транспорт — бесплатный WARP. Селективно, как WARP:
-            только группа «geo».
+            с junk-пакетами). <b>«WARP AWG» — YouTube-only</b>: даже на европейском эндпоинте
+            выход остаётся RU (WARP геофидится), гео-сайты не открываются — это ожидаемо,
+            для гео есть PAWG или платный канал. Шестой канал «AWG Proton WARP» — это
+            WireGuard-профиль Proton (креды юзера), завёрнутый в AWG-туннель (dialer-proxy):
+            выход — NL-IP Proton (гео-обход). Селективно, как WARP: только группа «geo».
           </p>
           <p className="mt-1 text-xs text-gray-400">
             Регистрация: warpscout пробует прямую → через релею → через временный Psiphon-bootstrap;
@@ -1140,7 +1137,7 @@ function refreshRegistry() {
       <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
         <div className="flex items-center gap-2">
           <KeyRound size={18} className="text-emerald-500" />
-          <h3 className="font-bold text-gray-800">WireGuard-креды</h3>
+          <h3 className="font-bold text-gray-800">WireGuard-креды (для PMASQUE и PAWG)</h3>
         </div>
         <div className="mt-3 text-sm">
           {hasCreds ? (
@@ -1155,14 +1152,15 @@ function refreshRegistry() {
             <div className="flex items-center gap-2 flex-wrap">
               <span className="w-2.5 h-2.5 rounded-full bg-gray-300 inline-block" />
               <span className="text-gray-500">
-                не заданы — WG-канал не включится, пока не импортируешь .conf
+                не заданы — каналы PMASQUE и PAWG не включатся, пока не импортируешь .conf
               </span>
             </div>
           )}
           <p className="mt-2 text-xs text-gray-400">
             Где взять: у провайдера запасного VPN в личном кабинете (например, Proton VPN →
             Downloads → WireGuard configuration) скачай конфигурацию и импортируй файл .conf
-            кнопкой «WG .conf» выше. Ключи хранятся только на этом компьютере.
+            кнопкой «WG .conf» выше. Для PMASQUE дополнительно нужна WARP-учётка (карточка
+            WARP выше). Ключи хранятся только на этом компьютере.
           </p>
         </div>
       </div>

@@ -1,46 +1,43 @@
-//! Гард запасного канала (PRP v3): здоровье Proton-WG через ноды пула,
-//! самолечение перебором живых нод через REST API ядра. Перенос логики
-//! vg_guard.py без внешних процессов и системных маршрутов: живость =
-//! 204-проба через порт канала, лечение = PUT /proxies/TR + повторная проба
-//! (механика валидирована стендом wg_test 18.11.26: смена ноды-такси под
-//! живым туннелем подхватывает WG мгновенно; холодный handshake греется ~10с).
+//! Гард запасного канала (v2 — PMASQUE, 28.11.26). Здоровье: 204-проба
+//! через PROTON-WG (выход NL), три провала подряд → рестарт канала.
+//!
+//! ИСТОРИЯ: v1 гонял WG через паблик-ноды igareck (`dialer-proxy: TR`) и
+//! самолечился перебором живых нод REST'ом. Живой стенд 28.11 доказал тупик:
+//! хаос-ноды не релеют UDP:51820 — handshake уходит в `context deadline
+//! exceeded`. Теперь WG идёт поверх прямого WARP MASQUE (TCP:443, h2),
+//! паблик-нод нет вообще; нативный mihomo fallback (lazy health-check) делает
+//! переключение, а гард только честно сообщает статус и рестартует при смерти.
+//! Требование §9: ≤15с на холодный старт, ≤1 провал подряд.
 
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
 use crate::config;
-use crate::proxy_core::{API_PORT, GUARD_ON, PROXY_PORT};
+use crate::proxy_core::{GUARD_ON, PROXY_PORT};
 
-/// Провайдеры пула бесплатных нод (имена в reserve_profile.yaml, SSOT).
-const PROVIDERS: [&str; 2] = ["igareck-ss", "igareck-vless"];
-/// Сколько живых нод перебирать за один цикл лечения (validated: живых обычно 1-3).
-const HEAL_TRY_MAX: usize = 12;
-/// Пауза после смены ноды-такси: WG-переподхват мгновенный, но холодный
-/// handshake греется ~10с (стенд wg_test) — меньше не ждём, иначе ложный фейл.
-const NODE_SWITCH_PAUSE: Duration = Duration::from_secs(8);
-/// Интервал-health-цикла и число подряд идущих проб (перенос vg_guard: ×3).
+/// PMASQUE: паблик-пул больше не участвует (WG через него мёртв, 28.11.26).
+/// Гард наблюдает за туннелем и рестартует канал при трёх провалах подряд.
+/// Интервал цикла и число проб (перенос vg_guard: ×3).
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PROBES_PER_ROUND: usize = 3;
 
 struct GuardState {
     ok: bool,
-    node: String,
     exit_cc: String,
     last_error: String,
-    heals: u32,
+    restarts: u32,
 }
 
 static STATE: Mutex<GuardState> = Mutex::new(GuardState {
     ok: false,
-    node: String::new(),
     exit_cc: String::new(),
     last_error: String::new(),
-    heals: 0,
+    restarts: 0,
 });
 
 fn state_file() -> std::path::PathBuf {
@@ -49,10 +46,14 @@ fn state_file() -> std::path::PathBuf {
 
 fn save_state() {
     if let Ok(g) = STATE.lock() {
+        // v2 (28.11.26): старые поля `good_node`/`heals` относились к мёртвой
+        // схеме «WG через паблик-такси». PMASQUE нод не выбирает и не лечит —
+        // пишем только реальные поля, чтобы UI не врал «самолечениями».
         let doc = json!({
-            "good_node": g.node,
+            "transport": "PMASQUE",
+            "recovery": "restart-on-3-failed-rounds",
             "exit_cc": g.exit_cc,
-            "heals": g.heals,
+            "restarts": g.restarts,
         });
         let _ = std::fs::write(state_file(), serde_json::to_string_pretty(&doc).unwrap_or_default());
     }
@@ -62,26 +63,33 @@ fn load_state() {
     if let Ok(text) = std::fs::read_to_string(state_file()) {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
             if let Ok(mut g) = STATE.lock() {
-                g.node = map.get("good_node").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 g.exit_cc = map.get("exit_cc").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                g.heals = map.get("heals").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                g.restarts = map.get("restarts").and_then(|v| v.as_u64())
+                    .or_else(|| map.get("heals").and_then(|v| v.as_u64()))
+                    .unwrap_or(0) as u32;
             }
         }
     }
 }
 
-/// Статус для channel_status(): честно, без «зелёного бейджа» на мёртвом гарде.
+/// Статус для channel_status(): честно, без «зелёного бейджа» на мёртвом гарде
+/// и без старых полей `node`/`heals` (их больше нет в PMASQUE).
 pub fn guard_status() -> Value {
     match STATE.lock() {
         Ok(g) => json!({
             "guard_on": GUARD_ON.load(Ordering::SeqCst),
             "ok": g.ok,
-            "node": g.node,
+            "transport": "PMASQUE",
+            "recovery": "restart-on-3-failed-rounds",
             "exit_cc": g.exit_cc,
             "last_error": g.last_error,
-            "heals": g.heals,
+            "restarts": g.restarts,
         }),
-        Err(_) => json!({ "guard_on": false, "ok": false, "node": "", "exit_cc": "", "last_error": "состояние недоступно", "heals": 0 }),
+        Err(_) => json!({
+            "guard_on": false, "ok": false, "transport": "PMASQUE",
+            "recovery": "restart-on-3-failed-rounds", "exit_cc": "",
+            "last_error": "состояние недоступно", "restarts": 0,
+        }),
     }
 }
 
@@ -89,14 +97,8 @@ fn emit_log(app: &AppHandle, msg: String) {
     let _ = app.emit("log", format!("[Канал] {}", msg));
 }
 
-/// Клиент для REST API ядра (9097) — без прокси, только localhost.
-fn api_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(70))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
-}
-
+/// Страна выхода по SSOT Ф7: `<html lang="xx-XX">` из первых 2000 символов
+/// главной ютуба. Тяжёлая проба (~1МБ) — только на старте, не в цикле.
 /// Клиент для проб через канал (7897): всё, что идёт через него, вылетает
 /// через Proton-WG — это и есть SSOT-живость запасного канала.
 fn probe_client() -> Result<reqwest::blocking::Client, String> {
@@ -110,36 +112,13 @@ fn probe_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("не собрать клиент проб: {}", e))
 }
 
-fn api_get_json(client: &reqwest::blocking::Client, path: &str) -> Result<Value, String> {
-    let url = format!("http://127.0.0.1:{}{}", API_PORT, path);
-    let text = client
-        .get(&url)
-        .send()
-        .map_err(|e| format!("GET {}: {}", path, e))?
-        .text()
-        .map_err(|e| format!("GET {}: чтение ответа: {}", path, e))?;
-    serde_json::from_str(&text).map_err(|e| format!("GET {}: не JSON: {}", path, e))
-}
-
-fn api_put_json(client: &reqwest::blocking::Client, path: &str, body: Value) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{}{}", API_PORT, path);
-    let res = client
-        .put(&url)
-        .header("Content-Type", "application/json")
-        .body(body.to_string())
-        .send()
-        .map_err(|e| format!("PUT {}: {}", path, e))?;
-    if res.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("PUT {}: HTTP {}", path, res.status()))
-    }
-}
-
-/// 204-проба через канал (SSOT живости, как в стенде/Ф7). Одиночная.
+/// 204-проба через канал (SSOT живости, как в стенде). Одиночная.
+/// Критерий — googlevideo, НЕ youtube/generate_204: тот отдаёт 204 даже на
+/// российском PoP DME, где реальный youtube.com таймаутит (проверено 28.11
+/// на AWG — тот же ложный «зелёный» вариант).
 fn probe_204(client: &reqwest::blocking::Client) -> bool {
     match client
-        .get("https://www.youtube.com/generate_204")
+        .get("https://redirector.googlevideo.com/generate_204")
         .send()
     {
         Ok(r) => r.status() == 204,
@@ -147,7 +126,7 @@ fn probe_204(client: &reqwest::blocking::Client) -> bool {
     }
 }
 
-/// Вердикт выходной страны по SSOT Ф7: `<html lang="xx-XX">` из первых 2000
+/// Вердикт выхода по SSOT Ф7: `<html lang="xx-XX">` из первых 2000
 /// символов главной ютуба. Тяжёлая проба (~1МБ) — только на старте/после лечения.
 fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle) {
     let body = match client.get("https://www.youtube.com/").send() {
@@ -177,97 +156,9 @@ fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle) {
     }
 }
 
-/// Живые TCP-ноды провайдера. Ленивый health-check лочится на актуальность:
-/// сначала явный healthcheck endpoint, потом чтение alive-флагов. Нюанс mihomo
-/// (стенд 18.11): per-node /proxies/{name}/delay отдаёт 404 на нодах
-/// провайдера — жив только provider-endpoint.
-fn alive_nodes(client: &reqwest::blocking::Client) -> Vec<String> {
-    let mut alive = Vec::new();
-    for prov in PROVIDERS {
-        let hc = format!(
-            "/providers/proxies/{}/healthcheck?url=https%3A%2F%2Fwww.youtube.com%2Fgenerate_204&timeout=4000",
-            prov
-        );
-        // 70s-таймаут клиента покрывает конкурентный прогон всего провайдера.
-        let _ = api_get_json(client, &hc);
-        if let Ok(data) = api_get_json(client, &format!("/providers/proxies/{}", prov)) {
-            if let Some(list) = data.get("proxies").and_then(|v| v.as_array()) {
-                for p in list {
-                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if p.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) && !name.is_empty() {
-                        alive.push(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    alive
-}
-
-/// Переключение ноды-такси: валидированная механика самолечения (wg_test).
-fn switch_node(client: &reqwest::blocking::Client, name: &str) -> Result<(), String> {
-    api_put_json(client, "/proxies/TR", json!({ "name": name }))
-}
-
-/// Цикл лечения: живые ноды → good_node в приоритете → PUT + проба. Возврат
-/// Some(нода) при успехе.
-fn heal(app: &AppHandle, client: &reqwest::blocking::Client) -> Option<String> {
-    let nodes = alive_nodes(client);
-    if nodes.is_empty() {
-        emit_log(app, "Самолечение: живых нод пула нет вообще — повтор через минуту.".into());
-        if let Ok(mut g) = STATE.lock() {
-            g.last_error = "живых нод пула нет".into();
-        }
-        return None;
-    }
-    // good_node из прошлого успеха идёт первым (перенос vg_guard).
-    let good = STATE.lock().ok().map(|g| g.node.clone()).unwrap_or_default();
-    let mut order: Vec<String> = Vec::new();
-    if nodes.contains(&good) {
-        order.push(good.clone());
-    }
-    for n in &nodes {
-        if *n != good {
-            order.push(n.clone());
-        }
-    }
-    emit_log(app, format!("Самолечение: живых нод {} — перебираю до {}.", order.len(), HEAL_TRY_MAX));
-
-    for name in order.into_iter().take(HEAL_TRY_MAX) {
-        if !GUARD_ON.load(Ordering::SeqCst) {
-            return None;
-        }
-        let short: String = name.chars().take(46).collect();
-        emit_log(app, format!("Пробую ноду {}…", short));
-        if let Err(e) = switch_node(client, &name) {
-            emit_log(app, format!("Смена ноды не удалась: {}", e));
-            continue;
-        }
-        thread::sleep(NODE_SWITCH_PAUSE);
-        if probe_204(client) {
-            if let Ok(mut g) = STATE.lock() {
-                g.node = name.clone();
-                g.ok = true;
-                g.last_error.clear();
-                g.heals += 1;
-            }
-            save_state();
-            emit_log(app, format!("Канал восстановлен через {}.", short));
-            update_exit_cc(client, app);
-            return Some(name);
-        }
-    }
-    emit_log(app, "Ни одна живая нода не прокинула WG — повтор через минуту.".into());
-    if let Ok(mut g) = STATE.lock() {
-        g.last_error = "перебор живых нод не помог".into();
-    }
-    None
-}
-
 fn guard_loop(app: AppHandle) {
     load_state();
-    emit_log(&app, "Гард запасного канала запущен (проверка каждые 60с).".into());
-    let api = api_client();
+    emit_log(&app, "Гард PMASQUE запущен (204-проба каждые 60с, 3 провала → рестарт).".into());
     let probe = match probe_client() {
         Ok(c) => c,
         Err(e) => {
@@ -275,41 +166,22 @@ fn guard_loop(app: AppHandle) {
             return;
         }
     };
+    update_exit_cc(&probe, &app);
 
-    // Стартовый прогон: сразу выставить честный статус (нода/выход).
-    if probe_204(&probe) {
-        if let Ok(mut g) = STATE.lock() {
-            g.ok = true;
-            g.last_error.clear();
-        }
-        if STATE.lock().map(|g| g.node.is_empty()).unwrap_or(false) {
-            if let Ok(cur) = api_get_json(&api, "/proxies/TR") {
-                if let Some(n) = cur.get("now").and_then(|v| v.as_str()) {
-                    if let Ok(mut g) = STATE.lock() {
-                        g.node = n.to_string();
-                    }
-                }
-            }
-        }
-        update_exit_cc(&probe, &app);
-    } else {
-        emit_log(&app, "Канал не отвечает на старте — запускаю самолечение…".into());
-        heal(&app, &probe);
-    }
-    save_state();
-
-    let mut last_heal = Instant::now();
+    let mut fails: u32 = 0;
     loop {
         // Сон в мелких тиках: остановка гарда не ждёт минуту.
         for _ in 0..(HEALTH_INTERVAL.as_secs()) {
-            if !GUARD_ON.load(Ordering::SeqCst) {
-                emit_log(&app, "Гард запасного канала остановлен.".into());
+            if !GUARD_ON.load(Ordering::SeqCst)
+                || crate::proxy_core::active_channel_id() != crate::proxy_core::WG_CHANNEL_ID
+            {
+                emit_log(&app, "Гард PMASQUE остановлен.".into());
                 return;
             }
             thread::sleep(Duration::from_secs(1));
         }
         if !GUARD_ON.load(Ordering::SeqCst) {
-            emit_log(&app, "Гард запасного канала остановлен.".into());
+            emit_log(&app, "Гард PMASQUE остановлен.".into());
             return;
         }
         let mut healthy = true;
@@ -327,22 +199,33 @@ fn guard_loop(app: AppHandle) {
                 g.ok = true;
                 g.last_error.clear();
             }
+            fails = 0;
             save_state();
             continue;
         }
+        fails += 1;
         if let Ok(mut g) = STATE.lock() {
             g.ok = false;
+            g.last_error = format!("204×3 провалов подряд: {}", fails);
         }
-        // Градация: частые сбои лечим не чаще раза в 3 минуты, иначе
-        // перебор нод закружится вокруг едва живого канала.
-        if last_heal.elapsed() < Duration::from_secs(180) {
-            emit_log(&app, "Канал дёргается — самолечение отложено (не чаще раза в 3 мин).".into());
-            continue;
-        }
-        last_heal = Instant::now();
-        emit_log(&app, "Запасной канал не отвечает (204×3) — самолечение.".into());
-        heal(&app, &probe);
         save_state();
+        if fails >= 3 {
+            emit_log(&app, "PMASQUE: три раунда без 204 — перезапускаю канал.".into());
+            // Три раунда без 204 → рестарт канала (НЕ выбор ноды: в PMASQUE
+            // один транспорт, лечить нечего). Счётчик честно пишется в статус.
+            if let Ok(mut g) = STATE.lock() {
+                g.restarts += 1;
+            }
+            save_state();
+            match crate::proxy_core::channel_set(&app, crate::proxy_core::WG_CHANNEL_ID) {
+                Ok(msg) => emit_log(&app, format!("PMASQUE: канал перезапущен: {}", msg)),
+                Err(e) => emit_log(&app, format!("PMASQUE: перезапуск не удался: {}", e)),
+            }
+            // channel_set поднял НОВЫЙ гард — этот поток завершается, чтобы
+            // не дублировать пробы и не крутить рестарты.
+            return;
+        }
+        emit_log(&app, format!("PMASQUE: раунд провален ({}/3) — повтор через минуту.", fails));
     }
 }
 
@@ -564,6 +447,12 @@ pub fn wg_creds_reset(app: &AppHandle) -> Result<String, String> {
 pub fn generate_reserve_config() -> Result<PathBuf, String> {
     let creds = load_creds()
         .ok_or("Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»")?;
+    // PMASQUE (28.11.26): WG через паблик-такси мёртв — паблик-ноды не релеют
+    // UDP:51820. Транспорт — прямой WARP MASQUE из учётки WARP-канала;
+    // нет учётки → честная ошибка ДО генерации (не конфиг с дыркой).
+    let warp = crate::warp::load_account().ok_or(
+        "Нет WARP-учётки для PMASQUE — зарегистрируй WARP-канал (1 клик) на вкладке «Канал»",
+    )?;
     let tpl = include_str!("../defaults/reserve_template.yaml");
     let mut out = tpl
         .replace("__PRIVATE_KEY__", &creds.private_key)
@@ -571,12 +460,22 @@ pub fn generate_reserve_config() -> Result<PathBuf, String> {
         .replace("__SERVER__", &creds.server)
         .replace("__PORT__", &creds.port.to_string())
         .replace("__ADDRESS__", &creds.address)
-        .replace("__KEEPALIVE__", &creds.keepalive.to_string());
+        .replace("__KEEPALIVE__", &creds.keepalive.to_string())
+        .replace("__WARP_MASQUE_SERVER__", &warp.server)
+        .replace("__WARP_MASQUE_PRIVATE_KEY__", &warp.private_key)
+        .replace("__WARP_MASQUE_PUBLIC_KEY__", &warp.peer_public_key)
+        .replace("__WARP_MASQUE_IP__", &warp.ip);
 
     // PSK опционален: дописываем строку сразу после public-key (mihomo-поле).
     if let Some(psk) = &creds.psk {
         let mut lines: Vec<String> = out.lines().map(|l| l.to_string()).collect();
-        if let Some(i) = lines.iter().position(|l| l.contains("public-key:")) {
+        // В шаблоне ДВА public-key: у MASQUE и у PROTON-WG. PSK — поле
+        // WireGuard: ищем его ТОЛЬКО после name: "PROTON-WG", иначе ключ
+        // попадёт в masque-outbound и сломается TLS-рукопожатие.
+        let wg_i = lines.iter().position(|l| l.contains("name: \"PROTON-WG\"")).unwrap_or(0);
+        if let Some(i) = lines.iter().enumerate().skip(wg_i).find_map(|(i, l)| {
+            if l.trim_start().starts_with("public-key:") { Some(i) } else { None }
+        }) {
             let indent = lines[i].len() - lines[i].trim_start().len();
             lines.insert(i + 1, format!("{}preshared-key: \"{}\"", " ".repeat(indent), psk));
         }
@@ -609,9 +508,11 @@ pub fn generate_reserve_config() -> Result<PathBuf, String> {
         out = lines.join("\n") + "\n";
     }
 
-    const PLACEHOLDERS: [&str; 6] = [
+    const PLACEHOLDERS: [&str; 10] = [
         "__PRIVATE_KEY__", "__PUBLIC_KEY__", "__SERVER__",
         "__PORT__", "__ADDRESS__", "__KEEPALIVE__",
+        "__WARP_MASQUE_SERVER__", "__WARP_MASQUE_PRIVATE_KEY__",
+        "__WARP_MASQUE_PUBLIC_KEY__", "__WARP_MASQUE_IP__",
     ];
     for ph in PLACEHOLDERS {
         if out.contains(ph) {
