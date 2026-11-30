@@ -136,7 +136,9 @@ pub fn ensure_directories_and_files() -> Result<(), std::io::Error> {
     if !config_path.exists() {
         let default_config = json!({
             "selected_profile": "",
-            "game_filter": false
+            "game_filter": false,
+            // DPI-канал «всё подряд»: выбранный профиль winws (SSOT — этот файл).
+            "dpiProfile": ""
         });
         fs::write(&config_path, serde_json::to_string_pretty(&default_config).unwrap())?;
     }

@@ -1,6 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod app_routing;
+mod app_packet;
+mod app_socks;
+mod app_capture;
+mod app_capture_loop;
+mod app_tcp_relay;
+mod dpi_channel;
 mod process;
 mod analyzer;
 mod analyzer_probe;
@@ -441,6 +448,59 @@ fn verify_site_via_ip(host: String, ip: String) -> Result<String, String> {
     }
 }
 
+// --- Вкладка «Программы» (29.11.26) --------------------------------------
+// Путь А: Direct / Текущий активный канал. Один активный канал, один mihomo.
+
+#[tauri::command]
+fn app_routes_list() -> Result<serde_json::Value, String> {
+    let config = app_routing::load()?;
+    Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+#[tauri::command]
+fn app_route_add(kind: String, value: String, target: String) -> Result<serde_json::Value, String> {
+    let kind: app_routing::RouteKind = serde_json::from_str(&format!("\"{}\"", kind.to_lowercase()))
+        .map_err(|e| format!("неизвестный тип правила: {}", e))?;
+    let target: app_routing::RouteTarget = serde_json::from_str(&format!("\"{}\"", target.to_lowercase()))
+        .map_err(|e| format!("неизвестная цель правила: {}", e))?;
+    let config = app_routing::add(app_routing::AppRoute {
+        kind,
+        value,
+        target,
+        enabled: true,
+    })?;
+    Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+#[tauri::command]
+fn app_route_remove(index: usize) -> Result<serde_json::Value, String> {
+    let config = app_routing::remove(index)?;
+    Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+#[tauri::command]
+fn app_route_set_enabled(index: usize, enabled: bool) -> Result<serde_json::Value, String> {
+    let config = app_routing::set_enabled(index, enabled)?;
+    Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+#[tauri::command]
+fn app_routing_status() -> Result<serde_json::Value, String> {
+    Ok(app_capture::status_json())
+}
+
+#[tauri::command]
+fn app_routing_start() -> Result<serde_json::Value, String> {
+    let started = app_capture::start()?;
+    Ok(serde_json::json!({ "started": started, "status": app_capture::status_json() }))
+}
+
+#[tauri::command]
+fn app_routing_stop() -> Result<serde_json::Value, String> {
+    app_capture::stop();
+    Ok(app_capture::status_json())
+}
+
 fn main() {
     // Единый конвейер логов (08.11.26): краш-лог с первой миллисекунды,
     // до старта Tauri. SSOT подключения — docs/README.md плагина logs.
@@ -484,6 +544,13 @@ fn main() {
             paid_profile_add,
             paid_profile_delete,
             wg_creds_status,
+            app_routes_list,
+            app_route_add,
+            app_route_remove,
+            app_route_set_enabled,
+            app_routing_status,
+            app_routing_start,
+            app_routing_stop,
             wg_creds_import,
             wg_creds_reset,
             warp_setup,

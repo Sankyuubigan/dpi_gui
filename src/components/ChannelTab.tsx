@@ -86,6 +86,9 @@ export default function ChannelTab({
   // Реестр каналов юзера (paid_profiles.json): записи {name, file, type, ...},
   // где file — id канала (имя yaml-файла или «__wg__» для WireGuard).
   const [registry, setRegistry] = useState<any>({ profiles: [], active: "" });
+  // Конфиг (dpiProfile — выбранный профиль для DPI-канала) и список профилей.
+  const [config, setConfig] = useState<any>(null);
+  const [profiles, setProfiles] = useState<any[]>([]);
   // Состояние канала: опрос каждые 3с — статус должен быстро и честно
   // переврать (мёртвый процесс ≠ зелёный бейдж, §2.2).
   const [channel, setChannel] = useState<any>(null);
@@ -159,6 +162,12 @@ function refreshRegistry() {
     invoke("psiphon_status")
       .then(setPsiphon)
       .catch((e: any) => logMsg(`Канал: статус Psiphon недоступен: ${e}`));
+    invoke("get_config")
+      .then(setConfig)
+      .catch((e: any) => logMsg(`Канал: конфиг недоступен: ${e}`));
+    invoke("get_profiles")
+      .then((p: any) => setProfiles(Array.isArray(p) ? p : []))
+      .catch((e: any) => logMsg(`Канал: профили недоступны: ${e}`));
   };
   useEffect(refreshRegistry, []);
 
@@ -235,6 +244,26 @@ function refreshRegistry() {
     } finally {
       setChannelBusy(false);
       invoke("channel_status").then(setChannel).catch(() => {});
+    }
+  };
+
+  // DPI-канал (30.11.26): выбранный профиль winws — SSOT config.json.dpiProfile.
+  // Без него кнопка «DPI» заблокирована, включение даёт честную ошибку.
+  const saveDpiProfile = async (name: string) => {
+    if (!config) return;
+    const next = { ...config, dpiProfile: name };
+    setConfig(next);
+    try {
+      await invoke("save_config", { config: next });
+      logMsg(`Канал: DPI-профиль «${name || "не выбран"}» сохранён.`);
+      // Профиль на активном DPI-канале: аргументы winws фиксируются на старте —
+      // без рестарта новый профиль не применится (честно в лог).
+      if (mode === "__dpi__" && name.trim()) {
+        logMsg("Канал: DPI-профиль изменён на активном канале — перезапускаю обход...");
+        await setChannelMode("__dpi__");
+      }
+    } catch (e: any) {
+      logMsg(`Канал: не удалось сохранить DPI-профиль: ${e}`);
     }
   };
 
@@ -480,12 +509,14 @@ function refreshRegistry() {
               const isAwg = p.type === "awg" || p.file === "__awg__";
               const isPawg = p.type === "pawg" || p.file === "__pawg__";
               const isPsiphon = p.type === "psiphon" || p.file === "__psiphon__";
+              const isDpi = p.type === "dpi" || p.file === "__dpi__";
               const locked =
                 (p.type === "wg" && !hasCreds) ||
                 (isWarp && !hasWarpAccount) ||
                 (isAwg && !hasAwgAccount) ||
                 (isPawg && !awg?.pawg_available) ||
-                (isPsiphon && (!hasWarpAccount || !psiphon?.installed));
+                (isPsiphon && (!hasWarpAccount || !psiphon?.installed)) ||
+                (isDpi && !(config?.dpiProfile || "").trim());
               return (
                 <button
                   key={p.file}
@@ -508,11 +539,15 @@ function refreshRegistry() {
                               ? awg?.pawg_available
                                 ? "Proton WG поверх AWG-туннеля (UDP-в-UDP): выход NL, гео-доступ. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
                                 : "Нужны AWG-учётка и WG-креды Proton (см. карточки ниже)"
-                              : isPsiphon
-                                ? hasWarpAccount && psiphon?.installed
-                                  ? "Psiphon (сеть Psiphon через aether): медленный резерв ~0.2 МБ/с. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
-                                  : "Нужны WARP-учётка и aether.exe в бандле"
-                                : `Переключить канал на «${p.name}» (yaml-профиль)`
+                                : isPsiphon
+                                  ? hasWarpAccount && psiphon?.installed
+                                    ? "Psiphon (сеть Psiphon через aether): медленный резерв ~0.2 МБ/с. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)"
+                                    : "Нужны WARP-учётка и aether.exe в бандле"
+                                  : isDpi
+                                    ? (config?.dpiProfile || "").trim()
+                                      ? `DPI-обход без доменов: выбранный профиль «${config?.dpiProfile}» применяется ко ВСЕМУ трафику. IP не меняется, геоблоки не обходит. СТАБИЛЬНОСТЬ НЕ ПОДТВЕРЖДЕНА (§9)`
+                                      : "Выбери DPI-профиль ниже — без него канал не включится"
+                                    : `Переключить канал на «${p.name}» (yaml-профиль)`
                   }
                   className={
                     "inline-flex items-center gap-1.5 px-4 py-2 rounded-md font-bold text-sm transition-colors border " +
@@ -527,7 +562,9 @@ function refreshRegistry() {
                               ? "border-violet-500 bg-violet-500 text-white"
                               : isPsiphon
                                 ? "border-amber-500 bg-amber-500 text-white"
-                                : "border-sky-500 bg-sky-500 text-white"
+                                : isDpi
+                                  ? "border-sky-500 bg-sky-500 text-white"
+                                  : "border-sky-500 bg-sky-500 text-white"
                         : "border-gray-300 text-gray-600 hover:bg-gray-50")
                   }
                 >
@@ -548,6 +585,19 @@ function refreshRegistry() {
             <>
               <span className="w-2.5 h-2.5 rounded-full bg-gray-400 inline-block" />
               <span className="text-gray-500">статус недоступен (смотри лог)</span>
+            </>
+          ) : channel.dpi_mode ? (
+            <>
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" />
+              <span className="text-sky-700 font-semibold">
+                КАНАЛ «{nameFor(mode)}» — DPI-обход на уровне пакетов
+              </span>
+              <span className="text-gray-600">
+                · прокси-порт: <b>выключен</b> · PAC: <b>не используется</b>
+              </span>
+              {channel.dpi_note && (
+                <span className="text-amber-700">· {channel.dpi_note}</span>
+              )}
             </>
           ) : (mode !== "off" && !channel.running) ? (
             <>
@@ -641,6 +691,31 @@ function refreshRegistry() {
               </span>
             </>
           )}
+        </div>
+        {/* DPI-канал (30.11.26): профиль winws для режима «всё подряд, без
+            доменов». Выбор сохраняется в config.json и блокирует кнопку
+            канала, если профиль не выбран. Честная метка §9 — рядом. */}
+        <div className="mt-4 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-semibold text-sky-800">DPI-профиль (канал «всё подряд, без доменов»):</span>
+            <select
+              value={config?.dpiProfile || ""}
+              onChange={(e) => saveDpiProfile(e.target.value)}
+              disabled={!config || profiles.length === 0}
+              className="border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800"
+            >
+              <option value="">— не выбран —</option>
+              {profiles.map((p: any) => {
+                const name = String(p?.name || "");
+                return <option key={name} value={name}>{name}</option>;
+              })}
+            </select>
+          </div>
+          <p className="mt-1 text-xs text-sky-900/80">
+            Выбранный профиль применяется ко ВСЕМУ трафику: хостлисты из аргументов вырезаются.
+            IP не меняется, геоблоки не обходятся, стабильность 24/7 не подтверждена (§9).
+            Если профиль не выбран — кнопка канала DPI неактивна.
+          </p>
         </div>
         {/* PAC-подхват браузеров (Этап A 19.11.26): честный чип — система
             либо слушает наш proxy.pac, либо нет. Тумблер — «Настройки →

@@ -86,10 +86,13 @@ fn handle_conn(stream: &mut TcpStream, _app: &AppHandle) {
 /// всё-DIRECT (ничего через прокси не гоняем), причина — в лог.
 fn pac_body() -> String {
     let active = crate::proxy_core::active_channel_id();
+    // DPI-канал — не proxy: порт 7897 выключен, PAC обязан отдавать всё DIRECT
+    // (иначе браузеры пойдут в мёртвый прокси и «интернет пропал»).
+    let proxy_on = active != "off" && active != crate::dpi_channel::DPI_CHANNEL_ID;
     match crate::routing::load_modes() {
         Ok(modes) => match crate::routing::compile_from_fs(
             &modes,
-            active != "off",
+            proxy_on,
             None,
             &[],
             crate::proxy_core::PROXY_PORT,

@@ -141,6 +141,12 @@ pub fn find_udp_pid(local_port: u16) -> Option<u32> {
     None
 }
 
+/// Полный путь exe по PID (для вкладки «Программы»). Пустой путь — None:
+/// сопоставление правил требует реального пути, а не только имени процесса.
+pub fn exe_path_by_pid(pid: u32) -> Option<String> {
+    pid_name_and_exe(pid).and_then(|(_, exe)| if exe.is_empty() { None } else { Some(exe) })
+}
+
 /// Имя (executable) и полный путь exe по PID; None = процесс не найден / имя пустое.
 fn pid_name_and_exe(pid: u32) -> Option<(String, String)> {
     let pid = Pid::from_u32(pid);

@@ -54,6 +54,10 @@ pub const CAPTURE_FLAGS: u64 = 0;
 /// увидеть пакет РАНЬШЕ снифферов (иначе изъятие будет неполным).
 pub const CAPTURE_PRIORITY: i16 = 30000;
 
+/// Приоритет NETWORK-хендла маршрутизации программ: выше winws (0), ниже
+/// карантина (+30000). Решение спеца 29.11.26.
+pub const APP_ROUTE_PRIORITY: i16 = 1000;
+
 /// `WINDIVERT_SHUTDOWN_RECV = 0x1` — штатная остановка очереди читающего потока.
 pub const SHUTDOWN_RECV: u32 = 0x1;
 
@@ -313,11 +317,22 @@ pub fn open_send_handle(filter: &str) -> Result<SendHandle, WinDivertError> {
 /// отбрасывается, если его не реинжектировать; приоритет HIGHEST — изъятие
 /// раньше остальных хендлов.
 pub fn open_capture_handle(filter: &str) -> Result<CaptureHandle, WinDivertError> {
+    open_capture_handle_with_priority(filter, CAPTURE_PRIORITY)
+}
+
+/// Capture-хендл с заданным приоритетом (маршрутизация программ: +1000).
+/// Flags 0 = пакет изымается и должен быть реинжектирован или парой
+/// `send_packet` (impostor), или явным drop (фильтр), иначе сеть рвётся —
+/// вызывающий обязан реинжектить ВСЕ непреднамеренно перехваченные пакеты.
+pub fn open_capture_handle_with_priority(
+    filter: &str,
+    priority: i16,
+) -> Result<CaptureHandle, WinDivertError> {
     let c_filter = CString::new(filter)
         .map_err(|_| WinDivertError { code: 87, detail: "в фильтре есть NUL-байт".into() })?;
     let syms = get_sniff_syms()
         .map_err(|detail| WinDivertError { code: 0, detail })?;
-    let handle = unsafe { (syms.open)(c_filter.as_ptr(), LAYER_NETWORK, CAPTURE_PRIORITY, CAPTURE_FLAGS) };
+    let handle = unsafe { (syms.open)(c_filter.as_ptr(), LAYER_NETWORK, priority, CAPTURE_FLAGS) };
 
     if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
         let code = unsafe { GetLastError() };
@@ -344,6 +359,30 @@ impl CaptureHandle {
     /// Сырой хендл для recv-треда карантина (владелец хендла — рантайм).
     pub fn raw(&self) -> *mut c_void {
         self.handle
+    }
+
+    /// Реинжекция перехваченного пакета тем же хендлом (impostor-бит выставит
+    /// драйвер; наш же фильтр `not impostor` не зациклится). Используется
+    /// маршрутизатором программ: всё, что решили не трогать, уходит обратно.
+    pub fn send_packet(
+        &self,
+        bytes: &[u8],
+        addr: &WinDivertAddress,
+    ) -> Result<(), WinDivertError> {
+        if bytes.len() > MAX_PACKET_LEN {
+            return Err(WinDivertError {
+                code: 122,
+                detail: format!("пакет {} байт больше лимита 0xFFFF", bytes.len()),
+            });
+        }
+        let syms = get_sniff_syms()
+            .map_err(|detail| WinDivertError { code: 0, detail })?;
+        let ok = unsafe { (syms.send)(self.handle, bytes.as_ptr(), bytes.len() as u32, addr) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(WinDivertError { code: unsafe { GetLastError() }, detail: String::new() })
+        }
     }
 }
 

@@ -442,14 +442,16 @@ pub fn reconcile_builtin_channels(app: &AppHandle) {
         }
     }
 
-    // Реестр: единый find-or-push/retain для всех 5 встроенных каналов.
-    // Порядок: WG, WARP, AWG, pawg, Psiphon — как в UI.
-    let rows: [(&str, &str, &str, bool); 5] = [
+    // Реестр: единый find-or-push/retain для всех встроенных каналов.
+    // Порядок: WG, WARP, AWG, pawg, Psiphon, DPI — как в UI.
+    let rows: [(&str, &str, &str, bool); 6] = [
         (WG_CHANNEL_ID, WG_CHANNEL_NAME, "wg", has_wg),
         (WARP_CHANNEL_ID, "WARP (Cloudflare)", "warp", has_warp),
         (AWG_CHANNEL_ID, "WARP AWG", "awg", has_awg),
         (PAWG_CHANNEL_ID, "AWG Proton WARP", "pawg", pawg_possible),
         (PSIPHON_CHANNEL_ID, "Psiphon", "psiphon", true), // всегда в реестре
+        // DPI-канал не требует учёток — доступен всегда (§9: метка честности в UI).
+        (crate::dpi_channel::DPI_CHANNEL_ID, crate::dpi_channel::DPI_CHANNEL_NAME, "dpi", true),
     ];
     let mut reg = read_registry();
     let active = reg["active"].as_str().unwrap_or("").to_string();
@@ -632,12 +634,18 @@ pub fn status() -> serde_json::Value {
     // PAC, чтобы UI честно показывал «браузеры подхвачены / нет».
     let pac_url = crate::pac_server::pac_configured();
     let pac_on = pac_url.as_deref() == Some(crate::routing::PAC_URL);
+    // DPI-канал — не proxy: порт 7897 мёртв честно, UI не должен рисовать
+    // «канал работает» по мёртвому прокси (§9: честность статуса).
+    let is_dpi = mode == crate::dpi_channel::DPI_CHANNEL_ID;
     json!({
         "mode": if mode.is_empty() { "off".to_string() } else { mode },
         "mode_name": mode_name,
         "running": has_child && port_alive,
         "proxy_alive": port_alive,
         "proxy_port": PROXY_PORT,
+        // DPI: прокси-порт не используется — UI рисует «выключен», не «мёртв».
+        "dpi_mode": is_dpi,
+        "dpi_note": if is_dpi { crate::dpi_channel::DPI_STATUS_NOTE } else { "" },
         "reserve": crate::reserve::guard_status(),
         // WARP (Этап B): последний trace-гард (warp=on/off, loc) для честного UI.
         "warp": crate::warp::warp_health_json(),
@@ -1309,6 +1317,35 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
                 .unwrap_or_else(|| String::from("Psiphon (резерв)"));
             Ok(format!("Канал «{}» включён.", name))
         }
+        "__dpi__" => {
+            // Гейт ДО убийства живого канала: без профиля не ломаем рабочий
+            // proxy-канал (AGENTS.md §8: гейты до убийства Koala/mihomo).
+            let profile = crate::dpi_channel::selected_profile()?;
+            GUARD_ON.store(false, Ordering::SeqCst);
+            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+            // DPI-канал — не proxy: mihomo/сайдкары гасим, порт 7897 выключен.
+            let was = stop_channel(Some(app));
+            kill_koala(app);
+            kill_mihomo_any();
+            // PAC в DPI-канале — всё DIRECT: channel-доменам незачем исключаться.
+            if let Err(e) = crate::routing::write_channel_exclude(&[]) {
+                emit_log(app, format!("[DPI] channel-exclude не очищен: {}", e));
+            }
+            // winws без доменных списков (ResolveMode::AllTraffic).
+            crate::process::start_winws_all_traffic(app, &profile)?;
+            if let Ok(mut g) = CHANNEL.lock() {
+                g.mode = mode.to_string();
+            }
+            mark_active_channel(mode);
+            emit_log(app, format!(
+                "[DPI] Канал «{}» включён (профиль «{}»). {}",
+                crate::dpi_channel::DPI_CHANNEL_NAME,
+                profile,
+                crate::dpi_channel::DPI_STATUS_NOTE,
+            ));
+            let _ = was;
+            Ok(format!("Канал «{}» включён (профиль «{}»).", crate::dpi_channel::DPI_CHANNEL_NAME, profile))
+        }
         _ => {
             // Любой другой mode — id yaml-канала из реестра юзера.
             let config_path = generate_paid_config(mode)?;
@@ -1382,7 +1419,8 @@ pub fn active_channel_id() -> String {
 /// после смены режимов. Ошибка — наверх честно (режимы сохранены, exclude старый).
 pub fn refresh_channel_exclude() -> Result<usize, String> {
     let active = active_channel_id();
-    if active == "off" {
+    // DPI-канал: mihomo нет, channel-домены не нужны — пустой exclude.
+    if active == "off" || active == crate::dpi_channel::DPI_CHANNEL_ID {
         return crate::routing::write_channel_exclude(&[]);
     }
     let path = if active == WG_CHANNEL_ID {

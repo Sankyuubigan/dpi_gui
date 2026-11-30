@@ -116,6 +116,15 @@ pub fn runtime_winws() -> Result<PathBuf, String> {
     Ok(runtime_dir().join(WINWS_EXE))
 }
 
+/// Режим резолва аргументов winws. `Hostlist` — обычный обход по доменным
+/// спискам; `AllTraffic` — DPI-канал без доменов (вырезаем `--hostlist*`,
+/// не аппендим дефолтные списки и channel-exclude, сохраняем `--wf-filter-lan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveMode {
+    Hostlist,
+    AllTraffic,
+}
+
 /// Чистое ядро resolve_args без AppHandle: плейсхолдеры → пути, ipset-аргументы
 /// вырезаются, после каждого пользовательского hostlist-аргумента дописывается
 /// дефолтный список. Возвращает итоговые аргументы и список вырезанных
@@ -127,6 +136,17 @@ fn resolve_args_core(
     lists_dir: &str,
     bin_dir: &str,
     dpi_bypass: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    resolve_args_core_mode(raw_args_template, game_filter, lists_dir, bin_dir, dpi_bypass, ResolveMode::Hostlist)
+}
+
+fn resolve_args_core_mode(
+    raw_args_template: &str,
+    game_filter: bool,
+    lists_dir: &str,
+    bin_dir: &str,
+    dpi_bypass: bool,
+    mode: ResolveMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let game_ports = if game_filter { "1024-65535" } else { "12" };
 
@@ -156,6 +176,13 @@ fn resolve_args_core(
     let channel_exclude_arg = format!("--hostlist-exclude={}/defaults/channel-exclude.txt", lists_dir);
 
     for arg in parsed_args {
+        // DPI-канал «всё подряд»: вырезаем ВСЕ hostlist-аргументы и не
+        // аппендим дефолтные списки/channel-exclude. `--wf-filter-lan=1`
+        // остаётся (не hostlist) — LAN/loopback не трогаем.
+        if mode == ResolveMode::AllTraffic && arg.starts_with("--hostlist") {
+            skipped_args.push(arg);
+            continue;
+        }
         // Мы жестко вырезаем логику IPSet, чтобы не зависеть от лишних файлов
         if arg.starts_with("--ipset=") || arg.starts_with("--ipset-exclude=") {
             skipped_args.push(arg);
@@ -173,18 +200,20 @@ fn resolve_args_core(
             continue;
         }
         final_args.push(arg.clone());
-        // После каждого --hostlist-exclude пользователя добавляем дефолтный список
-        // исключений и артефакт маршрутизации (winws всегда исключает channel-домены).
-        if arg.starts_with("--hostlist-exclude=") && arg.contains("list-exclude.txt") {
-            final_args.push(default_exclude_arg.clone());
-            final_args.push(channel_exclude_arg.clone());
-        }
-        // После каждого --hostlist пользователя добавляем дефолтные списки обхода
-        if arg.starts_with("--hostlist=") {
-            if arg.contains("list-general.txt") {
-                final_args.push(default_bypass_general_arg.clone());
-            } else if arg.contains("list-google.txt") {
-                final_args.push(default_bypass_google_arg.clone());
+        if mode != ResolveMode::AllTraffic {
+            // После каждого --hostlist-exclude пользователя добавляем дефолтный список
+            // исключений и артефакт маршрутизации (winws всегда исключает channel-домены).
+            if arg.starts_with("--hostlist-exclude=") && arg.contains("list-exclude.txt") {
+                final_args.push(default_exclude_arg.clone());
+                final_args.push(channel_exclude_arg.clone());
+            }
+            // После каждого --hostlist пользователя добавляем дефолтные списки обхода
+            if arg.starts_with("--hostlist=") {
+                if arg.contains("list-general.txt") {
+                    final_args.push(default_bypass_general_arg.clone());
+                } else if arg.contains("list-google.txt") {
+                    final_args.push(default_bypass_google_arg.clone());
+                }
             }
         }
     }
@@ -199,6 +228,16 @@ fn resolve_args_core(
 /// В тихом режиме (`quiet`) не сыпем служебные строки «ПРОПУСК АРГУМЕНТА» и
 /// «Итоговые аргументы», чтобы логи тестов/диагностики оставались чистыми.
 fn resolve_args(app: &AppHandle, raw_args_template: &str, game_filter: bool, quiet: bool) -> Result<Vec<String>, String> {
+    resolve_args_with_mode(app, raw_args_template, game_filter, quiet, ResolveMode::Hostlist)
+}
+
+fn resolve_args_with_mode(
+    app: &AppHandle,
+    raw_args_template: &str,
+    game_filter: bool,
+    quiet: bool,
+    mode: ResolveMode,
+) -> Result<Vec<String>, String> {
     let app_dir = config::get_app_dir();
     let lists_dir = app_dir.join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
@@ -219,7 +258,7 @@ fn resolve_args(app: &AppHandle, raw_args_template: &str, game_filter: bool, qui
     };
 
     let (final_args, skipped_args) =
-        resolve_args_core(raw_args_template, game_filter, &lists_dir, &bin_dir, dpi_bypass)?;
+        resolve_args_core_mode(raw_args_template, game_filter, &lists_dir, &bin_dir, dpi_bypass, mode)?;
 
     if !quiet {
         for arg in &skipped_args {
@@ -332,6 +371,22 @@ fn start_winws_inner(app: AppHandle, profile_name: &str, game_filter: bool, quie
     spawn_winws(&app, final_args, quiet)
 }
 
+/// DPI-канал «всё подряд без доменов»: выбранный профиль применяется ко всему
+/// трафику. Hostlist-аргументы вырезаются `ResolveMode::AllTraffic`.
+pub fn start_winws_all_traffic(app: &AppHandle, profile_name: &str) -> Result<String, String> {
+    let profiles = config::read_profiles().map_err(|e| e.to_string())?;
+    let profile = profiles.iter().find(|p| p["name"] == profile_name)
+        .ok_or("Профиль DPI не найден")?;
+    let args_template = profile["args"].as_str().unwrap_or("");
+    let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
+    let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
+    // dpi_bypass=true: не аппендим списки; режим AllTraffic сам вырежет hostlist.
+    let (final_args, _) = resolve_args_core_mode(
+        args_template, true, &lists_dir, &bin_dir, true, ResolveMode::AllTraffic,
+    )?;
+    spawn_winws(app, final_args, false)
+}
+
 /// Тихий запуск произвольного шаблона аргументов (используется диагностикой).
 pub fn start_winws_custom_quiet(app: AppHandle, raw_args_template: &str, game_filter: bool) -> Result<String, String> {
     let final_args = resolve_args(&app, raw_args_template, game_filter, true)?;
@@ -343,6 +398,10 @@ pub fn stop_winws() -> Result<String, String> {
     // shutdown и выйти до смерти обхода/службы (PRP ШАГ 3). Ошибка не роняет
     // штатную остановку обхода.
     crate::domain_monitor::stop_domain_monitor();
+    // Вкладка «Программы» держит свой NETWORK-хендл. Закрываем его ДО
+    // `sc stop WinDivert`, иначе служба зависнет в STOP_PENDING (замечание
+    // спеца 29.11.26) и новые хендлы не откроются.
+    crate::app_capture::stop();
 
     // Останавливаем скрыто, без моргания окон консоли
     let _ = Command::new("taskkill")
@@ -355,7 +414,20 @@ pub fn stop_winws() -> Result<String, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
-    stop_windivert_services();
+    // `sc stop WinDivert` — только когда все хендлы приложения закрыты.
+    // При живом хендле (реаниматор/карантин) служба уйдёт в STOP_PENDING и
+    // новые хендлы перестанут открываться (замечание спеца 29.11.26).
+    let handles_open = crate::app_capture::WINDIVERT_HANDLES.load(
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    if handles_open == 0 {
+        stop_windivert_services();
+    } else {
+        log::warn!(
+            "[AppRouting] sc stop WinDivert пропущен: открыто хендлов — {} (иначе STOP_PENDING)",
+            handles_open
+        );
+    }
 
     // Даём ядру время выгрузить драйвер и освободить .sys
     thread::sleep(std::time::Duration::from_millis(800));

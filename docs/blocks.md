@@ -133,3 +133,37 @@ IP и проявляется только после входа в аккаун�
 VPN», а `site_solution::decide` не советует починку (списки/hosts/DNS бессильны).
 `BlockPage` отказом сайта НЕ считается (маркеры в теле — страница оператора).
 
+## 4. Референсы по перехвату процессов и DPI-каналу (29.11.26)
+
+Изучены как **референсы логики**, не как зависимости (драйверы/лицензии несовместимы с текущим WinDivert-стеком проекта):
+
+1. **wiresock/proxifyre** — <https://github.com/wiresock/proxifyre> (AGPL-3.0).
+   Прозрачный TCP+UDP SOCKS5-проксификатор Windows, построен на Windows Packet
+   Filter (`ndisrd.sys`, `socksify`-demo). Умеет правила по процессу/папке,
+   IPv4/IPv6, QUIC, LAN-bypass. DNS по умолчанию **bypass**;includes optional
+   `dns.mode=Proxy` для UDP/TCP:53, включая DNS Client, без изменения системных
+   настроек. Брать только идею «процесс → SOCKS5» и её ограничения.
+2. **netchx/netch** — <https://github.com/netchx/netch> (GPLv3).
+   Режимы ProcessMode (`nfdriver.sys`, BFE), TUN (WinTUN + tun2socks + AioDNS),
+   ShareMode (Npcap/pcap2socks), WebMode (PAC/mixed port). Референс по DNS и
+   разделению режимов; драйвер/лицензия не подходят.
+3. **p3tr0s/proxidize** — <https://github.com/p3tr0s/proxidize> (MIT).
+   Rust+WinDivert, один exe, правила по программе/path glob, UDP через SOCKS5
+   UDP ASSOCIATE, fake-IP DNS, WFP kill-switch. Ближе всего к нужной архитектуре;
+   смотреть на атрибуцию SOCKET/FLOW + fallback IP Helper, NAT-редирект TCP и
+   lifecycle UDP ASSOCIATE. GUI/автоапдейтер/kill-switch/глобальный Fake-IP
+   **не тащим** (v1: 53 не трогаем, `Dnscache` не отключаем).
+
+**Почему не `ndisapi`/WinpkFilter:** winws уже использует WinDivert (LGPLv3),
+EAC так или иначе несовместим с DPI-обходом, а второй коммерческий драйвер
+убивает простоту runtime-копий. Остаёмся на WinDivert, несовместимость с
+античитами фиксируем честно в UI/доку.
+
+**Схема, выбранная по итогам ревью (29.11.26):**
+- вкладка «Программы» v1: `Direct` / `Текущий активный канал` (один mihomo 7897);
+- WinDivert NETWORK (приоритет +1000, `not impostor`, без LAN/loopback) → локальный
+  TCP/UDP-релей → SOCKS5 `127.0.0.1:7897`; FLOW/SOCKET (0) только для PID+5-tuple;
+  `sc stop WinDivert` — только при закрытых всех хендлах.
+- DPI-канал: обход DPI на уровне пакетов, IP не меняется, геоблоки не обходит,
+  24/7-стабильность не подтверждена (§9 AGENTS.md); PAC не используется.
+
