@@ -36,6 +36,11 @@ pub struct AppRoute {
     pub value: String,
     pub target: RouteTarget,
     pub enabled: bool,
+    /// Канал, через который идёт совпавший процесс (id из `channels`, 08.12.26).
+    /// Пустая строка — старое правило «в активный канал»: мигрируется в
+    /// конкретный канал при старте (`migrate_legacy`), в UI не показывается.
+    #[serde(default)]
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -85,8 +90,8 @@ pub fn validate_route(route: &AppRoute) -> Result<(), String> {
 }
 
 /// Ключ для поиска дубликатов: (тип, нормализованный путь).
-fn route_key(route: &AppRoute) -> (RouteKind, String) {
-    (route.kind, normalize_path(&route.value))
+fn route_key(route: &AppRoute) -> (String, RouteKind, String) {
+    (route.channel.clone(), route.kind, normalize_path(&route.value))
 }
 
 fn config_path() -> PathBuf {
@@ -108,7 +113,7 @@ pub fn load() -> Result<AppRouteConfig, String> {
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("{} повреждён: {}", path.display(), e))?;
     let raw_rules = value.get("rules").and_then(|r| r.as_array()).cloned().unwrap_or_default();
-    let mut seen: HashSet<(RouteKind, String)> = HashSet::new();
+    let mut seen: HashSet<(String, RouteKind, String)> = HashSet::new();
     let mut rules = Vec::new();
     for raw in raw_rules {
         match serde_json::from_value::<AppRoute>(raw.clone()) {
@@ -148,6 +153,32 @@ pub fn save(config: &AppRouteConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Миграция правил старой схемы (до 08.12.26): цель `direct` отбрасывается
+/// (в новой модели «вне списков = напрямую», поведение сохраняется), цель
+/// `active` привязывается к каналу, который был активен на момент миграции.
+/// Возвращает число изменённых правил; идемпотентно.
+pub fn migrate_legacy(default_channel: &str) -> Result<usize, String> {
+    let mut config = load()?;
+    let mut changed = 0usize;
+    let before = config.rules.len();
+    config.rules.retain(|r| r.target != RouteTarget::Direct);
+    changed += before - config.rules.len();
+    if !default_channel.is_empty() {
+        for r in config.rules.iter_mut() {
+            if r.channel.trim().is_empty() {
+                r.channel = default_channel.to_string();
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        save(&config)?;
+    }
+    Ok(changed)
+}
+
+/// Правила конкретного канала (в порядке файла) с глобальными индексами —
+/// UI удаляет/переключает по индексу в общем списке.
 /// Добавить правило. Возвращает обновлённый конфиг.
 pub fn add(route: AppRoute) -> Result<AppRouteConfig, String> {
     validate_route(&route)?;
@@ -195,9 +226,17 @@ pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
     if norm.is_empty() {
         return None;
     }
+    // Правило принадлежит каналу (08.12.26): релей один и всегда смотрит на
+    // порт ЖИВОГО канала, поэтому правило выключенного канала применять нельзя —
+    // иначе процесс ушёл бы в чужой (или мёртвый) порт. Движок выключен —
+    // фильтр не нужен: релей сам не трогает пакеты (проверка в app_capture_loop).
+    let live = crate::channels::id_of_live_mode();
     let mut best: Option<(usize, AppRoute, usize)> = None;
     for (i, route) in config.rules.iter().enumerate() {
         if !route.enabled {
+            continue;
+        }
+        if !live.is_empty() && !route.channel.is_empty() && route.channel != live {
             continue;
         }
         let rv = normalize_path(&route.value);
@@ -229,7 +268,13 @@ mod tests {
     use super::*;
 
     fn rt(kind: RouteKind, value: &str) -> AppRoute {
-        AppRoute { kind, value: value.into(), target: RouteTarget::ActiveChannel, enabled: true }
+        AppRoute {
+            kind,
+            value: value.into(),
+            target: RouteTarget::ActiveChannel,
+            enabled: true,
+            channel: "paid".into(),
+        }
     }
 
     #[test]

@@ -529,7 +529,12 @@ fn replace_source_line(line: String, label: &str) {
 fn merge_into_store(fresh: Vec<StoredCookie>) -> usize {
     let mut g = lock();
     if fresh.is_empty() {
-        return store_total();
+        // ВАЖНО (инцидент 08.12.26): store_total() берёт ТОТ ЖЕ STORE повторно,
+        // а std::sync::Mutex не реентрантный — поток вешался навсегда с зажатым
+        // локом. Дальше любой cookies_status (sync-команда → main thread) ждал
+        // этот лок вечно, и окно становилось «Не отвечает». Считаем total уже
+        // под взятым guard'ом, без второго lock().
+        return g.as_ref().map(|st| st.cookies.len()).unwrap_or(0);
     }
     let st = g.get_or_insert_with(Default::default);
     for c in fresh {
@@ -738,6 +743,16 @@ mod tests {
         assert_eq!(browsers_response(&[]).len(), BROWSERS.len());
         // Политика фолбэка едина: выбор не нашёл ничего знакомого → весь список.
         assert_eq!(browsers_response(&["nope"]).len(), BROWSERS.len());
+    }
+
+    #[test]
+    fn merge_empty_does_not_deadlock() {
+        // Регресс 08.12.26: пустой набор вызывал store_total() под уже взятым
+        // STORE — второй lock() на том же потоке вешал его навсегда, и UI
+        // замирал на первом cookies_status. Тест упадёт по таймауту при возврате бага.
+        let before = store_total();
+        assert_eq!(merge_into_store(Vec::new()), before);
+        assert_eq!(store_total(), before);
     }
 
     #[test]

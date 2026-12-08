@@ -2,6 +2,7 @@
 
 mod config;
 mod app_routing;
+mod channels;
 mod app_packet;
 mod app_socks;
 mod app_capture;
@@ -48,6 +49,9 @@ mod analysis_queue;
 mod mass_analysis;
 mod probe_budget;
 mod proxy_core;
+// Выбор страны выхода платного канала (08.12.26): группы-страны и задержки
+// из живого REST mihomo, yaml — только имя MATCH-группы.
+mod paid_countries;
 mod reserve;
 mod routing;
 mod pac_server;
@@ -85,6 +89,18 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // proxy.pac, скомпилированный routing.rs на каждый запрос. Живёт всю
     // сессию; включение системного подхвата — команда pac_set (тумблер в UI).
     pac_server::start(app.clone());
+    // Миграция правил перехвата старой схемы (08.12.26): цель `active` →
+    // конкретный канал (тот, что был активен), `direct` → отброшено (в новой
+    // модели «вне списков = напрямую»). Идемпотентно, один лог при изменениях.
+    let legacy_channel = channels::legacy_default_channel();
+    match app_routing::migrate_legacy(&legacy_channel) {
+        Ok(0) => {}
+        Ok(n) => log::info!(
+            "[Программы] правила перехвата мигрированы на канал «{}» (изменено: {})",
+            legacy_channel, n
+        ),
+        Err(e) => log::warn!("[Программы] миграция правил не удалась: {}", e),
+    }
     // Автозабор кукисов (PRP 09.11.26): фоновой задачей — старт приложения
     // не ждёт чтения чужих кукис-баз; итог придёт событием cookies-updated.
     tauri::async_runtime::spawn(browser_cookies::auto_grab_on_startup(app.clone()));
@@ -174,6 +190,45 @@ fn channel_fix_system(app: AppHandle) -> Result<Vec<String>, String> {
     proxy_core::channel_fix_system(&app)
 }
 
+// ==== Реестр каналов (редизайн 08.12.26) ===========================
+// Фиксированный набор типов: канал нельзя создать/удалить, только включить.
+// `channels.json` хранит выбор юзера; живое состояние — в channel_status.
+// async + spawn_blocking: state()/enable() ходят в proxy_core::status (детект
+// перехвата до 3с) и поднимают ядро (mihomo ждёт живой порт) — синхронная
+// команда исполняется на главном потоке и замораживает окно (инцидент 08.12.26).
+#[tauri::command]
+async fn channels_state() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(channels::state)
+        .await
+        .unwrap_or_else(|e| serde_json::json!({ "error": format!("каналы: {}", e) }))
+}
+
+#[tauri::command]
+async fn channel_enable(
+    app: AppHandle,
+    id: String,
+    on: bool,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || channels::enable(&app, &id, on))
+        .await
+        .map_err(|e| format!("канал: {}", e))?
+}
+
+#[tauri::command]
+fn channel_set_port(id: String, port: u16) -> Result<serde_json::Value, String> {
+    channels::set_port(&id, port)
+}
+
+#[tauri::command]
+fn channel_set_pac(id: String) -> Result<serde_json::Value, String> {
+    channels::set_pac(&id)
+}
+
+#[tauri::command]
+fn channel_select_paid_profile(profile: String) -> Result<serde_json::Value, String> {
+    channels::set_paid_profile(&profile)
+}
+
 // ==== Вкладка «Канал» (PRP 18.11.26): личные каналы юзера + WG-креды ====
 // Личное живёт ТОЛЬКО в AppData и попадает туда только импортом на машине юзера.
 
@@ -185,6 +240,28 @@ fn paid_profiles_list() -> serde_json::Value {
 #[tauri::command]
 fn paid_profile_add(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
     proxy_core::paid_profile_add(&path, &app)
+}
+
+// ==== Выбор страны выхода платного канала (08.12.26) ====
+// Состояние и переключение — из живого REST mihomo (SSOT), не из нашего yaml:
+// юзер видит то, что реально загружено в ядро. health ходит по сетям через
+// каждую ноду, поэтому вынесен в spawn_blocking (как тесты каналов).
+
+#[tauri::command]
+fn paid_countries_list() -> Result<serde_json::Value, String> {
+    paid_countries::list()
+}
+
+#[tauri::command]
+fn paid_country_select(name: String) -> Result<serde_json::Value, String> {
+    paid_countries::select(&name)
+}
+
+#[tauri::command]
+async fn paid_countries_health() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(paid_countries::health)
+        .await
+        .map_err(|e| format!("поток проверки стран прерван: {}", e))?
 }
 
 /// Живой тест одного канала (21.11.26, плашка «Тест каналов»): реальные пробы
@@ -458,7 +535,12 @@ fn app_routes_list() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn app_route_add(kind: String, value: String, target: String) -> Result<serde_json::Value, String> {
+fn app_route_add(
+    kind: String,
+    value: String,
+    target: String,
+    channel: Option<String>,
+) -> Result<serde_json::Value, String> {
     let kind: app_routing::RouteKind = serde_json::from_str(&format!("\"{}\"", kind.to_lowercase()))
         .map_err(|e| format!("неизвестный тип правила: {}", e))?;
     let target: app_routing::RouteTarget = serde_json::from_str(&format!("\"{}\"", target.to_lowercase()))
@@ -468,6 +550,7 @@ fn app_route_add(kind: String, value: String, target: String) -> Result<serde_js
         value,
         target,
         enabled: true,
+        channel: channel.unwrap_or_default().trim().to_string(),
     })?;
     Ok(serde_json::json!({ "rules": config.rules }))
 }
@@ -537,12 +620,20 @@ fn main() {
             channel_status,
             channel_set,
             channel_fix_system,
+            channels_state,
+            channel_enable,
+            channel_set_port,
+            channel_set_pac,
+            channel_select_paid_profile,
             routing_status,
             routing_set_mode,
             pac_set,
             paid_profiles_list,
             paid_profile_add,
             paid_profile_delete,
+            paid_countries_list,
+            paid_country_select,
+            paid_countries_health,
             wg_creds_status,
             app_routes_list,
             app_route_add,

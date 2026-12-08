@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-routing-start"
+description = "Enables the app_routing_start command without any pre-configured scope."
+commands.allow = ["app_routing_start"]
+
+[[permission]]
+identifier = "deny-app-routing-start"
+description = "Denies the app_routing_start command without any pre-configured scope."
+commands.deny = ["app_routing_start"]

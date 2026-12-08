@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channels-state"
+description = "Enables the channels_state command without any pre-configured scope."
+commands.allow = ["channels_state"]
+
+[[permission]]
+identifier = "deny-channels-state"
+description = "Denies the channels_state command without any pre-configured scope."
+commands.deny = ["channels_state"]

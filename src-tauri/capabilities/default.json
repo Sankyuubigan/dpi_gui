@@ -46,6 +46,9 @@
     "allow-paid-profiles-list",
     "allow-paid-profile-add",
     "allow-paid-profile-delete",
+    "allow-paid-countries-list",
+    "allow-paid-country-select",
+    "allow-paid-countries-health",
     "allow-wg-creds-status",
     "allow-wg-creds-import",
     "allow-wg-creds-reset",
@@ -55,6 +58,18 @@
     "allow-awg-status",
     "allow-psiphon-status",
     "allow-channel-test-one",
-    "allow-channel-test-all"
+    "allow-channel-test-all",
+    "allow-app-routes-list",
+    "allow-app-route-add",
+    "allow-app-route-remove",
+    "allow-app-route-set-enabled",
+    "allow-app-routing-status",
+    "allow-app-routing-start",
+    "allow-app-routing-stop",
+    "allow-channels-state",
+    "allow-channel-enable",
+    "allow-channel-set-port",
+    "allow-channel-set-pac",
+    "allow-channel-select-paid-profile"
   ]
 }

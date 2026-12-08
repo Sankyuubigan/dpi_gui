@@ -52,6 +52,30 @@ export default function AboutSection() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [selected, setSelected] = useState("");
 
+  // В API плагина 0.2.0 у AppUpdate больше нет date/body: дата и заметки
+  // релиза остались только в истории релизов — подтягиваем запись найденной
+  // версии, чтобы карточка обновления не потеряла их.
+  const [updateRelease, setUpdateRelease] = useState<ReleaseInfo | null>(null);
+  useEffect(() => {
+    const v = st.update?.version;
+    if (st.status !== "available" || !v) {
+      setUpdateRelease(null);
+      return;
+    }
+    let cancelled = false;
+    getReleaseHistory()
+      .then((list) => {
+        if (!cancelled) setUpdateRelease(list.find((r) => r.version === v) || null);
+      })
+      .catch(() => {
+        // История недоступна — карточка покажет версию без даты/заметок.
+        if (!cancelled) setUpdateRelease(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [st.status, st.update?.version]);
+
   useEffect(() => {
     getVersion()
       .then(setVersion)
@@ -139,13 +163,13 @@ export default function AboutSection() {
               <p className="text-blue-800 font-semibold">
                 Доступна новая версия: {st.update.version}
               </p>
-              {st.update.date && (
+              {updateRelease?.pubDate && (
                 <p className="text-xs text-blue-600 mt-1">
-                  Опубликовано: {new Date(st.update.date).toLocaleString()}
+                  Опубликовано: {new Date(updateRelease.pubDate).toLocaleString()}
                 </p>
               )}
-              {st.update.body && (
-                <p className="text-sm text-gray-700 mt-2 whitespace-pre-wrap">{st.update.body}</p>
+              {updateRelease?.notes && (
+                <p className="text-sm text-gray-700 mt-2 whitespace-pre-wrap">{updateRelease.notes}</p>
               )}
               <button
                 onClick={() => updateStore.startUpdate()}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-enable"
+description = "Enables the channel_enable command without any pre-configured scope."
+commands.allow = ["channel_enable"]
+
+[[permission]]
+identifier = "deny-channel-enable"
+description = "Denies the channel_enable command without any pre-configured scope."
+commands.deny = ["channel_enable"]

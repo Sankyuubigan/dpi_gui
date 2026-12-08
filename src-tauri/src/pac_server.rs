@@ -95,7 +95,7 @@ fn pac_body() -> String {
             proxy_on,
             None,
             &[],
-            crate::proxy_core::PROXY_PORT,
+            crate::channels::pac_port(),
         ) {
             Ok(art) => art.pac_script,
             Err(e) => {
@@ -206,7 +206,7 @@ pub fn routing_status_json() -> Result<serde_json::Value, String> {
         "channel": crate::proxy_core::active_channel_id(),
         "pac_on": pac.as_deref() == Some(crate::routing::PAC_URL),
         "pac_url": pac.unwrap_or_default(),
-        "proxy_port": crate::proxy_core::PROXY_PORT,
+        "proxy_port": crate::channels::pac_port(),
         "pac_port": crate::routing::PAC_PORT,
     }))
 }

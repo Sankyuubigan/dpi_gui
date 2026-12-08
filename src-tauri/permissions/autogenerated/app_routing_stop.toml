@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-routing-stop"
+description = "Enables the app_routing_stop command without any pre-configured scope."
+commands.allow = ["app_routing_stop"]
+
+[[permission]]
+identifier = "deny-app-routing-stop"
+description = "Denies the app_routing_stop command without any pre-configured scope."
+commands.deny = ["app_routing_stop"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-route-set-enabled"
+description = "Enables the app_route_set_enabled command without any pre-configured scope."
+commands.allow = ["app_route_set_enabled"]
+
+[[permission]]
+identifier = "deny-app-route-set-enabled"
+description = "Denies the app_route_set_enabled command without any pre-configured scope."
+commands.deny = ["app_route_set_enabled"]

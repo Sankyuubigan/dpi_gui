@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-select-paid-profile"
+description = "Enables the channel_select_paid_profile command without any pre-configured scope."
+commands.allow = ["channel_select_paid_profile"]
+
+[[permission]]
+identifier = "deny-channel-select-paid-profile"
+description = "Denies the channel_select_paid_profile command without any pre-configured scope."
+commands.deny = ["channel_select_paid_profile"]
