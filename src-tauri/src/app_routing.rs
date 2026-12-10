@@ -226,17 +226,22 @@ pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
     if norm.is_empty() {
         return None;
     }
-    // Правило принадлежит каналу (08.12.26): релей один и всегда смотрит на
-    // порт ЖИВОГО канала, поэтому правило выключенного канала применять нельзя —
-    // иначе процесс ушёл бы в чужой (или мёртвый) порт. Движок выключен —
-    // фильтр не нужен: релей сам не трогает пакеты (проверка в app_capture_loop).
-    let live = crate::channels::id_of_live_mode();
+    // Правило принадлежит каналу (08.12.26): релей смотрит на порт канала
+    // правила, поэтому правило выключенного канала применять нельзя —
+    // иначе процесс ушёл бы в мёртвый порт. Движок выключен — фильтр не
+    // нужен: релей сам не трогает пакеты (проверка в app_capture_loop).
+    let live_ids = crate::proxy_core::live_instance_ids();
+    let live = if live_ids.is_empty() {
+        String::new()
+    } else {
+        live_ids.join(",")
+    };
     let mut best: Option<(usize, AppRoute, usize)> = None;
     for (i, route) in config.rules.iter().enumerate() {
         if !route.enabled {
             continue;
         }
-        if !live.is_empty() && !route.channel.is_empty() && route.channel != live {
+        if !live_ids.is_empty() && !route.channel.is_empty() && !live_ids.iter().any(|x| x == &route.channel) {
             continue;
         }
         let rv = normalize_path(&route.value);

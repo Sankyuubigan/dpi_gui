@@ -30,6 +30,8 @@ pub struct RelayFlow {
     pub local_port: u16,
     pub remote_ip: [u8; 4],
     pub remote_port: u16,
+    /// Канал правила, породившего флоу (мульти-инстанс): релею нужен ЕГО порт.
+    pub channel: String,
     pub last_seen: Instant,
 }
 
@@ -54,6 +56,8 @@ pub struct CaptureState {
     /// PIDы, которые никогда не редиректим.
     pub own_pid: u32,
     pub mihomo_pid: AtomicU32,
+    /// Все PID процессов mihomo.exe (мульти-инстанс: по процессу на канал).
+    pub mihomo_pids: Mutex<Vec<u32>>,
     /// Порт слушателя нашего TCP-релея.
     pub relay_port: u16,
     /// SYN-флоу, уже отправленные в релей: ключ → запись.
@@ -78,6 +82,7 @@ impl CaptureState {
             stop: AtomicBool::new(false),
             own_pid: std::process::id(),
             mihomo_pid: AtomicU32::new(0),
+            mihomo_pids: Mutex::new(Vec::new()),
             relay_port: RELAY_PORT,
             flows: Mutex::new(HashMap::new()),
             stats: Mutex::new(CaptureStats::default()),
@@ -90,22 +95,49 @@ impl CaptureState {
         use sysinfo::{ProcessesToUpdate, System};
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::All, false);
-        let pid = sys.processes().iter()
-            .find(|(_, p)| p.name().eq_ignore_ascii_case(crate::proxy_core::MIHOMO_EXE))
+        // Мульти-инстанс: mihomo-процессов может быть НЕСКОЛЬКО (по одному на
+        // канал) — исключаем из захвата все. mihomo_pid (статус JSON) = первый.
+        let mut pids: Vec<u32> = sys
+            .processes()
+            .iter()
+            .filter(|(_, p)| p.name().eq_ignore_ascii_case(crate::proxy_core::MIHOMO_EXE))
             .map(|(pid, _)| pid.as_u32())
-            .unwrap_or(0);
-        self.mihomo_pid.store(pid, Ordering::Relaxed);
+            .collect();
+        pids.sort_unstable();
+        self.mihomo_pid.store(pids.first().copied().unwrap_or(0), Ordering::Relaxed);
+        if let Ok(mut set) = self.mihomo_pids.lock() {
+            *set = pids;
+        }
     }
 
     /// Наш ли это PID (или mihomo) — первая проверка в обработчике; иначе
     /// получим бесконечную петлю recv→send.
     pub fn is_own_process(&self, pid: u32) -> bool {
-        pid == self.own_pid || (pid != 0 && pid == self.mihomo_pid.load(Ordering::Relaxed))
+        if pid == self.own_pid {
+            return true;
+        }
+        if pid != 0 && pid == self.mihomo_pid.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.mihomo_pids
+            .lock()
+            .map(|s| s.contains(&pid))
+            .unwrap_or(false)
     }
 
     /// Запомнить/обновить redirect-флоу; старые (>120 с) вычищаем, чтобы не
     /// выжечь память и порты на QUIC.
     pub fn remember_flow(&self, key: FlowKey, local_port: u16, remote: (IpAddr, u16)) -> RelayFlow {
+        self.remember_flow_ch(key, local_port, remote, String::new())
+    }
+
+    pub fn remember_flow_ch(
+        &self,
+        key: FlowKey,
+        local_port: u16,
+        remote: (IpAddr, u16),
+        channel: String,
+    ) -> RelayFlow {
         let remote_ip = match remote.0 {
             IpAddr::V4(v4) => v4.octets(),
             IpAddr::V6(_) => [0; 4], // v1: IPv6 не маршрутизируется
@@ -114,6 +146,7 @@ impl CaptureState {
             local_port,
             remote_ip,
             remote_port: remote.1,
+            channel,
             last_seen: Instant::now(),
         };
         if let Ok(mut map) = self.flows.lock() {
@@ -277,17 +310,25 @@ pub fn can_stop_windivert() -> bool {
 /// Фильтр NETWORK-хендла: только TCP/UDP, не impostor, без loopback и
 /// служебных портов (наш релей, mihomo proxy/API, winws-фильтр не ломаем).
 pub fn network_filter() -> String {
-    format!(
-        "(tcp or udp) and not impostor and not loopback \
-         and tcp.DstPort != {} and udp.DstPort != {} \
-         and tcp.SrcPort != {} and udp.SrcPort != {} \
-         and tcp.DstPort != {} and udp.DstPort != {} \
-         and tcp.SrcPort != {} and udp.SrcPort != {}",
-        crate::proxy_core::PROXY_PORT, crate::proxy_core::PROXY_PORT,
-        crate::proxy_core::PROXY_PORT, crate::proxy_core::PROXY_PORT,
-        crate::proxy_core::API_PORT, crate::proxy_core::API_PORT,
-        crate::proxy_core::API_PORT, crate::proxy_core::API_PORT,
-    )
+    // Мульти-инстанс: исключаем служебные порты ВСЕХ живых ядер (proxy+api
+    // каждого канала), боевые 7897/9097 — всегда (сирота дорестартной GUI).
+    let mut ports: Vec<u16> = vec![
+        crate::proxy_core::PROXY_PORT,
+        crate::proxy_core::API_PORT,
+    ];
+    for p in crate::proxy_core::live_service_ports() {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    let mut f = String::from("(tcp or udp) and not impostor and not loopback");
+    for p in &ports {
+        f.push_str(&format!(
+            " and tcp.DstPort != {} and udp.DstPort != {} and tcp.SrcPort != {} and udp.SrcPort != {}",
+            p, p, p, p
+        ));
+    }
+    f
 }
 
 /// Приватный/loopback/link-local адрес — не трогаем (референс ProxiFyre).

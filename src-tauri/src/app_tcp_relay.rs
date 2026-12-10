@@ -70,7 +70,11 @@ fn handle_connection(local: TcpStream, _peer: SocketAddr, state: Arc<CaptureStat
         IpAddr::V4(Ipv4Addr::from(remote_ip)),
         remote_port,
     );
-    let upstream = match app_socks::connect(target) {
+    // Порт канала правила (мульти-инстанс): флоу хранит channel.
+    let upstream_port = crate::proxy_core::port_for_channel_id(
+        remote_channel(&state, local_port).as_deref().unwrap_or(""),
+    );
+    let upstream = match app_socks::connect_with_port(target, upstream_port) {
         Ok(s) => s,
         Err(e) => {
             log::warn!("[AppRouting] SOCKS5 CONNECT {}: {}", target, e);
@@ -93,6 +97,10 @@ fn wait_for_remote(
         std::thread::sleep(Duration::from_millis(50));
     }
     None
+}
+
+fn remote_channel(state: &Arc<CaptureState>, local_port: u16) -> Option<String> {
+    state.find_by_local_port(local_port).map(|(_, f)| f.channel)
 }
 
 #[cfg(test)]

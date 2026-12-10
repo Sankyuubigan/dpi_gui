@@ -13,7 +13,7 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use crate::proxy_core::{port_alive, proxy_dir, API_PORT};
+use crate::proxy_core::{paid_api_port, port_alive, proxy_dir};
 
 /// Проба живости страны: та же, что у url-test профиля.
 const HEALTH_URL: &str = "https://captive.apple.com/generate_204";
@@ -94,7 +94,7 @@ fn secret() -> Option<String> {
 }
 
 fn api_get(path: &str, timeout: Duration) -> Result<Value, String> {
-    let url = format!("http://127.0.0.1:{}{}", API_PORT, path);
+    let url = format!("http://127.0.0.1:{}{}", paid_api_port(), path);
     let mut req = client(timeout)?.get(&url);
     if let Some(s) = secret() {
         req = req.bearer_auth(s);
@@ -112,7 +112,7 @@ fn api_get(path: &str, timeout: Duration) -> Result<Value, String> {
 }
 
 fn api_put(path: &str, body: Value) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{}{}", API_PORT, path);
+    let url = format!("http://127.0.0.1:{}{}", paid_api_port(), path);
     let mut req = client(Duration::from_secs(5))?.put(&url).json(&body);
     if let Some(s) = secret() {
         req = req.bearer_auth(s);
@@ -153,9 +153,9 @@ pub fn list() -> Result<Value, String> {
     if !paid_mode_active(&mode) {
         return Ok(unavailable("платный канал не включён"));
     }
-    if !port_alive(API_PORT) {
+    if !port_alive(paid_api_port()) {
         return Ok(unavailable(
-            "ядро канала не отвечает на 127.0.0.1:9097 — включи канал заново",
+            "ядро платного канала не отвечает на своём API-порту — включи канал заново",
         ));
     }
     let path = paid_config_path();

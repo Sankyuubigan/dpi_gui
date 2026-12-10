@@ -29,15 +29,76 @@ pub const API_PORT: u16 = 9097;
 /// выключить, канал 7897 переезжает к нам. Файлы Koala не трогаем.
 const KOALA_PROCESS: &str = "Koala Clash.exe";
 
-struct ChannelState {
+/// Экземпляр движка канала (этап 2, мульти-инстанс): каждый канал — СВОЙ
+/// mihomo со своим портом/API-портом/каталогом (-d), поэтому cache.db,
+/// провайдеры и выбор страны не дерутся между процессами.
+pub struct InstanceState {
     child: Option<Child>,
     mode: String,
+    port: u16,
+    api_port: u16,
+    dir: PathBuf,
 }
 
-static CHANNEL: Mutex<ChannelState> = Mutex::new(ChannelState {
-    child: None,
-    mode: String::new(),
-});
+struct ChannelTable {
+    /// Живые инстансы по id канала (channels.rs); id фиксирован типом.
+    instances: std::collections::HashMap<String, InstanceState>,
+    /// «Основной» канал для легаси-полей статуса/PAC: последний включённый.
+    primary: String,
+}
+
+static CHANNEL: std::sync::LazyLock<Mutex<ChannelTable>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(ChannelTable {
+            instances: std::collections::HashMap::new(),
+            primary: String::new(),
+        })
+    });
+
+/// Канал-владелец текущего warp_ops гарда (мульти-инстанс): порт/API-порт берутся
+/// по нему, а не по primary. Последний включённый warp-тип «забирает» гард.
+pub static GUARD_OWNER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn guard_owner_set(id: &str) {
+    if let Ok(mut g) = GUARD_OWNER.lock() {
+        *g = id.to_string();
+    }
+}
+
+pub fn guard_owner_id() -> String {
+    GUARD_OWNER.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Порт инстанса канала по id (None = инстанс не поднят).
+pub fn instance_port(id: &str) -> Option<u16> {
+    CHANNEL.lock().ok().and_then(|g| g.instances.get(id).map(|i| i.port))
+}
+
+/// API-порт инстанса канала по id (None = не поднят).
+pub fn instance_api_port(id: &str) -> Option<u16> {
+    CHANNEL.lock().ok().and_then(|g| g.instances.get(id).map(|i| i.api_port))
+}
+
+/// Порт инстанса канала по id правила релея: пустой channel / не поднят → боевой.
+pub fn port_for_channel_id(id: &str) -> u16 {
+    if id.is_empty() {
+        return PROXY_PORT;
+    }
+    instance_port(id).unwrap_or(PROXY_PORT)
+}
+
+/// Все служебные порты живых инстансов (WinDivert-фильтр перехватчика):
+/// proxy+api каждого поднятого ядра.
+pub fn live_service_ports() -> Vec<u16> {
+    let mut v = Vec::new();
+    if let Ok(g) = CHANNEL.lock() {
+        for i in g.instances.values() {
+            v.push(i.port);
+            v.push(i.api_port);
+        }
+    }
+    v
+}
 
 /// Флаг гарда запасного канала (reserve.rs): true = цикл здоровья работает.
 pub static GUARD_ON: AtomicBool = AtomicBool::new(false);
@@ -617,11 +678,30 @@ pub(crate) fn port_alive(port: u16) -> bool {
 /// Честный статус канала для фронта. Мёртвый процесс = не «активен» (§2.2):
 /// mode при этом может оставаться «paid», но running=false — честнее зелёного бейджа.
 pub fn status() -> serde_json::Value {
-    let (mode, has_child) = match CHANNEL.lock() {
-        Ok(g) => (g.mode.clone(), g.child.is_some()),
-        Err(_) => (String::from("off"), false),
+    let (mode, has_child, port) = match CHANNEL.lock() {
+        Ok(g) => match g.instances.get(&g.primary) {
+            Some(i) => (i.mode.clone(), i.child.is_some(), i.port),
+            None => (String::new(), false, PROXY_PORT),
+        },
+        Err(_) => (String::from("off"), false, PROXY_PORT),
     };
-    let port_alive = port_alive(PROXY_PORT);
+    let instances: Vec<Value> = match CHANNEL.lock() {
+        Ok(g) => g
+            .instances
+            .iter()
+            .map(|(id, i)| {
+                json!({
+                    "id": id,
+                    "mode": i.mode,
+                    "port": i.port,
+                    "api_port": i.api_port,
+                    "running": i.child.is_some() && port_alive(i.port),
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let port_alive = port_alive(port);
     // Человеческое имя канала из реестра юзера (id файла / «__wg__» → имя,
     // заданное юзером); «off» и незнакомый id — честная пустота.
     let mode_name = if mode.is_empty() {
@@ -642,7 +722,9 @@ pub fn status() -> serde_json::Value {
         "mode_name": mode_name,
         "running": has_child && port_alive,
         "proxy_alive": port_alive,
-        "proxy_port": PROXY_PORT,
+        "proxy_port": port,
+        // Мульти-инстанс (этап 2): живые каналы списком; primary — «основной».
+        "instances": instances,
         // DPI: прокси-порт не используется — UI рисует «выключен», не «мёртв».
         "dpi_mode": is_dpi,
         "dpi_note": if is_dpi { crate::dpi_channel::DPI_STATUS_NOTE } else { "" },
@@ -666,8 +748,41 @@ pub fn status() -> serde_json::Value {
 pub fn channel_mode() -> String {
     CHANNEL
         .lock()
-        .map(|g| g.mode.clone())
-        .unwrap_or_else(|_| String::from("off"))
+        .map(|g| {
+            g.instances
+                .get(&g.primary)
+                .map(|i| i.mode.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// Живые каналы сейчас: id-шники инстансов (мульти-инстанс, этап 2).
+/// Релей и фильтр правил сверяются с этим набором, а не с одним primary.
+pub fn live_instance_ids() -> Vec<String> {
+    CHANNEL
+        .lock()
+        .map(|g| g.instances.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Есть ли живой ПРОКСИ-инстанс (DPI-канал инстанс не создаёт — он не proxy).
+pub fn has_live_proxy_instance() -> bool {
+    CHANNEL.lock().map(|g| !g.instances.is_empty()).unwrap_or(false)
+}
+
+/// API-порт платного инстанса (paid_countries/reserve): если платный не поднят —
+/// честно боевой 9097, чтобы методы не падали раньше проверки port_alive.
+pub fn paid_api_port() -> u16 {
+    CHANNEL
+        .lock()
+        .map(|g| {
+            g.instances
+                .get(crate::channels::PAID)
+                .map(|i| i.api_port)
+                .unwrap_or(API_PORT)
+        })
+        .unwrap_or(API_PORT)
 }
 
 fn emit_log(app: &AppHandle, msg: String) {
@@ -877,14 +992,16 @@ fn kill_mihomo_any() {
         .args(["/F", "/IM", MIHOMO_EXE])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    // Child из CHANNEL добиваем вручную: taskkill снял процесс по имени, но
-    // handle должен закрыться, чтобы не копился зомби-дескриптор.
+    // Все инстансы погибли вместе с именем процесса: карта чистится, handle
+    // закрывается (зомби-дескриптор не копится).
     if let Ok(mut g) = CHANNEL.lock() {
-        if let Some(mut child) = g.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        for (_, mut inst) in g.instances.drain() {
+            if let Some(mut child) = inst.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
-        g.mode = String::from("off");
+        g.primary = String::new();
     }
 }
 
@@ -894,15 +1011,17 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     crate::psiphon::stop_sidecar(); // sidecar Psiphon умирает вместе с каналом
     let had_child = if let Ok(mut g) = CHANNEL.lock() {
-        let had = g.child.is_some();
-        if let Some(mut child) = g.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(a) = app {
-                emit_log(a, "Процесс mihomo остановлен.".into());
+        let had = !g.instances.is_empty();
+        for (_, mut inst) in g.instances.drain() {
+            if let Some(mut child) = inst.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(a) = app {
+                    emit_log(a, "Процесс mihomo остановлен.".into());
+                }
             }
         }
-        g.mode = String::from("off");
+        g.primary = String::new();
         had
     } else {
         false
@@ -918,22 +1037,88 @@ pub fn shutdown_for_exit() {
     stop_channel(None);
 }
 
-/// Старт mihomo с конфигом и ожидание живого порта. Ребёнок кладётся в CHANNEL.
-fn start_mihomo(app: &AppHandle, config_path: &PathBuf) -> Result<(), String> {
+/// Порты в тексте конфига: токены «:7897»/«: 7897» (mixed-port, listener,
+/// external-controller, адреса) меняются, только когда канал живёт не на
+/// боевом порту. Генераторы конфигов остаются с константами — SSOT портов
+/// здесь, в точке старта инстанса.
+fn patch_instance_ports(text: &str, port: u16, api_port: u16) -> String {
+    let mut t = text.to_string();
+    if port != PROXY_PORT {
+        t = t
+            .replace(&format!(":{}", PROXY_PORT), &format!(":{}", port))
+            .replace(&format!(": {}", PROXY_PORT), &format!(": {}", port));
+    }
+    if api_port != API_PORT {
+        t = t
+            .replace(&format!(":{}", API_PORT), &format!(":{}", api_port))
+            .replace(&format!(": {}", API_PORT), &format!(": {}", api_port));
+    }
+    t
+}
+
+/// Каталог инстанса: изолированный cache.db и копии провайдеров (mihomo ищет
+/// proxy-providers относительно -d). Два ядра на одном -d = конфликт cache.db
+/// (bbolt держит эксклюзивную блокировку) — каталог на канал обязателен.
+fn instance_dir(id: &str) -> PathBuf {
+    proxy_dir().join("instances").join(id)
+}
+
+/// Скопировать верхнеуровневые файлы proxy_dir в каталог инстанса (провайдеры,
+/// geo-файлы). mtime переносится fs::copy — сравнение размер+дата решает.
+fn sync_instance_files(dir: &PathBuf) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    let src = proxy_dir();
+    let entries = std::fs::read_dir(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let dst = dir.join(&name);
+        let need = match (std::fs::metadata(&dst), std::fs::metadata(&path)) {
+            (Ok(a), Ok(b)) => a.len() != b.len() || a.modified().ok() != b.modified().ok(),
+            _ => true,
+        };
+        if need {
+            std::fs::copy(&path, &dst)
+                .map_err(|e| format!("не копировать {} → {}: {}", path.display(), dst.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Старт mihomo-ИНСТАНСА канала: свой порт, API-порт и каталог. Ребёнок
+/// кладётся в карту инстансов по id канала.
+fn start_mihomo(
+    app: &AppHandle,
+    id: &str,
+    config_path: &PathBuf,
+    port: u16,
+    api_port: u16,
+) -> Result<(), String> {
     // Runtime-копия (AppData/runtime): боевой mihomo не лочит exe в бандле/
     // папке сборки — запущенный канал не мешает ни пересборке, ни обновлению
     // (инцидент 22.11.26: три случая os error 32 из-за процессов из release/bin).
     let mihomo_path = process::runtime_file(MIHOMO_EXE)?;
-    let work_dir = proxy_dir();
-    if !work_dir.exists() {
-        std::fs::create_dir_all(&work_dir).map_err(|e| format!("не создать {}: {}", work_dir.display(), e))?;
-    }
+    let work_dir = instance_dir(id);
+    sync_instance_files(&work_dir)?;
+
+    // Конфиг инстанса: исходник + порты этого инстанса (patch_instance_ports).
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("конфиг {} не прочитан: {}", config_path.display(), e))?;
+    let inst_config = work_dir.join("instance.yaml");
+    std::fs::write(&inst_config, patch_instance_ports(&text, port, api_port))
+        .map_err(|e| format!("не записать {}: {}", inst_config.display(), e))?;
 
     let mut child = Command::new(&mihomo_path)
         .arg("-d")
         .arg(&work_dir)
         .arg("-f")
-        .arg(config_path)
+        .arg(&inst_config)
         .current_dir(&work_dir)
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
@@ -967,7 +1152,7 @@ fn start_mihomo(app: &AppHandle, config_path: &PathBuf) -> Result<(), String> {
     // запас времени на их загрузку (медленная машина не должна дать ложный отказ).
     let mut up = false;
     for _ in 0..20 {
-        if port_alive(PROXY_PORT) {
+        if port_alive(port) {
             up = true;
             break;
         }
@@ -982,13 +1167,23 @@ fn start_mihomo(app: &AppHandle, config_path: &PathBuf) -> Result<(), String> {
         let _ = child.wait();
         return Err(format!(
             "Порт {} не поднялся за 10с — смотри логи mihomo во вкладке «Логи»",
-            PROXY_PORT
+            port
         ));
     }
-    emit_log(app, format!("Канал жив: порт {} принимает соединения.", PROXY_PORT));
+    emit_log(app, format!("Канал жив: порт {} принимает соединения.", port));
 
     if let Ok(mut g) = CHANNEL.lock() {
-        g.child = Some(child);
+        let entry = g.instances.entry(id.to_string()).or_insert_with(|| InstanceState {
+            child: None,
+            mode: String::new(),
+            port,
+            api_port,
+            dir: work_dir.clone(),
+        });
+        entry.child = Some(child);
+        entry.port = port;
+        entry.api_port = api_port;
+        entry.dir = work_dir.clone();
     }
     Ok(())
 }
@@ -1098,6 +1293,16 @@ fn validate_reserve_config() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Основной инстанс для легаси-полей (status/active_channel_id/channel_mode).
+fn set_primary(id: &str, mode: &str) {
+    if let Ok(mut g) = CHANNEL.lock() {
+        if let Some(inst) = g.instances.get_mut(id) {
+            inst.mode = mode.to_string();
+        }
+        g.primary = id.to_string();
+    }
+}
+
 /// Переключение канала. mode — id из реестра юзера: «off», «__wg__»
 /// (запасной WireGuard) или имя файла yaml-канала. Единственная бизнес-точка;
 /// команды фронта её вызывают. Гейты ДО убийства Koala: нечего включать —
@@ -1146,7 +1351,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::reserve::generate_reserve_config()?;
             let config_path = validate_reserve_config()?;
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::WG, &config_path, PROXY_PORT, API_PORT)?;
             // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
             // групп + домены нод живого канала (фейк ClientHello winws ломает
             // прокси-туннель изнутри — находка спеца 19.11.26).
@@ -1157,9 +1362,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::reserve::start_guard(app.clone());
             emit_log(app, "PMASQUE-канал: гард здоровья запущен (204×3 → рестарт).".into());
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::WG, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| String::from(WG_CHANNEL_NAME));
@@ -1183,7 +1386,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::warp::generate_warp_config()?;
             let config_path = crate::warp::validate_warp_config()?;
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::WARP, &config_path, PROXY_PORT, API_PORT)?;
             // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
             // групп + домены нод живого канала (фейк ClientHello winws ломает
             // туннель изнутри — находка спеца 19.11.26).
@@ -1197,11 +1400,9 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             // ложь. WARP-гард (ревью спеца п.3/п.5): trace через 7897 (правило
             // www.cloudflare.com→WARP гоняет пробу через туннель), warp=on/loc;
             // три неудачи подряд → перезапуск канала (залипание WG, mihomo #1856).
-            crate::warp_ops::start_guard(app.clone());
+            { guard_owner_set(crate::channels::WARP); crate::warp_ops::start_guard(app.clone()); }
             emit_log(app, "WARP-канал: health-check туннеля запущен (trace через 7897).".into());
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::WARP, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| String::from("WARP (Cloudflare)"));
@@ -1224,7 +1425,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::awg_config::generate_awg_config()?;
             let config_path = crate::awg_config::validate_awg_config()?;
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::AWG, &config_path, PROXY_PORT, API_PORT)?;
             if let Ok(text) = std::fs::read_to_string(&config_path) {
                 apply_channel_exclude(app, &text);
             } else {
@@ -1233,11 +1434,9 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             // Гард общий с WARP (warp_ops::guard_loop): для AWG trace идёт через
             // группу AWG WARP — это тот же WARP (warp=on), только amnezia-junk
             // сверху; три неудачи → рестарт канала (залипание WG, mihomo #1856).
-            crate::warp_ops::start_guard(app.clone());
+            { guard_owner_set(crate::channels::AWG); crate::warp_ops::start_guard(app.clone()); }
             emit_log(app, "AWG-канал: health-check туннеля запущен (trace через 7897).".into());
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::AWG, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| String::from("WARP AWG (YouTube)"));
@@ -1260,7 +1459,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::awg_config::generate_pawg_config()?;
             let config_path = crate::awg_config::validate_pawg_config()?;
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::PAWG, &config_path, PROXY_PORT, API_PORT)?;
             if let Ok(text) = std::fs::read_to_string(&config_path) {
                 apply_channel_exclude(app, &text);
             } else {
@@ -1268,11 +1467,9 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             // trace идёт через PROTON (loc=NL, warp=off) — гард по критерию
             // loc != RU (WARP-метка на чужом выходе не светится).
-            crate::warp_ops::start_guard(app.clone());
+            { guard_owner_set(crate::channels::PAWG); crate::warp_ops::start_guard(app.clone()); }
             emit_log(app, "Proton-over-AWG: health-check запущен (trace через 7897).".into());
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::PAWG, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| String::from("AWG Proton WARP (гео)"));
@@ -1295,7 +1492,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             crate::psiphon::generate_psiphon_config()?;
             let config_path = crate::psiphon::validate_psiphon_config()?;
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::PSIPHON, &config_path, PROXY_PORT, API_PORT)?;
             if let Ok(text) = std::fs::read_to_string(&config_path) {
                 apply_channel_exclude(app, &text);
             } else {
@@ -1307,11 +1504,9 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
                 kill_mihomo_any();
                 return Err(e);
             }
-            crate::warp_ops::start_guard(app.clone());
+            { guard_owner_set(crate::channels::PSIPHON); crate::warp_ops::start_guard(app.clone()); }
             emit_log(app, "Psiphon-канал: health-check запущен (trace → loc != RU).".into());
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::PSIPHON, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| String::from("Psiphon (резерв)"));
@@ -1333,9 +1528,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             }
             // winws без доменных списков (ResolveMode::AllTraffic).
             crate::process::start_winws_all_traffic(app, &profile)?;
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::DPI, mode);
             mark_active_channel(mode);
             emit_log(app, format!(
                 "[DPI] Канал «{}» включён (профиль «{}»). {}",
@@ -1357,7 +1550,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
                 emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
                 flush_dns();
             }
-            start_mihomo(app, &config_path)?;
+            start_mihomo(app, crate::channels::PAID, &config_path, PROXY_PORT, API_PORT)?;
             // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
             // групп + домены нод живого канала (фейк ClientHello winws ломает
             // прокси-туннель изнутри — находка спеца 19.11.26).
@@ -1366,9 +1559,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             } else {
                 emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
             }
-            if let Ok(mut g) = CHANNEL.lock() {
-                g.mode = mode.to_string();
-            }
+            set_primary(crate::channels::PAID, mode);
             mark_active_channel(mode);
             let name = entry_name_by_file(&read_registry(), mode)
                 .unwrap_or_else(|| mode.to_string());
@@ -1404,11 +1595,13 @@ fn apply_channel_exclude(app: &AppHandle, config_text: &str) {
 pub fn active_channel_id() -> String {
     match CHANNEL.lock() {
         Ok(g) => {
-            if g.mode.is_empty() {
-                String::from("off")
+            let empty = g.primary.is_empty();
+            let mode = if empty {
+                String::new()
             } else {
-                g.mode.clone()
-            }
+                g.instances.get(&g.primary).map(|i| i.mode.clone()).unwrap_or_default()
+            };
+            if mode.is_empty() { String::from("off") } else { mode }
         }
         Err(_) => String::from("off"),
     }
@@ -1418,20 +1611,38 @@ pub fn active_channel_id() -> String {
 /// живой канал → текст его конфига (домены нод). Вызывается из routing_set_mode
 /// после смены режимов. Ошибка — наверх честно (режимы сохранены, exclude старый).
 pub fn refresh_channel_exclude() -> Result<usize, String> {
-    let active = active_channel_id();
-    // DPI-канал: mihomo нет, channel-домены не нужны — пустой exclude.
-    if active == "off" || active == crate::dpi_channel::DPI_CHANNEL_ID {
+    // Мульти-инстанс: домены нод собираем по ВСЕМ живым mihomo-инстансам
+    // (union) — winws не должен дизсинкать ClientHello ни одного из них.
+    // DPI живёт без mihomo: если ни одного proxy-инстанса — пустой exclude.
+    let live = live_instance_ids();
+    if live.is_empty() {
         return crate::routing::write_channel_exclude(&[]);
     }
-    let path = if active == WG_CHANNEL_ID {
-        crate::reserve::reserve_profile_path()
-    } else {
-        proxy_dir().join("paid.yaml")
-    };
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("конфиг канала не прочитан ({}): {}", path.display(), e))?;
+    let mut nodes: Vec<String> = Vec::new();
+    for id in &live {
+        let path = if id == WG_CHANNEL_ID {
+            crate::reserve::reserve_profile_path()
+        } else {
+            instance_dir(id).join("instance.yaml")
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for d in crate::routing::node_domains_from_yaml(&text) {
+                    if !nodes.contains(&d) {
+                        nodes.push(d);
+                    }
+                }
+            }
+            Err(e) => {
+                // Честно: один конфиг не прочитан — остальные всё равно применяем,
+                // но ошибку возвращаем только если не прочитался ни один.
+                if live.len() == 1 {
+                    return Err(format!("конфиг канала не прочитан ({}): {}", path.display(), e));
+                }
+            }
+        }
+    }
     let modes = crate::routing::load_modes()?;
-    let nodes = crate::routing::node_domains_from_yaml(&text);
     let art = crate::routing::compile_from_fs(&modes, true, None, &nodes, PROXY_PORT)?;
     crate::routing::write_channel_exclude(&art.channel_exclude)
 }
@@ -1444,6 +1655,297 @@ fn mark_active_channel(file_id: &str) {
     let _ = write_registry(&reg);
 }
 
+
+/// Живая конфигурация канала для restart_instance: mode-строка инстанса.
+/// По id: встроенный тип = "__<id>__", paid = «__paid__» не бывает — paid инстанс
+/// хранит mode = id yaml-файла.
+fn instance_mode(id: &str) -> Option<String> {
+    if let Ok(g) = CHANNEL.lock() {
+        if let Some(i) = g.instances.get(id) {
+            return Some(if i.mode.is_empty() {
+                format!("__{}__", id)
+            } else {
+                i.mode.clone()
+            });
+        }
+    }
+    None
+}
+
+/// Перезапуск ОДНОГО инстанса гардом (reserve/warp_ops): тот же mode,
+/// тот же порт, только свой ребёнок. Чужие инстансы не трогаем —
+/// критично для мульти-инстанса (канал юзера живёт на том же хосте).
+pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
+    let mode = instance_mode(id)
+        .ok_or_else(|| format!("инстанс «{}» не поднят — рестарт невозможен", id))?;
+    match id {
+        crate::channels::WG => {
+            crate::reserve::generate_reserve_config()?;
+        }
+        crate::channels::WARP => {
+            crate::warp::generate_warp_config()?;
+        }
+        crate::channels::AWG => {
+            crate::awg_config::generate_awg_config()?;
+        }
+        crate::channels::PAWG => {
+            crate::awg_config::generate_pawg_config()?;
+        }
+        crate::channels::PSIPHON => {
+            crate::psiphon::generate_psiphon_config()?;
+        }
+        crate::channels::PAID => {
+            generate_paid_config(&mode)?;
+        }
+        _ => return Err(format!("неизвестный канал «{}»", id)),
+    }
+    let config_path = match id {
+        crate::channels::WG => validate_reserve_config()?,
+        crate::channels::WARP => crate::warp::validate_warp_config()?,
+        crate::channels::AWG => crate::awg_config::validate_awg_config()?,
+        crate::channels::PAWG => crate::awg_config::validate_pawg_config()?,
+        crate::channels::PSIPHON => crate::psiphon::validate_psiphon_config()?,
+        crate::channels::PAID => proxy_dir().join("paid.yaml"),
+        _ => unreachable!(),
+    };
+    let (port, api_port) = match (instance_port(id), instance_api_port(id)) {
+        (Some(p), Some(a)) => (p, a),
+        _ => (PROXY_PORT, API_PORT),
+    };
+    start_mihomo(app, id, &config_path, port, api_port)?;
+    set_primary(id, &mode);
+    Ok(format!("инстанс «{}» перезапущен (порт {}).", id, port))
+}
+
+/// Выключение ОДНОГО инстанса канала (этап 2): свой ребёнок + его конфиг/
+/// гард. Чужие инстансы живы. DPI-канал: stop_winws (winws сам по себе).
+/// После выключения channel-exclude собираю по ОСТАВШИМСЯ инстансам.
+pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
+    if id == crate::channels::DPI {
+        crate::process::stop_winws()?;
+        if let Ok(mut g) = CHANNEL.lock() {
+            if g.primary == id {
+                g.primary = String::new();
+            }
+        }
+        if let Err(e) = refresh_channel_exclude() {
+            emit_log(app, format!("[ROUTING] channel-exclude после выключения DPI не пересобран: {}", e));
+        }
+        return Ok("DPI-канал выключен.".into());
+    }
+    let mut killed = false;
+    if let Ok(mut g) = CHANNEL.lock() {
+        if let Some(mut inst) = g.instances.remove(id) {
+            if let Some(mut ch) = inst.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+                killed = true;
+            }
+        }
+        if g.primary == id {
+            g.primary = g.instances.keys().next().cloned().unwrap_or_default();
+        }
+    }
+    if id == crate::channels::PSIPHON {
+        crate::psiphon::stop_sidecar();
+    }
+    // Гард канала не должен крутиться впустую: wg-гард ligado к wg, warp-гард — к владельцу.
+    if id == crate::channels::WG {
+        GUARD_ON.store(false, Ordering::SeqCst);
+    }
+    if id == guard_owner_id() {
+        crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    }
+    if let Err(e) = refresh_channel_exclude() {
+        emit_log(app, format!("[ROUTING] channel-exclude после выключения «{}» не пересобран: {}", id, e));
+    }
+    Ok(if killed {
+        format!("Канал «{}» выключен.", id)
+    } else {
+        format!("Канал «{}» и так был выключен.", id)
+    })
+}
+
+/// Включение/выключение канала по ID (этап 2): мульти-инстанс.
+/// on=true: гейты -> свой порт (channels.json) -> старт инстанса. Чужие живые
+/// инстансы не трогаем. Порт-конфликт с живым инстансом — честная ошибка.
+/// on=false: stop_instance.
+pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, String> {
+    if !on {
+        return stop_instance(app, id);
+    }
+    // Гейты ДО любых убийств (тот же набор, что в channel_set).
+    match id {
+        crate::channels::WG => {
+            if !crate::reserve::has_wg_creds() {
+                return Err("Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»".into());
+            }
+            if !crate::warp::has_warp_account() {
+                return Err("Нет WARP-учётки для PMASQUE — зарегистрируй WARP-канал (1 клик) на вкладке «Канал»".into());
+            }
+        }
+        crate::channels::WARP => {
+            if !crate::warp::has_warp_account() {
+                return Err("Нет WARP-учётки — зарегистрируйся (1 клик) или импортируй wgcf .conf на вкладке «Канал»".into());
+            }
+        }
+        crate::channels::AWG => {
+            if !crate::awg::has_account() {
+                return Err("Нет AWG-учётки — нажми «Зарегистрировать» в карточке канала".into());
+            }
+        }
+        crate::channels::PAWG => {
+            if !crate::awg::has_account() || crate::reserve::load_creds().is_none() {
+                return Err("Proton-over-AWG требует AWG-учётку и WG-креды Proton (Запасной канал)".into());
+            }
+        }
+        crate::channels::PSIPHON => {
+            if !crate::warp::has_warp_account() {
+                return Err("Psiphon-канал ходит через WARP masque — сначала зарегистрируй WARP-канал (1 клик)".into());
+            }
+        }
+        crate::channels::PAID => {
+            let st = crate::channels::load_state();
+            let prof = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if prof.is_empty() {
+                return Err("платному каналу нужен профиль — импортируй .yaml и выбери его".into());
+            }
+        }
+        crate::channels::DPI => {
+            crate::dpi_channel::selected_profile()?;
+        }
+        _ => return Err(format!("неизвестный канал «{}»", id)),
+    }
+
+    let mode = if id == crate::channels::PAID {
+        let st = crate::channels::load_state();
+        st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+    } else {
+        format!("__{}__", id)
+    };
+    let (port, api_port) = if id == crate::channels::DPI {
+        (0, 0)
+    } else {
+        let p = crate::channels::port_for_mode(&mode);
+        (p, crate::channels::api_port(p))
+    };
+
+    // Конфликт портов с другим ЖИВЫМ инстансом — честная ошибка (не убиваем чужого).
+    if id != crate::channels::DPI {
+        if let Ok(g) = CHANNEL.lock() {
+            for (other_id, inst) in g.instances.iter() {
+                if other_id != id && (inst.port == port || inst.api_port == api_port) {
+                    return Err(format!(
+                        "порт {} занят живым каналом «{}» — выключи его или смени порт в карточке",
+                        port, other_id
+                    ));
+                }
+            }
+        }
+    }
+
+    // Koala Clash на первом включении (порт 7897) — как раньше.
+    kill_koala(app);
+
+    // DPI — отдельная ветка без mihomo.
+    if id == crate::channels::DPI {
+        let profile = crate::dpi_channel::selected_profile()?;
+        crate::process::start_winws_all_traffic(app, &profile)?;
+        set_primary(crate::channels::DPI, &mode);
+        mark_active_channel(&mode);
+        emit_log(app, format!("[DPI] Канал «{}» включён (профиль «{}»). {}", crate::dpi_channel::DPI_CHANNEL_NAME, profile, crate::dpi_channel::DPI_STATUS_NOTE));
+        return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
+    }
+
+    // Наш инстанс уже поднят — рестарт только его (kill только своего ребёнка).
+    let already = instance_port(id).is_some();
+    if already {
+        if let Ok(mut g) = CHANNEL.lock() {
+            if let Some(mut inst) = g.instances.remove(id) {
+                if let Some(mut ch) = inst.child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            }
+        }
+    }
+
+    // Чужие mihomo-сироты на нашем порту (остатки дорестартной GUI): порт занят
+    // процессом вне нашей карты — гасим по имени ТОЛЬКО если порт свободен
+    // после stop наших. kill_mihomo_any по имени в мульти-режиме НЕ зовём.
+    if port_alive(port) {
+        return Err(format!(
+            "порт {} уже занят чужим процессом (не нашим каналом) — закрой его или смени порт канала",
+            port
+        ));
+    }
+
+    let removed = cleanup_stale_fakeip();
+    if !removed.is_empty() {
+        emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
+        flush_dns();
+    }
+
+    let config_path = match id {
+        crate::channels::WG => {
+            crate::reserve::generate_reserve_config()?;
+            validate_reserve_config()?
+        }
+        crate::channels::WARP => {
+            crate::warp::generate_warp_config()?;
+            crate::warp::validate_warp_config()?
+        }
+        crate::channels::AWG => {
+            crate::awg_config::generate_awg_config()?;
+            crate::awg_config::validate_awg_config()?
+        }
+        crate::channels::PAWG => {
+            crate::awg_config::generate_pawg_config()?;
+            crate::awg_config::validate_pawg_config()?
+        }
+        crate::channels::PSIPHON => {
+            crate::psiphon::generate_psiphon_config()?;
+            crate::psiphon::validate_psiphon_config()?
+        }
+        crate::channels::PAID => generate_paid_config(&mode)?,
+        _ => unreachable!(),
+    };
+
+    start_mihomo(app, id, &config_path, port, api_port)?;
+
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        apply_channel_exclude(app, &text);
+    } else {
+        emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
+    }
+
+    // Sidecar Psiphon ПОСЛЕ mihomo (как в channel_set).
+    if id == crate::channels::PSIPHON {
+        if let Err(e) = crate::psiphon::start_sidecar(app) {
+            let _ = stop_instance(app, id);
+            return Err(e);
+        }
+    }
+
+    // Гарды — по владельцу инстанса.
+    match id {
+        crate::channels::WG => {
+            crate::reserve::start_guard(app.clone());
+            emit_log(app, "PMASQUE-канал: гард здоровья запущен (204×3 → рестарт).".into());
+        }
+        crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
+        | crate::channels::PSIPHON => {
+            guard_owner_set(id);
+            crate::warp_ops::start_guard(app.clone());
+            emit_log(app, "health-check туннеля запущен.".into());
+        }
+        _ => {}
+    }
+    set_primary(id, &mode);
+    mark_active_channel(&mode);
+    Ok(format!("Канал «{}» включён (порт {}).", id, port))
+}
+
 /// «Починить систему» — действие под честный баннер перехвата: гасим сторожа
 /// Koala и ЧУЖИЕ mihomo-процессы (ядро перехватчика обязано умереть ДО снятия
 /// маршрутов, иначе успеет накласть их заново; наш ребёнок, если канал
@@ -1453,7 +1955,10 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
     log.extend(stop_koala_watchdog());
 
-    let our_pid = CHANNEL.lock().ok().and_then(|g| g.child.as_ref().map(|c| c.id()));
+    let our_pid = CHANNEL
+        .lock()
+        .ok()
+        .and_then(|g| g.instances.values().find_map(|i| i.child.as_ref().map(|c| c.id())));
     let mut killed = Vec::new();
     if our_pid.is_none() {
         // Наш канал выключен: имя mihomo.exe в системе может носить только чужой.
@@ -1511,6 +2016,48 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
         emit_log(app, line.clone());
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod instance_ports_tests {
+    use super::{patch_instance_ports, port_for_channel_id, instance_port, API_PORT, PROXY_PORT};
+
+    const CFG: &str = "mixed-port: 7897\nexternal-controller: 127.0.0.1:9097\n\
+        proxies:\n  - name: x\n    server: example.com\n    port: 7897\n";
+
+    /// Боевые порты — текст не трогаем (идентичность).
+    #[test]
+    fn combat_ports_unchanged() {
+        assert_eq!(patch_instance_ports(CFG, PROXY_PORT, API_PORT), CFG);
+    }
+
+    /// Небоевой канал: mixed-port и external-controller переписываются,
+    /// голый `port: 7897` узла — тоже через «: 7897» (ожидаемо: порт юникон).
+    /// Главное — ни одного боевого токена не остаётся.
+    #[test]
+    fn custom_ports_rewritten() {
+        let out = patch_instance_ports(CFG, 7898, 9098);
+        assert!(out.contains("mixed-port: 7898"), "out: {}", out);
+        assert!(out.contains("127.0.0.1:9098"), "out: {}", out);
+        assert!(!out.contains(":7897"), "боевой порт не должен остаться: {}", out);
+        assert!(!out.contains(":9097"), "боевой API не должен остаться: {}", out);
+    }
+
+    /// Частичная замена: только proxy не боевой, API боевой — API не трогаем.
+    #[test]
+    fn partial_rewrite() {
+        let out = patch_instance_ports(CFG, 7901, API_PORT);
+        assert!(out.contains("mixed-port: 7901"));
+        assert!(out.contains("127.0.0.1:9097"));
+    }
+
+    /// port_for_channel_id: пустой/неподнятый канал — честный боевой фолбэк.
+    #[test]
+    fn port_for_unknown_channel_is_combat() {
+        assert_eq!(port_for_channel_id(""), PROXY_PORT);
+        assert_eq!(port_for_channel_id("__no_such_channel__"), PROXY_PORT);
+        assert!(instance_port("__no_such_channel__").is_none());
+    }
 }
 
 #[cfg(test)]

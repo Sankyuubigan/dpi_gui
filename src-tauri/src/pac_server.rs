@@ -248,8 +248,8 @@ pub fn routing_set_mode(
 
     // rules запасного канала генерируются из режимов → живой запасной
     // перезапускаем, чтобы применились. Платный не трогаем (см. доку выше).
-    if crate::proxy_core::active_channel_id() == crate::proxy_core::WG_CHANNEL_ID {
-        crate::proxy_core::channel_set(app, crate::proxy_core::WG_CHANNEL_ID)?;
+    if crate::proxy_core::instance_port(crate::channels::WG).is_some() {
+        crate::proxy_core::restart_instance(app, crate::channels::WG)?;
     }
 
     let mut reply = format!(

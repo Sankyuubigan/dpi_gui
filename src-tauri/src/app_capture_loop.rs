@@ -149,13 +149,19 @@ fn process_packet(
         reinject(state, handle, pkt, addr);
         return;
     }
-    // Активный канал должен быть реально поднят и быть ПРОКСИ: DPI-канал
-    // не поднимает 7897 — честно не трогаем пакеты и пишем в лог.
-    let active = crate::proxy_core::active_channel_id();
-    if active == "off" || active == crate::dpi_channel::DPI_CHANNEL_ID {
+    // Канал правила должен быть реально поднят как ПРОКСИ-инстанс (мульти):
+    // пустой channel = любой живой прокси. DPI-канал не поднимает порт —
+    // честно не трогаем пакеты.
+    let rule_channel = route.channel.clone();
+    let has_proxy = if rule_channel.is_empty() {
+        crate::proxy_core::has_live_proxy_instance()
+    } else {
+        crate::proxy_core::instance_port(&rule_channel).is_some()
+    };
+    if !has_proxy {
         log::warn!(
-            "[AppRouting] активный канал «{}» не является прокси — правило «active» не применяется",
-            active
+            "[AppRouting] канал правила «{}» не поднят как прокси — правило не применяется",
+            if rule_channel.is_empty() { "<любой>" } else { &rule_channel }
         );
         reinject(state, handle, pkt, addr);
         return;
@@ -175,7 +181,7 @@ fn process_packet(
         return;
     }
     let dst = IpAddr::V4(Ipv4Addr::from(info.dst));
-    state.remember_flow(key, state.relay_port, (dst, dport));
+    state.remember_flow_ch(key, state.relay_port, (dst, dport), rule_channel);
     match handle.send_packet(&rewritten, addr) {
         Ok(()) => state.bump_stat(|s| s.redirected += 1),
         Err(e) => {

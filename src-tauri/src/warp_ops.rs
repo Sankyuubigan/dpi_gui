@@ -217,8 +217,8 @@ fn reg_client(proxy: bool) -> Result<reqwest::blocking::Client, String> {
     let mut b = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15));
     if proxy {
         b = b.proxy(
-            reqwest::Proxy::all("http://127.0.0.1:7897")
-                .map_err(|e| format!("прокси 7897 не задан: {}", e))?,
+            reqwest::Proxy::all(format!("http://127.0.0.1:{}", crate::proxy_core::instance_port(crate::channels::WARP).unwrap_or(crate::proxy_core::PROXY_PORT)))
+                .map_err(|e| format!("прокси не задан: {}", e))?,
         );
     }
     b.build().map_err(|e| format!("HTTP-клиент не создан: {}", e))
@@ -253,7 +253,7 @@ fn register_warp(app: &AppHandle) -> Result<serde_json::Value, String> {
     let client = if channel_active {
         emit_log(
             app,
-            "[WARP] канал активен — регистрируюсь через 127.0.0.1:7897".into(),
+            "[WARP] канал активен — регистрируюсь через прокси живого канала".into(),
         );
         reg_client(true)?
     } else {
@@ -387,18 +387,23 @@ static GUARD_RESTARTING: AtomicBool = AtomicBool::new(false);
 /// www.cloudflare.com→WARP гоняет запрос через туннель; warp=on отличает
 /// живой туннель от ложного «сеть работает» (запрос ушёл DIRECT'ом).
 fn trace_probe() -> Result<(String, String), String> {
+    // Порт гарда = порт инстанса КАНАЛА-ВЛАДЕЛЬЦА гарда (мульти-инстанс):
+    // trace обязан идти через туннель именно этого канала, боевой 7897 тут
+    // может принадлежать другому каналу юзера.
+    let port = crate::proxy_core::instance_port(&crate::proxy_core::guard_owner_id())
+        .unwrap_or(crate::proxy_core::PROXY_PORT);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .proxy(
-            reqwest::Proxy::all("http://127.0.0.1:7897")
-                .map_err(|e| format!("прокси 7897 не задан: {}", e))?,
+            reqwest::Proxy::all(format!("http://127.0.0.1:{}", port))
+                .map_err(|e| format!("прокси {} не задан: {}", port, e))?,
         )
         .build()
         .map_err(|e| format!("HTTP-клиент не создан: {}", e))?;
     let text = client
         .get(TRACE_URL)
         .send()
-        .map_err(|e| format!("trace через 7897: {}", e))?
+        .map_err(|e| format!("trace через {}: {}", port, e))?
         .text()
         .map_err(|e| format!("trace-ответ не прочитан: {}", e))?;
     crate::warp::parse_trace(&text)
@@ -411,7 +416,10 @@ fn trace_probe() -> Result<(String, String), String> {
 /// delay-проба WARP-аутбаунда (CONNECT-IP реально поднимается — нода годится).
 /// Первая удачная остаётся текущей TR; ни одной живой — Ok(None).
 fn rotate_tr_node() -> Result<Option<String>, String> {
-    let api = format!("http://127.0.0.1:{}", crate::proxy_core::API_PORT);
+    // API-порт инстанса warp (TR-группа живёт в его ядре), боевой как фолбэк.
+    let api_port = crate::proxy_core::instance_api_port(crate::channels::WARP)
+        .unwrap_or(crate::proxy_core::API_PORT);
+    let api = format!("http://127.0.0.1:{}", api_port);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -517,7 +525,14 @@ fn guard_loop(app: AppHandle) {
         if !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
             break;
         }
-        let ch = crate::proxy_core::active_channel_id();
+        // Канал гарда = владелец (GUARD_OWNER). Мульти-инстанс: primary может
+        // быть другим каналом юзера — активный id тут больше не источник правды.
+        let owner = crate::proxy_core::guard_owner_id();
+        let ch = if crate::proxy_core::instance_port(&owner).is_some() {
+            owner
+        } else {
+            crate::proxy_core::active_channel_id()
+        };
         if !GUARD_CHANNELS.contains(&ch.as_str()) {
             break;
         }
@@ -600,7 +615,7 @@ fn guard_loop(app: AppHandle) {
                         false
                     };
                     if !rotated {
-                        match crate::proxy_core::channel_set(&app, &ch) {
+                        match crate::proxy_core::restart_instance(&app, &ch) {
                             Ok(msg) => emit_log(&app, format!("{} канал перезапущен: {}", tag, msg)),
                             Err(err) => emit_log(&app, format!("{} перезапуск не удался: {}", tag, err)),
                         }

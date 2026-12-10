@@ -102,7 +102,9 @@ fn emit_log(app: &AppHandle, msg: String) {
 /// Клиент для проб через канал (7897): всё, что идёт через него, вылетает
 /// через Proton-WG — это и есть SSOT-живость запасного канала.
 fn probe_client() -> Result<reqwest::blocking::Client, String> {
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", PROXY_PORT))
+    // Порт wg-инстанса (мульти-инстанс): боевой фолбэк, если инстанс не поднят.
+    let port = crate::proxy_core::instance_port(crate::channels::WG).unwrap_or(PROXY_PORT);
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", port))
         .map_err(|e| format!("плохой адрес прокси: {}", e))?;
     reqwest::blocking::Client::builder()
         .proxy(proxy)
@@ -173,7 +175,7 @@ fn guard_loop(app: AppHandle) {
         // Сон в мелких тиках: остановка гарда не ждёт минуту.
         for _ in 0..(HEALTH_INTERVAL.as_secs()) {
             if !GUARD_ON.load(Ordering::SeqCst)
-                || crate::proxy_core::active_channel_id() != crate::proxy_core::WG_CHANNEL_ID
+                || crate::proxy_core::instance_port(crate::channels::WG).is_none()
             {
                 emit_log(&app, "Гард PMASQUE остановлен.".into());
                 return;
@@ -217,7 +219,7 @@ fn guard_loop(app: AppHandle) {
                 g.restarts += 1;
             }
             save_state();
-            match crate::proxy_core::channel_set(&app, crate::proxy_core::WG_CHANNEL_ID) {
+            match crate::proxy_core::restart_instance(&app, crate::channels::WG) {
                 Ok(msg) => emit_log(&app, format!("PMASQUE: канал перезапущен: {}", msg)),
                 Err(e) => emit_log(&app, format!("PMASQUE: перезапуск не удался: {}", e)),
             }

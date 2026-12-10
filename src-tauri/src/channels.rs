@@ -182,6 +182,9 @@ pub fn id_of_live_mode() -> String {
 }
 
 /// Состояние для фронта: дескрипторы + сохранённый выбор + живой статус.
+/// running — по живому массиву instances ядра (мульти-инстанс, этап 2): карточка
+/// канала горит, только если его инстанс реально поднят (и порт жив). primary
+/// (live_id) остаётся для PAC/легаси-полей.
 pub fn state() -> Value {
     let st = load_state();
     let paid_profile = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("");
@@ -189,6 +192,17 @@ pub fn state() -> Value {
     let mode = live.get("mode").and_then(|v| v.as_str()).unwrap_or("off");
     let live_id = id_of_mode(mode, paid_profile);
     let pac = st.get("pac_channel").and_then(|v| v.as_str()).unwrap_or("");
+
+    let running_ids: std::collections::HashSet<String> = live
+        .get("instances")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|i| i.get("running").and_then(|r| r.as_bool()).unwrap_or(false))
+                .filter_map(|i| i.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let channels: Vec<Value> = CHANNELS
         .iter()
@@ -208,8 +222,8 @@ pub fn state() -> Value {
                 "port": if d.has_port { port } else { 0 },
                 "api_port": if d.has_port { api_port(port) } else { 0 },
                 "enabled": entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
-                // running — ЖИВОЕ состояние: канал поднят именно сейчас, процесс жив.
-                "running": live_id == d.id,
+                // running — ЖИВОЕ состояние: инстанс канала поднят и порт жив.
+                "running": running_ids.contains(d.id),
             })
         })
         .collect();
@@ -225,16 +239,18 @@ pub fn state() -> Value {
 }
 
 fn set_enabled_flag(st: &mut Value, id: &str) {
+    // Мульти-инстанс: флаг ставится ТОЛЬКО своему каналу; чужие включённые
+    // каналы не гасим (раньше один флаг на все — эксклюзив этап 1).
     if let Some(ch) = st.get_mut("channels").and_then(|v| v.as_object_mut()) {
-        for (cid, entry) in ch.iter_mut() {
-            entry["enabled"] = json!(cid == id);
+        if let Some(entry) = ch.get_mut(id) {
+            entry["enabled"] = json!(true);
         }
     }
 }
 
-fn clear_enabled(st: &mut Value) {
+fn clear_enabled(st: &mut Value, id: &str) {
     if let Some(ch) = st.get_mut("channels").and_then(|v| v.as_object_mut()) {
-        for entry in ch.values_mut() {
+        if let Some(entry) = ch.get_mut(id) {
             entry["enabled"] = json!(false);
         }
     }
@@ -248,8 +264,8 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
     let mut st = load_state();
 
     if !on {
-        crate::proxy_core::channel_set(app, "off")?;
-        clear_enabled(&mut st);
+        crate::proxy_core::channel_enable_id(app, id, false)?;
+        clear_enabled(&mut st, id);
         save_state(&st)?;
         return Ok(state());
     }
@@ -269,19 +285,7 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
         format!("__{}__", desc.id)
     };
 
-    let live = crate::proxy_core::status();
-    let live_mode = live.get("mode").and_then(|v| v.as_str()).unwrap_or("off");
-    let paid_profile = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("");
-    let live_id = id_of_mode(live_mode, paid_profile);
-    if !live_id.is_empty() && live_id != id {
-        let other = descriptor(&live_id).map(|d| d.title).unwrap_or(&live_id);
-        return Err(format!(
-            "сейчас включён «{}» — одновременная работа каналов появится на следующем этапе; выключи его",
-            other
-        ));
-    }
-
-    crate::proxy_core::channel_set(app, &mode)?;
+    crate::proxy_core::channel_enable_id(app, id, true)?;
     set_enabled_flag(&mut st, id);
     save_state(&st)?;
     Ok(state())

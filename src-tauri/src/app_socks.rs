@@ -10,7 +10,11 @@ const SOCKS5_PORT: u16 = 7897;
 
 /// Результат подключения к SOCKS5: готовый туннель к исходному destination.
 pub fn connect(target: SocketAddr) -> Result<TcpStream, String> {
-    let proxy = SocketAddr::from(([127, 0, 0, 1], SOCKS5_PORT));
+    connect_with_port(target, SOCKS5_PORT)
+}
+
+pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, String> {
+    let proxy = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&proxy, Duration::from_secs(5))
         .map_err(|e| format!("SOCKS5 {}: не подключиться: {}", proxy, e))?;
     stream.set_nodelay(true).ok();
@@ -128,7 +132,11 @@ impl UdpAssociate {
     /// Открыть UDP ASSOCIATE к `127.0.0.1:7897`. `client_udp` — адрес, который
     /// клиент (наш релей) уже слушает; mihomo вернёт адрес своего UDP-релея.
     pub fn open(client_udp: SocketAddr) -> Result<Self, String> {
-        let proxy = SocketAddr::from(([127, 0, 0, 1], SOCKS5_PORT));
+        Self::open_with_port(client_udp, SOCKS5_PORT)
+    }
+
+    pub fn open_with_port(client_udp: SocketAddr, port: u16) -> Result<Self, String> {
+        let proxy = SocketAddr::from(([127, 0, 0, 1], port));
         let mut control = TcpStream::connect_timeout(&proxy, Duration::from_secs(5))
             .map_err(|e| format!("SOCKS5 UDP ASSOCIATE connect: {}", e))?;
         control.write_all(&[0x05, 0x01, 0x00])
