@@ -268,6 +268,21 @@ pub fn has_enabled_rules() -> bool {
     load().map(|c| c.rules.iter().any(|r| r.enabled)).unwrap_or(false)
 }
 
+/// Включённые правила ИМЕННО этого канала (per-channel перехват, 11.12.26):
+/// пустой channel правила = легаси «любой» — каналу не атрибутируется.
+pub fn has_enabled_rules_for(channel: &str) -> bool {
+    load()
+        .map(|c| c.rules.iter().any(|r| r.enabled && r.channel == channel))
+        .unwrap_or(false)
+}
+
+/// Число включённых правил канала (статус перехватчика в UI).
+pub fn rules_for_channel_count(channel: &str) -> usize {
+    load()
+        .map(|c| c.rules.iter().filter(|r| r.enabled && r.channel == channel).count())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

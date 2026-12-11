@@ -77,13 +77,17 @@ pub struct CaptureStats {
 
 impl CaptureState {
     pub fn new() -> Self {
+        Self::new_with_port(RELAY_PORT)
+    }
+
+    pub fn new_with_port(relay_port: u16) -> Self {
         Self {
             running: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             own_pid: std::process::id(),
             mihomo_pid: AtomicU32::new(0),
             mihomo_pids: Mutex::new(Vec::new()),
-            relay_port: RELAY_PORT,
+            relay_port,
             flows: Mutex::new(HashMap::new()),
             stats: Mutex::new(CaptureStats::default()),
         }
@@ -201,101 +205,210 @@ impl CaptureState {
     }
 }
 
-/// Глобальное состояние перехватчика. `Mutex` — один writer за раз (recv-цикл),
-/// остальные только читают флаги/статистику.
-pub static CAPTURE: Mutex<Option<Arc<CaptureState>>> = Mutex::new(None);
+/// Per-channel перехватчики (11.12.26): у КАЖДОГО канала свой CaptureState
+/// (свой relay-порт, таблица флоу, статистика) и свой чекбокс в карточке.
+/// NETWORK-хендл WinDivert — ОДИН общий диспетчер (`app_capture_loop::run`):
+/// несколько NETWORK-хендлов видят чужие пакеты и гоняют их друг другу
+/// (петля/потеря) — железное ограничение WinDivert, не лень. Диспетчер жив,
+/// пока жив хотя бы один включённый релей канала.
+pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<CaptureState>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// Потоки перехватчика (recv-цикл + релей), чтобы `stop()` дождался закрытия
-/// WinDivert-хендла перед тем, как разрешить `sc stop WinDivert`.
-static THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Поток релея канала (по одному на канал), чтобы `stop_channel` дождался
+/// закрытия слушателя; диспетчер — отдельно (DISPATCH_THREAD).
+static RELAY_THREADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// Запустить перехватчик. Идемпотентно: повторный вызов при уже running —
-/// честный `Ok(false)`, без второго WinDivert-хендла.
-pub fn start() -> Result<bool, String> {
-    if !crate::app_routing::has_enabled_rules() {
-        return Ok(false); // нечего перехватывать — лишний хендл не открываем
+/// Поток общего NETWORK-диспетчера. Жив, пока есть хоть один включённый канал.
+static DISPATCH_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Relay-порт канала: RELAY_PORT + индекс в channels::CHANNELS (paid=58000,
+/// wg=58002, warp=58003, awg=58004, pawg=58005, psiphon=58006; dpi порта нет).
+pub fn relay_port_for(channel: &str) -> u16 {
+    let idx = crate::channels::CHANNELS
+        .iter()
+        .position(|d| d.id == channel)
+        .unwrap_or(0) as u16;
+    RELAY_PORT + idx
+}
+
+/// Живой CaptureState канала (None = перехват канала выключен).
+pub fn state_for(channel: &str) -> Option<Arc<CaptureState>> {
+    CAPTURES.lock().ok().and_then(|m| m.get(channel).cloned())
+}
+
+/// Все включённые каналы перехвата (id + состояние) — диспетчеру и статусу.
+pub fn active_states() -> Vec<(String, Arc<CaptureState>)> {
+    CAPTURES
+        .lock()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
+        .unwrap_or_default()
+}
+
+/// Запустить перехват КАНАЛА: свой релей (свой порт) + общий диспетчер, если
+/// ещё не жив. Идемпотентно: повторный вызов при running — честный Ok(false).
+/// Гейты: у канала есть включённые правила и его proxy-инстанс поднят —
+/// иначе честная ошибка (UI покажет, релей впустую не крутим).
+pub fn start_channel(channel: &str) -> Result<bool, String> {
+    if state_for(channel).map(|st| st.running.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Ok(false);
     }
-    if let Ok(guard) = CAPTURE.lock() {
-        if let Some(st) = guard.as_ref() {
-            if st.running.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
-        }
+    if !crate::app_routing::has_enabled_rules_for(channel) {
+        return Err(format!(
+            "у канала «{}» нет включённых правил перехвата — добавь правило в карточке канала",
+            channel
+        ));
     }
-    let state = Arc::new(CaptureState::new());
+    if crate::proxy_core::instance_port(channel).is_none() {
+        return Err(format!(
+            "канал «{}» не включён как прокси — сначала включи канал, потом перехват",
+            channel
+        ));
+    }
+    let state = Arc::new(CaptureState::new_with_port(relay_port_for(channel)));
     state.running.store(true, Ordering::Relaxed);
     state.stop.store(false, Ordering::Relaxed);
+    state.refresh_mihomo_pid();
 
-    // Релей поднимаем ДО NETWORK-хендла: иначе SYN придёт в никуда.
+    // Релей канала ДО диспетчера: иначе SYN придёт в никуда.
     let relay_state = Arc::clone(&state);
     let relay = std::thread::Builder::new()
-        .name("dpi-app-relay".into())
+        .name(format!("dpi-app-relay-{}", channel))
         .spawn(move || {
             if let Err(e) = crate::app_tcp_relay::serve(relay_state) {
                 log::warn!("[AppRouting] релей остановлен: {}", e);
             }
         })
-        .map_err(|e| format!("релей-тред не стартовал: {}", e))?;
+        .map_err(|e| format!("релей-тред канала «{}» не стартовал: {}", channel, e))?;
 
-    let cap_state = Arc::clone(&state);
-    let capture = std::thread::Builder::new()
-        .name("dpi-app-capture".into())
-        .spawn(move || {
-            if let Err(e) = crate::app_capture_loop::run(cap_state) {
-                log::warn!("[AppRouting] NETWORK-цикл остановлен: {}", e);
-            }
-        })
-        .map_err(|e| format!("capture-тред не стартовал: {}", e))?;
-
-    if let Ok(mut t) = THREADS.lock() {
-        t.push(relay);
-        t.push(capture);
+    if let Ok(mut m) = CAPTURES.lock() {
+        m.insert(channel.to_string(), Arc::clone(&state));
     }
-    if let Ok(mut guard) = CAPTURE.lock() {
-        *guard = Some(state);
+    if let Ok(mut m) = RELAY_THREADS.lock() {
+        m.insert(channel.to_string(), relay);
     }
-    log::info!("[AppRouting] перехватчик запущен");
+    ensure_dispatcher();
+    log::info!("[AppRouting] перехват канала «{}» запущен (релей порт {})", channel, state.relay_port);
     Ok(true)
 }
 
-/// Остановить перехватчик и ДОЖДАТЬСЯ закрытия WinDivert-хендла.
-/// Только после этого `can_stop_windivert()` даст зелёный свет `sc stop`.
-pub fn stop() {
-    let state = CAPTURE.lock().ok().and_then(|g| g.clone());
+/// Поднять общий NETWORK-диспетчер, если не жив. Один хендл на всех —
+/// см. комментарий у CAPTURES.
+fn ensure_dispatcher() {
+    let alive = DISPATCH_THREAD
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    if alive {
+        return;
+    }
+    let dispatch = std::thread::Builder::new()
+        .name("dpi-app-capture".into())
+        .spawn(move || {
+            if let Err(e) = crate::app_capture_loop::run() {
+                log::warn!("[AppRouting] NETWORK-диспетчер остановлен: {}", e);
+            }
+        });
+    match dispatch {
+        Ok(t) => {
+            if let Ok(mut g) = DISPATCH_THREAD.lock() {
+                *g = Some(t);
+            }
+        }
+        Err(e) => log::warn!("[AppRouting] NETWORK-диспетчер не стартовал: {}", e),
+    }
+}
+
+/// Остановить перехват ОДНОГО канала: его релей + состояние. Диспетчер
+/// останавливается, только когда каналов не осталось.
+pub fn stop_channel(channel: &str) {
+    let state = CAPTURES
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(channel));
     if let Some(st) = state {
         st.stop.store(true, Ordering::Relaxed);
         st.running.store(false, Ordering::Relaxed);
     }
-    if let Ok(mut threads) = THREADS.lock() {
-        for t in threads.drain(..) {
+    if let Ok(mut m) = RELAY_THREADS.lock() {
+        if let Some(t) = m.remove(channel) {
             let _ = t.join();
         }
     }
-    if let Ok(mut guard) = CAPTURE.lock() {
-        *guard = None;
+    if active_states().is_empty() {
+        stop_dispatcher();
     }
-    log::info!("[AppRouting] перехватчик остановлен, хендлы закрыты");
+    log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
 }
 
-/// Статус для UI (running/счётчики/пид mihomo).
-pub fn status_json() -> serde_json::Value {
-    let state = CAPTURE.lock().ok().and_then(|g| g.clone());
-    match state {
-        Some(st) => {
-            let mut v = st.stats_json();
-            if let Some(m) = v.as_object_mut() {
-                m.insert("mihomo_pid".into(), serde_json::json!(st.mihomo_pid.load(Ordering::Relaxed)));
-                m.insert("rules".into(), serde_json::json!(crate::app_routing::load().map(|c| c.rules.len()).unwrap_or(0)));
-            }
-            v
+fn stop_dispatcher() {
+    if let Ok(mut g) = DISPATCH_THREAD.lock() {
+        if let Some(t) = g.take() {
+            // Диспетчер крутится в run() с проверкой active_states() —
+            // пустая карта каналов = выход в следующем тике цикла.
+            let _ = t.join();
         }
-        None => serde_json::json!({
-            "running": false, "relay_port": RELAY_PORT,
-            "flows": 0, "passthrough": 0, "redirected": 0,
-            "reinjected": 0, "direct": 0, "errors": 0,
-            "mihomo_pid": 0, "rules": 0,
-        }),
     }
+}
+
+/// ПОЛНАЯ остановка всех перехватчиков (stop_winws зовёт перед
+/// `sc stop WinDivert`): все каналы + диспетчер, дождаться закрытия хендлов.
+/// Только после этого `can_stop_windivert()` даст зелёный свет.
+pub fn stop() {
+    let channels: Vec<String> = CAPTURES
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    for ch in channels {
+        stop_channel(&ch);
+    }
+    stop_dispatcher();
+    log::info!("[AppRouting] перехватчик полностью остановлен, хендлы закрыты");
+}
+
+/// Compat: старый вызов start() без канала = старт ПЕРВОГО канала с правилами
+/// (легаси-вызовы). Новый UI зовёт start_channel(id) напрямую.
+pub fn start() -> Result<bool, String> {
+    let candidate = crate::channels::CHANNELS
+        .iter()
+        .find(|d| d.has_port && crate::app_routing::has_enabled_rules_for(d.id))
+        .map(|d| d.id.to_string());
+    match candidate {
+        Some(id) => start_channel(&id),
+        None => Ok(false),
+    }
+}
+
+/// Статус для UI: per-channel массив + суммарные поля (compat со старым фронтом:
+/// running = хоть один канал активен, счётчики = сумма по каналам).
+pub fn status_json() -> serde_json::Value {
+    let states = active_states();
+    let mut channels = Vec::new();
+    let (mut tot_redir, mut tot_err, mut tot_reinj, mut tot_flow) = (0u64, 0u64, 0u64, 0usize);
+    for (id, st) in &states {
+        let mut v = st.stats_json();
+        let rules = crate::app_routing::rules_for_channel_count(id);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("id".into(), serde_json::json!(id));
+            o.insert("rules".into(), serde_json::json!(rules));
+        }
+        tot_redir += st.stats.lock().map(|g| g.redirected).unwrap_or(0);
+        tot_err += st.stats.lock().map(|g| g.errors).unwrap_or(0);
+        tot_reinj += st.stats.lock().map(|g| g.reinjected).unwrap_or(0);
+        tot_flow += st.flows.lock().map(|g| g.len()).unwrap_or(0);
+        channels.push(v);
+    }
+    let running = channels.iter().any(|v| v.get("running").and_then(|r| r.as_bool()).unwrap_or(false));
+    serde_json::json!({
+        "running": running,
+        "relay_port": RELAY_PORT,
+        "flows": tot_flow,
+        "passthrough": 0, "redirected": tot_redir,
+        "reinjected": tot_reinj, "direct": 0, "errors": tot_err,
+        "mihomo_pid": states.first().map(|(_, s)| s.mihomo_pid.load(Ordering::Relaxed)).unwrap_or(0),
+        "rules": crate::app_routing::load().map(|c| c.rules.len()).unwrap_or(0),
+        "channels": channels,
+    })
 }
 
 /// Сколько WinDivert-хендлов приложения сейчас открыто. `sc stop WinDivert`

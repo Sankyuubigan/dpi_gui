@@ -66,6 +66,7 @@
     "allow-app-routing-status",
     "allow-app-routing-start",
     "allow-app-routing-stop",
+    "allow-channel-set-intercept",
     "allow-channels-state",
     "allow-channel-enable",
     "allow-channel-set-port",

@@ -551,15 +551,19 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     }
   };
 
-  const startRelay = async () => {
+  // Per-channel перехват (11.12.26): чекбокс у карточки канала стартует/гасит
+  // ТОЛЬКО релей этого канала; общий NETWORK-диспетчер поднимается сам.
+  const toggleChannelIntercept = async (id: string, on: boolean) => {
     if (relayBusy) return;
     setRelayBusy(true);
     try {
-      const r: any = await invoke("app_routing_start");
-      setRelay(r?.status ?? null);
-      logMsg(r?.started ? "Перехват: релей запущен." : "Перехват: релей уже работает / нет включённых правил.");
+      await invoke("channel_set_intercept", { id, on });
+      const r: any = await invoke(on ? "app_routing_start" : "app_routing_stop", { channel: id });
+      setRelay(r?.status ?? r ?? null);
+      logMsg(on ? `Перехват: релей канала «${titleFor(id)}» запущен.` : `Перехват: релей канала «${titleFor(id)}» остановлен.`);
     } catch (e: any) {
-      logMsg(`Перехват: не запустить релей — ${e}`);
+      logMsg(`Перехват: канал «${titleFor(id)}» — ${e}`);
+      try { await invoke("channel_set_intercept", { id, on: !on }); } catch { /* откат флага */ }
     } finally {
       setRelayBusy(false);
     }
@@ -569,11 +573,11 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     if (relayBusy) return;
     setRelayBusy(true);
     try {
-      const r: any = await invoke("app_routing_stop");
+      const r: any = await invoke("app_routing_stop", { channel: "" });
       setRelay(r ?? null);
-      logMsg("Перехват: релей остановлен.");
+      logMsg("Перехват: все релеи остановлены.");
     } catch (e: any) {
-      logMsg(`Перехват: не остановить релей — ${e}`);
+      logMsg(`Перехват: не остановить релеи — ${e}`);
     } finally {
       setRelayBusy(false);
     }
@@ -587,6 +591,9 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
       .filter(({ r }) => (r.channel || "") === c.id);
     return {
       card: c, isLive, isDead, channelBusy, missing: missingFor(c.id),
+      interceptOn: Boolean((c as any).intercept),
+      interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
+      onInterceptToggle: toggleChannelIntercept, relayBusy,
       testResult: testCache.results[testKeyFor(c.id)], testRunning: testCache.running,
       portDraft, livePort: ch?.proxy_port, myRules, ruleDrafts,
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
@@ -748,30 +755,28 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
           )}
         </div>
 
-        {/* Общий релей перехвата: правила у каналов свои, релей — один. */}
+        {/* Перехват per-channel: чекбокс у карточки канала; здесь только сводка. */}
         <div className="mt-2 text-sm flex items-center gap-2 flex-wrap">
-          <span className="text-gray-600">Перехват программ (релей):</span>
-          {relay?.running ? (
-            <span className="text-green-700 font-semibold">
-              ● активен · редирект {relay.redirected} · ошибок {relay.errors}
-            </span>
-          ) : (
-            <span className="text-gray-500">○ выключен</span>
+          <span className="text-gray-600">Перехват программ:</span>
+          {(() => {
+            const act = (relay?.channels ?? []).filter((x: any) => x.running);
+            return act.length > 0 ? (
+              <span className="text-green-700 font-semibold">
+                ● активен у {act.length} канал(ов) · редирект {relay.redirected} · ошибок {relay.errors}
+              </span>
+            ) : (
+              <span className="text-gray-500">○ у включённых каналов выключен (чекбокс в карточке канала)</span>
+            );
+          })()}
+          {relay?.running && (
+            <button
+              onClick={stopRelay}
+              disabled={relayBusy}
+              className="px-3 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 text-xs font-semibold"
+            >
+              Выключить все релеи
+            </button>
           )}
-          <button
-            onClick={startRelay}
-            disabled={relayBusy}
-            className="px-3 py-1 rounded border border-green-300 text-green-700 hover:bg-green-50 text-xs font-semibold"
-          >
-            Включить релей
-          </button>
-          <button
-            onClick={stopRelay}
-            disabled={relayBusy}
-            className="px-3 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 text-xs font-semibold"
-          >
-            Выключить
-          </button>
         </div>
 
         {chState?.pac_channel && (

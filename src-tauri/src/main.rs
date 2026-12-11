@@ -573,15 +573,24 @@ fn app_routing_status() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn app_routing_start() -> Result<serde_json::Value, String> {
-    let started = app_capture::start()?;
-    Ok(serde_json::json!({ "started": started, "status": app_capture::status_json() }))
+fn app_routing_start(channel: String) -> Result<serde_json::Value, String> {
+    let started = app_capture::start_channel(&channel)?;
+    Ok(serde_json::json!({ "started": started, "channel": channel, "status": app_capture::status_json() }))
 }
 
 #[tauri::command]
-fn app_routing_stop() -> Result<serde_json::Value, String> {
-    app_capture::stop();
+fn app_routing_stop(channel: String) -> Result<serde_json::Value, String> {
+    if channel.is_empty() {
+        app_capture::stop();
+    } else {
+        app_capture::stop_channel(&channel);
+    }
     Ok(app_capture::status_json())
+}
+
+#[tauri::command]
+fn channel_set_intercept(id: String, on: bool) -> Result<serde_json::Value, String> {
+    channels::set_intercept(&id, on)
 }
 
 fn main() {
@@ -624,6 +633,7 @@ fn main() {
             channel_enable,
             channel_set_port,
             channel_set_pac,
+            channel_set_intercept,
             channel_select_paid_profile,
             routing_status,
             routing_set_mode,

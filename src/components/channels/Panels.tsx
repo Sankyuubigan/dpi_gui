@@ -368,17 +368,28 @@ function PsiphonPanel({ p }: { p: any }) {
 
 /** Перехват программ у ЭТОГО канала: правила свои, остальные процессы идут напрямую. */
 export function InterceptBlock({ p }: { p: any }) {
-  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule } = p;
+  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule, interceptOn, interceptRunning, onInterceptToggle, relayBusy } = p;
   const d = ruleDrafts[card.id] || { kind: "exe", value: "" };
   return (
     <div className="mt-3 border border-gray-200 rounded-lg p-3">
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="font-semibold text-gray-800 text-sm">Перехват программ</span>
+        <label className="flex items-center gap-1.5 font-semibold text-gray-800 text-sm cursor-pointer">
+          <input
+            type="checkbox"
+            checked={Boolean(interceptOn)}
+            disabled={!isLive || relayBusy}
+            onChange={(e) => onInterceptToggle(card.id, e.target.checked)}
+            title={isLive ? "Включить/выключить перехват программ этого канала" : "Сначала включи канал"}
+          />
+          Перехват программ
+        </label>
         <span className="text-xs text-gray-500">
           {myRules.length} правил · остальные программы идут напрямую
         </span>
-        {isLive ? (
-          <span className="text-xs font-semibold text-green-700">● правила активны</span>
+        {interceptRunning ? (
+          <span className="text-xs font-semibold text-green-700">● релей активен</span>
+        ) : isLive ? (
+          <span className="text-xs text-gray-500">релей выключен — включи чекбокс</span>
         ) : (
           <span className="text-xs text-gray-400">правила начнут работать, когда канал включён</span>
         )}

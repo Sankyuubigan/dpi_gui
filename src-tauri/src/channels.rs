@@ -126,6 +126,9 @@ pub fn load_state() -> Value {
                 if let Some(en) = entry.get("enabled").and_then(|v| v.as_bool()) {
                     slot["enabled"] = json!(en);
                 }
+                if let Some(iv) = entry.get("intercept").and_then(|v| v.as_bool()) {
+                    slot["intercept"] = json!(iv);
+                }
                 if let Some(p) = entry.get("port").and_then(|v| v.as_u64()) {
                     if let Ok(p) = u16::try_from(p) {
                         slot["port"] = json!(p);
@@ -224,6 +227,9 @@ pub fn state() -> Value {
                 "enabled": entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                 // running — ЖИВОЕ состояние: инстанс канала поднят и порт жив.
                 "running": running_ids.contains(d.id),
+                // intercept — чекбокс перехвата ЭТОГО канала (желаемое состояние,
+                // переживает рестарт; живой старт релея — app_routing_status).
+                "intercept": entry.get("intercept").and_then(|v| v.as_bool()).unwrap_or(false),
             })
         })
         .collect();
@@ -287,6 +293,19 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
 
     crate::proxy_core::channel_enable_id(app, id, true)?;
     set_enabled_flag(&mut st, id);
+    save_state(&st)?;
+    Ok(state())
+}
+
+/// Чекбокс перехвата канала (per-channel, 11.12.26): желаемое состояние в
+/// channels.json. Живой релей стартует/гасится отдельно (app_routing_start/stop).
+pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
+    let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    if !desc.has_port {
+        return Err(format!("у канала «{}» нет прокси-порта — перехватывать нечего", desc.title));
+    }
+    let mut st = load_state();
+    st["channels"][id]["intercept"] = json!(on);
     save_state(&st)?;
     Ok(state())
 }

@@ -14,14 +14,16 @@ const RECV_BUF: usize = 0xFFFF;
 
 /// Открыть NETWORK-хендл с приоритетом +1000 и крутить recv-цикл, пока не
 /// выставлен `state.stop`. Все не-наши пакеты реинжектируются как есть.
-pub fn run(state: Arc<CaptureState>) -> Result<(), String> {
+pub fn run() -> Result<(), String> {
     let filter = app_capture::network_filter();
     let handle = win_divert::open_capture_handle_with_priority(
         &filter,
         win_divert::APP_ROUTE_PRIORITY,
     ).map_err(|e| format!("WinDivert NETWORK открыть не удалось: {}", e))?;
     app_capture::WINDIVERT_HANDLES.fetch_add(1, Ordering::SeqCst);
-    state.refresh_mihomo_pid();
+    for (_, st) in app_capture::active_states() {
+        st.refresh_mihomo_pid();
+    }
 
     log::info!("[AppRouting] NETWORK-хендл открыт (приоритет +1000)");
 
@@ -32,17 +34,21 @@ pub fn run(state: Arc<CaptureState>) -> Result<(), String> {
         reserved2: 0,
         union_data: [0u8; 64],
     };
-    while !state.stop.load(Ordering::Relaxed) {
+    // Диспетчер жив, пока жив хоть один включённый перехват канала:
+    // stop последнего канала в карте = выход в следующем тике (см. stop_dispatcher).
+    while !app_capture::active_states().is_empty() {
         let n = match win_divert::recv_raw_packet(handle.raw(), &mut buf, &mut addr) {
             Ok(n) => n,
             Err(e) => {
-                if state.stop.load(Ordering::Relaxed) {
+                if app_capture::active_states().is_empty() {
                     break;
                 }
                 // Код 995 = ERROR_OPERATION_ABORTED (shutdown_read/закрытие).
                 if e.code != 995 {
                     log::warn!("[AppRouting] recv: {}", e);
-                    state.bump_stat(|s| s.errors += 1);
+                    if let Some((_, st0)) = app_capture::active_states().into_iter().next() {
+                        st0.bump_stat(|s| s.errors += 1);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -52,7 +58,7 @@ pub fn run(state: Arc<CaptureState>) -> Result<(), String> {
             break;
         }
         let pkt = buf[..n].to_vec();
-        process_packet(&state, &handle, &pkt, &addr);
+        process_packet(&handle, &pkt, &addr);
     }
 
     app_capture::WINDIVERT_HANDLES.fetch_sub(1, Ordering::SeqCst);
@@ -61,61 +67,72 @@ pub fn run(state: Arc<CaptureState>) -> Result<(), String> {
 
 /// Классифицировать и (при need) переписать один пакет.
 fn process_packet(
-    state: &Arc<CaptureState>,
     handle: &win_divert::CaptureHandle,
     pkt: &[u8],
     addr: &win_divert::WinDivertAddress,
 ) {
+    // Общий bump для reinject/ошибок диспетчера: статистика канала-владельца
+    // флоу учитывается в restore_inbound/redirect-ветках ниже.
+    let agg_state = app_capture::active_states().into_iter().next().map(|(_, s)| s);
+    let agg = agg_state.as_ref();
+    // Локальный помощник reinject под диспетчер (state может отсутствовать
+    // между остановкой последнего канала и выходом цикла).
+    macro_rules! reinj {
+        () => {
+            if let Some(st) = agg {
+                reinject(st, handle, pkt, addr)
+            } else {
+                let _ = handle.send_packet(pkt, addr);
+            }
+            return;
+        };
+    }
     // Impostor (наши же инжекты) и loopback — не трогаем, иначе петля.
     if addr.is_impostor() || addr.is_loopback() {
-        reinject(state, handle, pkt, addr);
-        return;
+        reinj!();
     }
     let info = match app_packet::parse_ipv4(pkt) {
         Some(v) => v,
         None => {
-            reinject(state, handle, pkt, addr); // IPv6 — честно как есть
-            return;
+            reinj!(); // IPv6 — честно как есть
         }
     };
     let (sport, dport) = match info.protocol {
         6 => match app_packet::tcp_ports(pkt, info) {
             Some(v) => v,
-            None => { reinject(state, handle, pkt, addr); return; }
+            None => { reinj!(); }
         },
         17 => match app_packet::udp_ports(pkt, info) {
             Some(v) => v,
-            None => { reinject(state, handle, pkt, addr); return; }
+            None => { reinj!(); }
         },
-        _ => { reinject(state, handle, pkt, addr); return; }
+        _ => { reinj!(); }
     };
 
     // Inbound-пакеты идут от удалённого сервера К исходному процессу.
     // Для редиректнутых флоу их надо «распаковать» обратно: src заменить
     // на реальный remote (наши релей/SOCKS5-клиент видятся как 127.0.0.1).
     if !addr.is_outbound() {
-        if restore_inbound(state, handle, pkt, addr) {
+        if restore_inbound(handle, pkt, addr) {
             return;
         }
-        reinject(state, handle, pkt, addr);
-        return;
+        reinj!();
     }
     if app_capture::is_lan_target(info.dst) {
-        reinject(state, handle, pkt, addr);
-        return;
+        reinj!();
     }
 
     // Ключ флоу для проверки: уже редиректнутый SYN повторно не трогаем.
     // Наш же редирект-пакет (dst = relay): не трогаем, иначе перезапишем
     // исходный 5-tuple в таблице флоу новым ключом (relay_ip:relay_port).
-    if info.dst == app_capture::relay_ip() && dport == state.relay_port {
-        reinject(state, handle, pkt, addr);
-        return;
+    // Наш же редирект-пакет (dst = relay любого включённого канала): не трогаем.
+    let active = app_capture::active_states();
+    if active.iter().any(|(_, st)| info.dst == app_capture::relay_ip() && dport == st.relay_port) {
+        reinj!();
     }
     let key: FlowKey = (info.protocol, info.src, sport, info.dst, dport);
-    if state.flows.lock().map(|g| g.contains_key(&key)).unwrap_or(false) {
-        reinject(state, handle, pkt, addr);
-        return;
+    if active.iter().any(|(_, st)| st.flows.lock().map(|g| g.contains_key(&key)).unwrap_or(false)) {
+        reinj!();
     }
 
     // Атрибуция PID: sync fallback IP Helper (FLOW асинхронен).
@@ -130,63 +147,72 @@ fn process_packet(
     };
     let pid = match pid {
         Some(v) => v,
-        None => { reinject(state, handle, pkt, addr); return; }
+        None => { reinj!(); }
     };
-    if state.is_own_process(pid) {
-        reinject(state, handle, pkt, addr);
-        return;
+    if active.iter().any(|(_, st)| st.is_own_process(pid)) {
+        reinj!();
     }
     let exe = match crate::process_owner::exe_path_by_pid(pid) {
         Some(v) => v,
-        None => { reinject(state, handle, pkt, addr); return; }
+        None => { reinj!(); }
     };
     let route = match crate::app_routing::match_route(&exe) {
         Some((_, r)) => r,
-        None => { reinject(state, handle, pkt, addr); return; }
+        None => { reinj!(); }
     };
     if route.target == crate::app_routing::RouteTarget::Direct {
-        state.bump_stat(|s| s.direct += 1);
-        reinject(state, handle, pkt, addr);
-        return;
+        if let Some(st) = agg {
+            st.bump_stat(|s| s.direct += 1);
+        }
+        reinj!();
     }
-    // Канал правила должен быть реально поднят как ПРОКСИ-инстанс (мульти):
-    // пустой channel = любой живой прокси. DPI-канал не поднимает порт —
-    // честно не трогаем пакеты.
+    // Per-channel перехват (11.12.26): правило применяется, только если
+    // перехват ИМЕННО его канала включён чекбоксом и канал поднят как прокси.
+    // Пустой channel правила (легаси) — любой включённый перехват.
     let rule_channel = route.channel.clone();
-    let has_proxy = if rule_channel.is_empty() {
-        crate::proxy_core::has_live_proxy_instance()
+    let chan_state = if rule_channel.is_empty() {
+        active.iter().find(|_| true).map(|(_, s)| s.clone())
     } else {
-        crate::proxy_core::instance_port(&rule_channel).is_some()
+        app_capture::state_for(&rule_channel)
     };
-    if !has_proxy {
+    let chan_state = match chan_state {
+        Some(v) => v,
+        None => {
+            log::warn!(
+                "[AppRouting] перехват канала правила «{}» выключен — правило не применяется",
+                if rule_channel.is_empty() { "<любой>" } else { &rule_channel }
+            );
+            reinj!();
+        }
+    };
+    if crate::proxy_core::instance_port(&rule_channel).is_none() && !rule_channel.is_empty() {
         log::warn!(
             "[AppRouting] канал правила «{}» не поднят как прокси — правило не применяется",
-            if rule_channel.is_empty() { "<любой>" } else { &rule_channel }
+            rule_channel
         );
-        reinject(state, handle, pkt, addr);
-        return;
+        reinj!();
     }
 
     // Редирект: подменяем dst на локальный релей, запоминаем исходный
     // destination для обратного пути и инжектируем impostor-пакет.
     let mut rewritten = pkt.to_vec();
     let result = match info.protocol {
-        6 => app_packet::rewrite_tcp_dst(&mut rewritten, info, app_capture::relay_ip(), state.relay_port),
-        17 => app_packet::rewrite_udp_dst(&mut rewritten, info, app_capture::relay_ip(), state.relay_port),
+        6 => app_packet::rewrite_tcp_dst(&mut rewritten, info, app_capture::relay_ip(), chan_state.relay_port),
+        17 => app_packet::rewrite_udp_dst(&mut rewritten, info, app_capture::relay_ip(), chan_state.relay_port),
         _ => None,
     };
     if result.is_none() {
-        state.bump_stat(|s| s.errors += 1);
-        reinject(state, handle, pkt, addr);
+        chan_state.bump_stat(|s| s.errors += 1);
+        reinject(&chan_state, handle, pkt, addr);
         return;
     }
     let dst = IpAddr::V4(Ipv4Addr::from(info.dst));
-    state.remember_flow_ch(key, state.relay_port, (dst, dport), rule_channel);
+    chan_state.remember_flow_ch(key, chan_state.relay_port, (dst, dport), rule_channel);
     match handle.send_packet(&rewritten, addr) {
-        Ok(()) => state.bump_stat(|s| s.redirected += 1),
+        Ok(()) => chan_state.bump_stat(|s| s.redirected += 1),
         Err(e) => {
             log::warn!("[AppRouting] inject: {}", e);
-            state.bump_stat(|s| s.errors += 1);
+            chan_state.bump_stat(|s| s.errors += 1);
         }
     }
 }
@@ -196,7 +222,6 @@ fn process_packet(
 /// в исходный клиентский порт. Fake-source инжектируется impostor-пакетом,
 /// чтобы ядро приняло его как пришедшее извне.
 fn restore_inbound(
-    state: &Arc<CaptureState>,
     handle: &win_divert::CaptureHandle,
     pkt: &[u8],
     addr: &win_divert::WinDivertAddress,
@@ -213,7 +238,11 @@ fn restore_inbound(
     // Ищем флоу по клиенту: inbound от SOCKS5-клиента имеет
     // src = relay_ip:local_port, dst = исходный client_ip:client_port.
     // Один relay-порт на все флоу — одного local_port недостаточно.
-    let flow = match state.find_by_client(info.protocol, info.dst, dport) {
+    // Флоу ищется в ТАБЛИЦЕ КАНАЛА-ДОВЛАДЕЛЬЦА: перебираем все включённые
+    // перехваты (их немного — по одному на включённый канал).
+    let found = app_capture::active_states().into_iter()
+        .find_map(|(_, st)| st.find_by_client(info.protocol, info.dst, dport).map(|f| (st, f)));
+    let (state, flow) = match found {
         Some(v) => v,
         None => return false,
     };
