@@ -4,6 +4,7 @@ import { open, confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
 import { Globe, FlaskConical, Loader2, RotateCcw } from "lucide-react";
 import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
+import { channelLiveNote } from "./channels/channelNote";
 
 /** Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
  *  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -597,29 +598,9 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     const myRules = rules
       .map((r: any, index: number) => ({ r, index }))
       .filter(({ r }) => (r.channel || "") === c.id);
-    // Краткая честная строка туннеля — в карточку ВЫБРАННОГО канала (была в шапке).
-    const liveNote = (() => {
-      if (!isLive || liveCard?.id !== c.id) return null;
-      if (c.id === "dpi") return ch?.dpi_note || "DPI-обход на уровне пакетов";
-      if (c.id === "wg") {
-        const parts = [`транспорт WARP MASQUE → Proton WG`, `выход ${(ch.reserve?.exit_cc || "?").toUpperCase()}`];
-        if (ch.reserve?.guard_on) parts.push("гард 204×3 включён");
-        if (typeof ch.reserve?.restarts === "number" && ch.reserve.restarts > 0) parts.push(`рестартов ${ch.reserve.restarts}`);
-        if (ch.reserve?.last_error) parts.push(`ошибка: ${ch.reserve.last_error}`);
-        return parts.join(" · ");
-      }
-      if (c.id === "warp" || c.id === "awg" || c.id === "pawg" || c.id === "psiphon") {
-        if (ch.warp?.ok) {
-          if (c.id === "awg") return ch.warp?.warp === "on" ? `туннель жив (AWG поверх WARP, выход ${ch.warp?.loc || "?"})` : `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
-          if (c.id === "warp") return ch.warp?.warp === "on" ? (ch.warp?.loc === "RU" ? "туннель жив, но выход RU: варп гео не сменит" : `туннель жив (Cloudflare, выход ${ch.warp?.loc || "?"})`) : `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
-          if (ch.warp?.loc && ch.warp?.loc !== "RU") return `туннель жив (выход ${ch.warp.loc})${c.id === "psiphon" ? " · медленный резерв" : ""}`;
-          return `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
-        }
-        if (ch.warp?.checked_ts) return `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
-        return "ждём первую trace-пробу…";
-      }
-      return null;
-    })();
+    // chState и ch опрашиваются НЕЗАВИСИМО: при ошибке channel_status ch=null,
+    // а свежий chState ещё может говорить running=true. Функция обязана пережить null.
+    const liveNote = channelLiveNote(c.id, isLive && liveCard?.id === c.id ? ch : null);
     return {
       card: c, isLive, isDead, channelBusy, missing: missingFor(c.id), liveNote,
       interceptOn: Boolean((c as any).intercept),
