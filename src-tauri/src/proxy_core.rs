@@ -727,6 +727,9 @@ pub fn status() -> serde_json::Value {
         "instances": instances,
         // DPI: прокси-порт не используется — UI рисует «выключен», не «мёртв».
         "dpi_mode": is_dpi,
+        "dpi_running": crate::channels::enabled(crate::channels::DPI)
+            && crate::process::is_winws_running(),
+        "dpi_scoped": crate::process::is_winws_for_apps_running(),
         "dpi_note": if is_dpi { crate::dpi_channel::DPI_STATUS_NOTE } else { "" },
         "reserve": crate::reserve::guard_status(),
         // WARP (Этап B): последний trace-гард (warp=on/off, loc) для честного UI.
@@ -1526,8 +1529,9 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             if let Err(e) = crate::routing::write_channel_exclude(&[]) {
                 emit_log(app, format!("[DPI] channel-exclude не очищен: {}", e));
             }
-            // winws без доменных списков (ResolveMode::AllTraffic).
-            crate::process::start_winws_all_traffic(app, &profile)?;
+            // Режим DPI берётся из intercept-флага карточки: scoped per-app
+            // или прежний AllTraffic. Смена профиля не сбрасывает scoped-фильтр.
+            crate::dpi_channel::start(app)?;
             set_primary(crate::channels::DPI, mode);
             mark_active_channel(mode);
             emit_log(app, format!(
@@ -1813,6 +1817,14 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
         crate::channels::DPI => {
             crate::dpi_channel::selected_profile()?;
+            if crate::channels::intercept_enabled(crate::channels::DPI) {
+                // Резерв пула — гейт ДО stop_winws/stop_capture и kill_koala:
+                // занятый порт не должен стоить пользователю уже живого канала.
+                crate::dpi_direct::ensure_source_port_pool()?;
+                if !crate::app_routing::has_enabled_rules_for(crate::channels::DPI) {
+                    return Err("для DPI-перехвата добавь и включи правило программы в карточке DPI".into());
+                }
+            }
         }
         _ => return Err(format!("неизвестный канал «{}»", id)),
     }
@@ -1850,7 +1862,7 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
     // DPI — отдельная ветка без mihomo.
     if id == crate::channels::DPI {
         let profile = crate::dpi_channel::selected_profile()?;
-        crate::process::start_winws_all_traffic(app, &profile)?;
+        crate::dpi_channel::start(app)?;
         set_primary(crate::channels::DPI, &mode);
         mark_active_channel(&mode);
         emit_log(app, format!("[DPI] Канал «{}» включён (профиль «{}»). {}", crate::dpi_channel::DPI_CHANNEL_NAME, profile, crate::dpi_channel::DPI_STATUS_NOTE));

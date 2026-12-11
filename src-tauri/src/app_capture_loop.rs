@@ -131,7 +131,7 @@ fn process_packet(
         reinj!();
     }
     let key: FlowKey = (info.protocol, info.src, sport, info.dst, dport);
-    if active.iter().any(|(_, st)| st.flows.lock().map(|g| g.contains_key(&key)).unwrap_or(false)) {
+    if active.iter().any(|(_, st)| st.touch_flow(&key).is_some()) {
         reinj!();
     }
 
@@ -185,7 +185,12 @@ fn process_packet(
             reinj!();
         }
     };
-    if crate::proxy_core::instance_port(&rule_channel).is_none() && !rule_channel.is_empty() {
+    let channel_ready = if rule_channel == crate::channels::DPI {
+        crate::process::is_winws_for_apps_running()
+    } else {
+        rule_channel.is_empty() || crate::proxy_core::instance_port(&rule_channel).is_some()
+    };
+    if !channel_ready {
         log::warn!(
             "[AppRouting] канал правила «{}» не поднят как прокси — правило не применяется",
             rule_channel

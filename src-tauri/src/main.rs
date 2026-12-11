@@ -8,6 +8,8 @@ mod app_socks;
 mod app_capture;
 mod app_capture_loop;
 mod app_tcp_relay;
+mod app_udp_relay;
+mod dpi_direct;
 mod dpi_channel;
 mod process;
 mod analyzer;
@@ -573,19 +575,27 @@ fn app_routing_status() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-fn app_routing_start(channel: String) -> Result<serde_json::Value, String> {
-    let started = app_capture::start_channel(&channel)?;
-    Ok(serde_json::json!({ "started": started, "channel": channel, "status": app_capture::status_json() }))
+async fn app_routing_start(app: tauri::AppHandle, channel: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = if channel == channels::DPI {
+            dpi_channel::start_capture(&app)?
+        } else {
+            app_capture::start_channel(&channel)?
+        };
+        Ok(serde_json::json!({ "started": started, "channel": channel, "status": app_capture::status_json() }))
+    }).await.map_err(|e| format!("запуск перехвата: {}", e))?
 }
 
 #[tauri::command]
-fn app_routing_stop(channel: String) -> Result<serde_json::Value, String> {
-    if channel.is_empty() {
-        app_capture::stop();
-    } else {
-        app_capture::stop_channel(&channel);
-    }
-    Ok(app_capture::status_json())
+async fn app_routing_stop(channel: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if channel.is_empty() {
+            app_capture::stop();
+        } else {
+            app_capture::stop_channel(&channel);
+        }
+        Ok(app_capture::status_json())
+    }).await.map_err(|e| format!("остановка перехвата: {}", e))?
 }
 
 #[tauri::command]

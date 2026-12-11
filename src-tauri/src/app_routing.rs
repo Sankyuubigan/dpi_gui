@@ -231,17 +231,13 @@ pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
     // иначе процесс ушёл бы в мёртвый порт. Движок выключен — фильтр не
     // нужен: релей сам не трогает пакеты (проверка в app_capture_loop).
     let live_ids = crate::proxy_core::live_instance_ids();
-    let live = if live_ids.is_empty() {
-        String::new()
-    } else {
-        live_ids.join(",")
-    };
+    let dpi_active = crate::process::is_winws_for_apps_running();
     let mut best: Option<(usize, AppRoute, usize)> = None;
     for (i, route) in config.rules.iter().enumerate() {
         if !route.enabled {
             continue;
         }
-        if !live_ids.is_empty() && !route.channel.is_empty() && !live_ids.iter().any(|x| x == &route.channel) {
+        if !route_channel_live(&route.channel, &live_ids, dpi_active) {
             continue;
         }
         let rv = normalize_path(&route.value);
@@ -262,6 +258,14 @@ pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
     }
     best.map(|(i, route, _)| (i, route))
 }
+
+fn route_channel_live(channel: &str, live_proxy_ids: &[String], dpi_active: bool) -> bool {
+    if channel == crate::channels::DPI {
+        return dpi_active;
+    }
+    live_proxy_ids.is_empty() || channel.is_empty() || live_proxy_ids.iter().any(|id| id == channel)
+}
+
 
 /// Есть ли включающие правила (для честного статуса «перехватчик не нужен»).
 pub fn has_enabled_rules() -> bool {

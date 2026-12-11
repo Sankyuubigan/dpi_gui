@@ -2,7 +2,7 @@
 //! Завершает TARGET-соединение на `127.0.0.1:7897` (mihomo mixed).
 //! v1: только CONNECT (TCP); UDP ASSOCIATE — отдельная итерация.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
@@ -71,18 +71,34 @@ pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, Str
     Ok(stream)
 }
 
+/// Общий для SOCKS и bound-direct поток: специальный try_clone нужен потому,
+/// что DPI-source-port возвращается в пул только после закрытия обеих половин.
+pub trait RelayStream: Read + Write + Send + Sized + 'static {
+    fn try_clone_stream(&self) -> io::Result<Self>;
+    fn shutdown_write(&self) -> io::Result<()>;
+}
+
+impl RelayStream for TcpStream {
+    fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone() }
+    fn shutdown_write(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Write) }
+}
+
+impl RelayStream for crate::dpi_direct::DpiTcpStream {
+    fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone_stream() }
+    fn shutdown_write(&self) -> io::Result<()> { self.shutdown_write() }
+}
+
 /// Двунаправленная перекачка: `local` — прикладной сокет (наш listener),
-/// `upstream` — SOCKS5-туннель в mihomo. Каждая половина читает из своего
-/// источника и пишет в другой, пока не придёт EOF/ошибка.
-pub fn pump(local: TcpStream, upstream: TcpStream) {
-    let mut local_r = match local.try_clone() {
+/// `upstream` — SOCKS5-туннель в mihomo или direct-сокет per-app DPI.
+pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) {
+    let mut local_r = match local.try_clone_stream() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[AppRouting] relay: try_clone local: {}", e);
             return;
         }
     };
-    let mut up_r = match upstream.try_clone() {
+    let mut up_r = match upstream.try_clone_stream() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[AppRouting] relay: try_clone upstream: {}", e);
@@ -102,7 +118,7 @@ pub fn pump(local: TcpStream, upstream: TcpStream) {
                 }
             }
         }
-        let _ = up_w.shutdown(std::net::Shutdown::Write);
+        let _ = up_w.shutdown_write();
     });
     let mut local_w = local;
     let mut buf = [0u8; 8192];
@@ -116,7 +132,7 @@ pub fn pump(local: TcpStream, upstream: TcpStream) {
             }
         }
     }
-    let _ = local_w.shutdown(std::net::Shutdown::Write);
+    let _ = local_w.shutdown_write();
     let _ = a.join();
 }
 
@@ -196,6 +212,31 @@ impl UdpAssociate {
         let socket = UdpSocket::bind(bind).map_err(|e| format!("UDP bind: {}", e))?;
         socket.set_read_timeout(Some(Duration::from_millis(500))).ok();
         Ok(Self { socket, relay, _control: control })
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            socket: self.socket.try_clone()?,
+            relay: self.relay,
+            _control: self._control.try_clone()?,
+        })
+    }
+
+    pub fn send_payload(&self, payload: &[u8], target: SocketAddr) -> Result<(), String> {
+        let datagram = Self::wrap(payload, target)?;
+        let sent = self.socket.send_to(&datagram, self.relay)
+            .map_err(|e| format!("SOCKS5 UDP send: {}", e))?;
+        if sent != datagram.len() {
+            return Err(format!("SOCKS5 UDP отправлено {} из {} байт", sent, datagram.len()));
+        }
+        Ok(())
+    }
+
+    pub fn recv_payload(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+        let (n, _) = self.socket.recv_from(buf)?;
+        let (payload, _) = Self::unwrap(&buf[..n])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Some(payload))
     }
 
     /// Инкапсулировать датаграмму в SOCKS5 UDP Request header.

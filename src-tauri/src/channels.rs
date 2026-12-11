@@ -226,7 +226,11 @@ pub fn state() -> Value {
                 "api_port": if d.has_port { api_port(port) } else { 0 },
                 "enabled": entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                 // running — ЖИВОЕ состояние: инстанс канала поднят и порт жив.
-                "running": running_ids.contains(d.id),
+                "running": if d.id == DPI {
+                    live.get("dpi_running").and_then(|v| v.as_bool()).unwrap_or(false)
+                } else {
+                    running_ids.contains(d.id)
+                },
                 // intercept — чекбокс перехвата ЭТОГО канала (желаемое состояние,
                 // переживает рестарт; живой старт релея — app_routing_status).
                 "intercept": entry.get("intercept").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -263,10 +267,9 @@ fn clear_enabled(st: &mut Value, id: &str) {
 }
 
 /// Включить/выключить канал. Гейты — ДО остановки живого канала (AGENTS §8).
-/// Этап 1: движок одно-канальный (`proxy_core::channel_set`), поэтому второй
-/// одновременный канал честно отклоняется, а не «включается» в реестре.
+/// Мульти-инстанс: каждый канал имеет свой enabled/intercept-флаг и listener.
 pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, String> {
-    let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
     let mut st = load_state();
 
     if !on {
@@ -276,20 +279,16 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
         return Ok(state());
     }
 
-    let mode = if id == PAID {
+    if id == PAID {
         let profile = st
             .get("paid_profile")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_string();
+            .trim();
         if profile.is_empty() {
             return Err("платному каналу нужен профиль — импортируй .yaml и выбери его".into());
         }
-        profile
-    } else {
-        format!("__{}__", desc.id)
-    };
+    }
 
     crate::proxy_core::channel_enable_id(app, id, true)?;
     set_enabled_flag(&mut st, id);
@@ -301,7 +300,7 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
 /// channels.json. Живой релей стартует/гасится отдельно (app_routing_start/stop).
 pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
     let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    if !desc.has_port {
+    if !desc.has_port && id != DPI {
         return Err(format!("у канала «{}» нет прокси-порта — перехватывать нечего", desc.title));
     }
     let mut st = load_state();
@@ -310,7 +309,17 @@ pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
     Ok(state())
 }
 
-/// Порт канала. Валидация + уникальность среди прокси-каналов: два канала с
+pub fn intercept_enabled(id: &str) -> bool {
+    load_state().get("channels").and_then(|v| v.get(id))
+        .and_then(|v| v.get("intercept")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn enabled(id: &str) -> bool {
+    load_state().get("channels").and_then(|v| v.get(id))
+        .and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+
 /// одинаковым портом в мульти-инстансе невозможны, тихо «поправить» нельзя.
 pub fn set_port(id: &str, port: u16) -> Result<Value, String> {
     let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;

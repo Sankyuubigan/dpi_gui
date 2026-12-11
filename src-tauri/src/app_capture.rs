@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// v1 использует один слушатель на `RELAY_PORT`.
 pub const RELAY_PORT: u16 = 58000;
 /// Idle-таймаут записи таблицы (секунды). QUIC idle — 60–120 с.
-const FLOW_IDLE_SECS: u64 = 120;
+pub const FLOW_IDLE_SECS: u64 = 120;
 
 /// Ключ TCP/UDP-потока: proto, src_ip, src_port, dst_ip, dst_port.
 pub type FlowKey = (u8, [u8; 4], u16, [u8; 4], u16);
@@ -161,6 +161,20 @@ impl CaptureState {
         flow
     }
 
+    pub fn find_udp_by_client_port(&self, client_port: u16) -> Option<RelayFlow> {
+        self.flows.lock().ok()?.iter()
+            .filter(|(key, _)| key.0 == 17 && key.2 == client_port)
+            .max_by_key(|(_, flow)| flow.last_seen)
+            .map(|(_, flow)| flow.clone())
+    }
+
+    pub fn touch_flow(&self, key: &FlowKey) -> Option<RelayFlow> {
+        let mut map = self.flows.lock().ok()?;
+        let flow = map.get_mut(key)?;
+        flow.last_seen = Instant::now();
+        Some(flow.clone())
+    }
+
     /// Найти redirect-флоу по локальному порту релея (обратный путь).
     pub fn find_by_local_port(&self, local_port: u16) -> Option<(FlowKey, RelayFlow)> {
         let map = self.flows.lock().ok()?;
@@ -173,11 +187,12 @@ impl CaptureState {
     /// обязательно сверяем IP и порт исходного клиента.
     pub fn find_by_client(&self, proto: u8, client_ip: [u8; 4], client_port: u16) -> Option<RelayFlow> {
         let map = self.flows.lock().ok()?;
-        map.iter().find(|(k, _)| k.0 == proto && k.1 == client_ip && k.2 == client_port)
+        map.iter()
+            .filter(|(k, _)| k.0 == proto && k.1 == client_ip && k.2 == client_port)
+            .max_by_key(|(_, flow)| flow.last_seen)
             .map(|(_, v)| v.clone())
     }
-
-    /// Найти redirect-флоу по исходному 5-tuple (диагностика/тесты).
+    /// Найти конкретный флоу без обновления last_seen (диагностика/тесты).
     pub fn find_by_flow_key(&self, key: &FlowKey) -> Option<RelayFlow> {
         let map = self.flows.lock().ok()?;
         map.get(key).cloned()
@@ -207,10 +222,10 @@ impl CaptureState {
 
 /// Per-channel перехватчики (11.12.26): у КАЖДОГО канала свой CaptureState
 /// (свой relay-порт, таблица флоу, статистика) и свой чекбокс в карточке.
-/// NETWORK-хендл WinDivert — ОДИН общий диспетчер (`app_capture_loop::run`):
-/// несколько NETWORK-хендлов видят чужие пакеты и гоняют их друг другу
-/// (петля/потеря) — железное ограничение WinDivert, не лень. Диспетчер жив,
-/// пока жив хотя бы один включённый релей канала.
+/// NETWORK-хендл WinDivert — ОДИН общий диспетчер (`app_capture_loop::run`).
+/// WinDivert допускает несколько хендлов с разными приоритетами; общий
+/// диспетчер +1000 выбран чтобы не размножать таблицы и правила reinject.
+/// Диспетчер жив, пока жив хотя бы один включённый релей канала.
 pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<CaptureState>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
@@ -259,7 +274,12 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
             channel
         ));
     }
-    if crate::proxy_core::instance_port(channel).is_none() {
+    if channel == crate::channels::DPI {
+        if !crate::process::is_winws_for_apps_running() {
+            return Err("DPI-перехват требует scoped winws — включи канал и перехват через карточку DPI".into());
+        }
+        crate::dpi_direct::ensure_source_port_pool()?;
+    } else if crate::proxy_core::instance_port(channel).is_none() {
         return Err(format!(
             "канал «{}» не включён как прокси — сначала включи канал, потом перехват",
             channel
@@ -319,8 +339,22 @@ fn ensure_dispatcher() {
     }
 }
 
-/// Остановить перехват ОДНОГО канала: его релей + состояние. Диспетчер
-/// останавливается, только когда каналов не осталось.
+/// stop_winws обязан закрыть все WinDivert-хендлы. Восстановить сохранённые
+/// чекбоксы прокси-каналов после запуска нового winws (DPI запускает caller).
+pub fn start_persisted_except(exclude: &str) {
+    for channel in crate::channels::CHANNELS {
+        if channel.id == exclude || !crate::channels::intercept_enabled(channel.id) {
+            continue;
+        }
+        if let Err(e) = start_channel(channel.id) {
+            log::warn!("[AppRouting] не восстановить перехват «{}»: {}", channel.id, e);
+        }
+    }
+}
+
+
+/// Остановить перехват ОДНОГО канала. Общий диспетчер останавливается,
+/// только когда ни одного активного канала не осталось.
 pub fn stop_channel(channel: &str) {
     let state = CAPTURES
         .lock()
@@ -337,6 +371,9 @@ pub fn stop_channel(channel: &str) {
     }
     if active_states().is_empty() {
         stop_dispatcher();
+    }
+    if channel == crate::channels::DPI {
+        crate::dpi_direct::release_source_port_pool();
     }
     log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
 }
@@ -440,6 +477,9 @@ pub fn network_filter() -> String {
             " and tcp.DstPort != {} and udp.DstPort != {} and tcp.SrcPort != {} and udp.SrcPort != {}",
             p, p, p, p
         ));
+    }
+    if crate::dpi_direct::source_port_pool_is_active() {
+        f.push_str(&format!(" and not ({})", crate::dpi_direct::windivert_filter()));
     }
     f
 }

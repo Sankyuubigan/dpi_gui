@@ -138,7 +138,7 @@ export default function ChannelCard({ p }: { p: any }) {
       )}
 
       <TypePanel p={p} />
-      {c.has_port && <InterceptBlock p={p} />}
+      {(c.has_port || c.id === "dpi") && <InterceptBlock p={p} />}
     </div>
   );
 }

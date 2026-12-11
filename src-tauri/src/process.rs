@@ -117,13 +117,17 @@ pub fn runtime_winws() -> Result<PathBuf, String> {
 }
 
 /// Режим резолва аргументов winws. `Hostlist` — обычный обход по доменным
-/// спискам; `AllTraffic` — DPI-канал без доменов (вырезаем `--hostlist*`,
-/// не аппендим дефолтные списки и channel-exclude, сохраняем `--wf-filter-lan`).
+/// спискам; `AllTraffic` — старый global DPI без доменов; `AppPorts` — только
+/// исходящие порты прямого per-app релея с сохранением `--wf-filter-lan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
     Hostlist,
     AllTraffic,
+    AppPorts,
 }
+
+static WINWS_SCOPED_PORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 
 /// Чистое ядро resolve_args без AppHandle: плейсхолдеры → пути, ipset-аргументы
 /// вырезаются, после каждого пользовательского hostlist-аргумента дописывается
@@ -175,14 +179,25 @@ fn resolve_args_core_mode(
     // proxy_core::apply_channel_exclude при переключении канала/режимов.
     let channel_exclude_arg = format!("--hostlist-exclude={}/defaults/channel-exclude.txt", lists_dir);
 
+    if mode == ResolveMode::AppPorts {
+        final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_filter()));
+    }
     for arg in parsed_args {
-        // DPI-канал «всё подряд»: вырезаем ВСЕ hostlist-аргументы и не
-        // аппендим дефолтные списки/channel-exclude. `--wf-filter-lan=1`
-        // остаётся (не hostlist) — LAN/loopback не трогаем.
-        if mode == ResolveMode::AllTraffic && arg.starts_with("--hostlist") {
+        // Оба DPI-режима без доменов сохраняют --wf-filter-lan=1.
+        // Только per-app дополнительно снимает прежние packet-port фильтры:
+        // новый raw-фильтр ровно один и совпадает с пулом direct-розеток.
+        if mode != ResolveMode::Hostlist
+            && (arg.starts_with("--hostlist")
+                || (mode == ResolveMode::AppPorts
+                    && (arg.starts_with("--wf-tcp=")
+                        || arg.starts_with("--wf-udp=")
+                        || arg.starts_with("--wf-raw=")
+                        || arg.starts_with("--filter-tcp=")
+                        || arg.starts_with("--filter-udp=")))) {
             skipped_args.push(arg);
             continue;
         }
+
         // Мы жестко вырезаем логику IPSet, чтобы не зависеть от лишних файлов
         if arg.starts_with("--ipset=") || arg.starts_with("--ipset-exclude=") {
             skipped_args.push(arg);
@@ -200,7 +215,7 @@ fn resolve_args_core_mode(
             continue;
         }
         final_args.push(arg.clone());
-        if mode != ResolveMode::AllTraffic {
+        if mode == ResolveMode::Hostlist {
             // После каждого --hostlist-exclude пользователя добавляем дефолтный список
             // исключений и артефакт маршрутизации (winws всегда исключает channel-домены).
             if arg.starts_with("--hostlist-exclude=") && arg.contains("list-exclude.txt") {
@@ -271,7 +286,7 @@ fn resolve_args_with_mode(
 }
 
 /// Собственно запуск winws с готовым списком аргументов.
-fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool) -> Result<String, String> {
+fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scoped_ports: bool) -> Result<String, String> {
     // Убиваем старый процесс ДО обновления runtime-копии: живой обход держит
     // WinDivert64.sys — копия в его момент упала бы с os error 32.
     let _ = stop_winws();
@@ -307,6 +322,12 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool) -> Result<
         ));
     }
 
+    if scoped_ports {
+        crate::dpi_direct::ensure_source_port_pool()?;
+        WINWS_SCOPED_PORTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    } else {
+        WINWS_SCOPED_PORTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     let pid = child.id();
     let _ = app.emit("log", format!("Процесс запущен успешно. PID: {}", pid));
 
@@ -314,7 +335,7 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool) -> Result<
     // Запускается только для обычного (не-тихого) запуска — тихий режим
     // используется тестами профилей и диагностикой, чтобы не плодить ложные детекции.
     // Ошибка Err уже несёт свой префикс «[Автомонитор]» — не дублируем его в логе.
-    if !quiet {
+    if !quiet && !scoped_ports {
         if let Err(e) = crate::domain_monitor::start_domain_monitor(app.clone(), &final_args) {
             let _ = app.emit("log", e);
         }
@@ -368,7 +389,7 @@ fn start_winws_inner(app: AppHandle, profile_name: &str, game_filter: bool, quie
 
     let args_template = profile["args"].as_str().unwrap_or("");
     let final_args = resolve_args(&app, args_template, game_filter, quiet)?;
-    spawn_winws(&app, final_args, quiet)
+    spawn_winws(&app, final_args, quiet, false)
 }
 
 /// DPI-канал «всё подряд без доменов»: выбранный профиль применяется ко всему
@@ -384,16 +405,34 @@ pub fn start_winws_all_traffic(app: &AppHandle, profile_name: &str) -> Result<St
     let (final_args, _) = resolve_args_core_mode(
         args_template, true, &lists_dir, &bin_dir, true, ResolveMode::AllTraffic,
     )?;
-    spawn_winws(app, final_args, false)
+    spawn_winws(app, final_args, false, false)
+}
+
+/// Per-app DPI: обычные портовые и hostlist-фильтры профиля не участвуют.
+/// wf-raw ограничивает только прямые исходящие сокеты нашего relay.
+pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<String, String> {
+    // До остановки старого winws/прокси-релеев: занятый пул = чистый отказ
+    // без каких-либо изменений работающего DPI/перехватов пользователя.
+    crate::dpi_direct::ensure_source_port_pool()?;
+    let profiles = config::read_profiles().map_err(|e| e.to_string())?;
+    let profile = profiles.iter().find(|p| p["name"] == profile_name)
+        .ok_or("Профиль DPI не найден")?;
+    let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
+    let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
+    let (final_args, _) = resolve_args_core_mode(
+        profile["args"].as_str().unwrap_or(""), true, &lists_dir, &bin_dir, true, ResolveMode::AppPorts,
+    )?;
+    spawn_winws(app, final_args, false, true)
 }
 
 /// Тихий запуск произвольного шаблона аргументов (используется диагностикой).
 pub fn start_winws_custom_quiet(app: AppHandle, raw_args_template: &str, game_filter: bool) -> Result<String, String> {
     let final_args = resolve_args(&app, raw_args_template, game_filter, true)?;
-    spawn_winws(&app, final_args, true)
+    spawn_winws(&app, final_args, true, false)
 }
 
 pub fn stop_winws() -> Result<String, String> {
+    WINWS_SCOPED_PORTS.store(false, std::sync::atomic::Ordering::SeqCst);
     // Сниффер-детектор глушим ПЕРВЫМ шагом: его поток должен успеть увидеть
     // shutdown и выйти до смерти обхода/службы (PRP ШАГ 3). Ошибка не роняет
     // штатную остановку обхода.
@@ -519,6 +558,12 @@ pub fn is_winws_running() -> bool {
     sys.processes().values().any(|process| {
         process.name().to_string_lossy().to_lowercase() == WINWS_EXE
     })
+}
+
+/// Scoped-флаг задаётся только удачным spawn_winws(..., scoped_ports=true).
+/// Один winws без этого флага может быть старым global/hostlist DPI.
+pub fn is_winws_for_apps_running() -> bool {
+    WINWS_SCOPED_PORTS.load(std::sync::atomic::Ordering::SeqCst) && is_winws_running()
 }
 
 #[cfg(test)]
@@ -678,6 +723,69 @@ mod tests {
     }
 
     #[test]
+    fn all_traffic_keeps_its_legacy_argument_contract() {
+        let (args, _) = resolve_args_core_mode(
+            "--wf-filter-lan=1 --wf-tcp=80,443 --wf-udp=443 --filter-tcp=1024-65535 --filter-l7=tls --hostlist={LISTS_DIR}/list-general.txt",
+            true,
+            "C:/fake/lists",
+            "C:/fake/bin",
+            true,
+            ResolveMode::AllTraffic,
+        ).expect("legacy AllTraffic resolve");
+        assert_eq!(args, [
+            "--wf-filter-lan=1",
+            "--wf-tcp=80,443",
+            "--wf-udp=443",
+            "--filter-tcp=1024-65535",
+            "--filter-l7=tls",
+        ]);
+    }
+
+    #[test]
+    fn whole_default_corpus_scopes_to_direct_source_ports() {
+        for p in default_profiles() {
+            let name = p["name"].as_str().unwrap_or("?");
+            let args = p["args"].as_str().expect("args — строка");
+            let source_l7: Vec<String> = shlex::split(args).expect("корпусный профиль парсится")
+                .into_iter().filter(|arg| arg.starts_with("--filter-l7=")).collect();
+            for dpi_bypass in [true, false] {
+                let (final_args, skipped) = resolve_args_core_mode(
+                    args,
+                    true,
+                    "C:/fake/lists",
+                    "C:/fake/bin",
+                    dpi_bypass,
+                    ResolveMode::AppPorts,
+                ).unwrap_or_else(|e| panic!("{}: scoped resolve: {}", name, e));
+                assert_eq!(final_args.iter().filter(|a| a.starts_with("--wf-raw=")).count(), 1, "{}", name);
+                assert_eq!(final_args[0], format!("--wf-raw={}", crate::dpi_direct::windivert_filter()));
+                for arg in &final_args {
+                    assert!(!arg.starts_with("--hostlist"), "{}: остался hostlist: {}", name, arg);
+                    assert!(!arg.starts_with("--wf-tcp=") && !arg.starts_with("--wf-udp="), "{}: прошлый packet filter: {}", name, arg);
+                    assert!(!arg.starts_with("--filter-tcp=") && !arg.starts_with("--filter-udp="), "{}: destination-port фильтр: {}", name, arg);
+                }
+                let resolved_l7: Vec<String> = final_args.iter()
+                    .filter(|arg| arg.starts_with("--filter-l7=")).cloned().collect();
+                assert_eq!(source_l7, resolved_l7, "{}: L7-фильтры должны сохраняться один в один", name);
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_mode_keeps_l7_and_removes_only_scoping_filters() {
+        let (args, _) = resolve_args_core_mode(
+            "--wf-filter-lan=1 --wf-tcp=80,443 --wf-udp=443 --wf-raw=ip --filter-tcp=80 --filter-udp=443 --filter-l7=tls,quic --hostlist={LISTS_DIR}/list-general.txt",
+            false,
+            "C:/fake/lists",
+            "C:/fake/bin",
+            true,
+            ResolveMode::AppPorts,
+        ).expect("scoped resolve");
+        assert!(args.contains(&"--wf-filter-lan=1".to_string()));
+        assert!(args.contains(&"--filter-l7=tls,quic".to_string()));
+    }
+
+    #[test]
     fn corpus_fake_bin_paths_are_absolute() {
         // Контракт resolve_args_core (PRP 07.11.26): путь к каждому .bin-фейку
         // после подстановки {BIN_DIR} обязан быть АБСОЛЮТНЫМ. Относительный
@@ -755,12 +863,12 @@ mod tests {
         std::fs::create_dir_all(root.join("app").join("bin")).expect("создание app/bin (пустой)");
         let start = root.join("app");
 
-        let err = find_bin_dir_from(&start, BIN_SEARCH_MAX_UP)
+        let err = find_bin_dir_from(&start, 0)
             .expect_err("bin/ без winws.exe обязан дать ошибку");
         assert!(err.contains("bin/"), "причина называет bin/: {}", err);
 
         std::fs::remove_dir_all(root.join("app")).expect("чистка пустой раскладки");
-        let err = find_bin_dir_from(&start, BIN_SEARCH_MAX_UP)
+        let err = find_bin_dir_from(&start, 0)
             .expect_err("без bin/ вообще обязана быть ошибка");
         assert!(err.contains("bin/"), "причина называет bin/: {}", err);
 
