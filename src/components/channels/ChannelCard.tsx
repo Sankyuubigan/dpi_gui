@@ -103,6 +103,9 @@ export default function ChannelCard({ p }: { p: any }) {
       {!isLive && missing && (
         <p className="mt-2 text-sm text-amber-700">Не готов: {missing}</p>
       )}
+      {isLive && p.liveNote && (
+        <p className="mt-2 text-sm text-gray-600">{p.liveNote}</p>
+      )}
 
       {c.has_port && (
         <div className="mt-3 flex items-center gap-2 flex-wrap text-sm">

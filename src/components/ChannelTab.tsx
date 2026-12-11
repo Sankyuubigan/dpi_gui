@@ -2,8 +2,8 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
 import { Globe, FlaskConical, Loader2, RotateCcw } from "lucide-react";
-import ChannelCard, { type Card } from "./channels/ChannelCard";
-import { testCache, testCacheSet, useTestTick } from "./channels/TestIcons";
+import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
+import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 
 /** Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
  *  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -28,6 +28,14 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
   const [relayBusy, setRelayBusy] = useState(false);
   const [ruleDrafts, setRuleDrafts] = useState<Record<string, { kind: string; value: string }>>({});
   const [portDraft, setPortDraft] = useState<Record<string, string>>({});
+  // Master-detail (11.12.26): слева список каналов-индикаторов, справа выбранный.
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    try { return localStorage.getItem("dpi_channel_selected") || ""; } catch { return ""; }
+  });
+  const pickChannel = (id: string) => {
+    setSelectedId(id);
+    try { localStorage.setItem("dpi_channel_selected", id); } catch { /* noop */ }
+  };
   // Учётки (статусы без приватных полей).
   const [creds, setCreds] = useState<any>({ present: false });
   const [warp, setWarp] = useState<any>({ present: false });
@@ -589,8 +597,31 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     const myRules = rules
       .map((r: any, index: number) => ({ r, index }))
       .filter(({ r }) => (r.channel || "") === c.id);
+    // Краткая честная строка туннеля — в карточку ВЫБРАННОГО канала (была в шапке).
+    const liveNote = (() => {
+      if (!isLive || liveCard?.id !== c.id) return null;
+      if (c.id === "dpi") return ch?.dpi_note || "DPI-обход на уровне пакетов";
+      if (c.id === "wg") {
+        const parts = [`транспорт WARP MASQUE → Proton WG`, `выход ${(ch.reserve?.exit_cc || "?").toUpperCase()}`];
+        if (ch.reserve?.guard_on) parts.push("гард 204×3 включён");
+        if (typeof ch.reserve?.restarts === "number" && ch.reserve.restarts > 0) parts.push(`рестартов ${ch.reserve.restarts}`);
+        if (ch.reserve?.last_error) parts.push(`ошибка: ${ch.reserve.last_error}`);
+        return parts.join(" · ");
+      }
+      if (c.id === "warp" || c.id === "awg" || c.id === "pawg" || c.id === "psiphon") {
+        if (ch.warp?.ok) {
+          if (c.id === "awg") return ch.warp?.warp === "on" ? `туннель жив (AWG поверх WARP, выход ${ch.warp?.loc || "?"})` : `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
+          if (c.id === "warp") return ch.warp?.warp === "on" ? (ch.warp?.loc === "RU" ? "туннель жив, но выход RU: варп гео не сменит" : `туннель жив (Cloudflare, выход ${ch.warp?.loc || "?"})`) : `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
+          if (ch.warp?.loc && ch.warp?.loc !== "RU") return `туннель жив (выход ${ch.warp.loc})${c.id === "psiphon" ? " · медленный резерв" : ""}`;
+          return `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
+        }
+        if (ch.warp?.checked_ts) return `туннель под вопросом: ${ch.warp?.error || "проба не отвечала"}`;
+        return "ждём первую trace-пробу…";
+      }
+      return null;
+    })();
     return {
-      card: c, isLive, isDead, channelBusy, missing: missingFor(c.id),
+      card: c, isLive, isDead, channelBusy, missing: missingFor(c.id), liveNote,
       interceptOn: Boolean((c as any).intercept),
       interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
       onInterceptToggle: toggleChannelIntercept, relayBusy,
@@ -607,10 +638,17 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     };
   };
 
+  const cards: Card[] = chState?.channels || [];
+  const selectedCard = cards.find((c) => c.id === selectedId)
+    || cards.find((c) => c.id === liveId)
+    || cards[0];
+  const liveCards = cards.filter((c) => c.running);
+  const pacCard = cards.find((c) => c.id === chState?.pac_channel);
+  const relayActiveCh = (relay?.channels ?? []).filter((x: any) => x.running);
+
   const testResults = testCache.results;
   const testRunning = testCache.running;
   const legacyRules = rules.filter((r: any) => !r.channel).length;
-  const cards: Card[] = chState?.channels || [];
 
   return (
     <div className="flex flex-col gap-4">
@@ -621,7 +659,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
             <Globe size={18} className="text-sky-500" />
             <h3 className="font-bold text-gray-800">Интернет-каналы</h3>
             <span className="px-2 py-0.5 rounded text-xs font-bold bg-gray-100 text-gray-500">
-              набор типов фиксирован · включён один канал
+              набор типов фиксирован · можно несколько одновременно
             </span>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -653,7 +691,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
           <p className="mt-2 text-sm text-red-600">Состояние каналов недоступно: {chState.error}</p>
         )}
 
-        {/* Живой статус ядра: честно — процесс жив/мёртв, а не «включено в файле». */}
+        {/* Сводка одной строкой (детали — слева в списке и справа в карточке канала). */}
         <div className="mt-3 text-sm flex items-center gap-2 flex-wrap">
           {channelBusy ? (
             <>
@@ -665,92 +703,18 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
               <span className="w-2.5 h-2.5 rounded-full bg-gray-400 inline-block" />
               <span className="text-gray-500">статус недоступен (смотри лог)</span>
             </>
-          ) : ch.dpi_mode ? (
-            <>
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" />
-              <span className="text-sky-700 font-semibold">
-                КАНАЛ «{titleFor(liveId)}» — DPI-обход на уровне пакетов
-              </span>
-              <span className="text-gray-600">· прокси-порт: <b>выключен</b> · PAC: <b>не используется</b></span>
-              {ch.dpi_note && <span className="text-amber-700">· {ch.dpi_note}</span>}
-            </>
-          ) : (mode !== "off" && !ch.running) ? (
-            <>
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" />
-              <span className="text-amber-700 font-semibold">
-                ПРОЦЕСС МЁРТВ (канал «{titleFor(liveId)}») — включи канал заново
-              </span>
-            </>
-          ) : ch.running ? (
-            <>
-              <span className="w-2.5 h-2.5 rounded-full bg-green-500 inline-block" />
-              <span className="text-green-700 font-semibold">
-                КАНАЛ «{titleFor(liveId)}» — порт {ch.proxy_port ?? "?"} жив
-              </span>
-              {liveCard?.id === "wg" && (
-                <span className="text-gray-600">
-                  — транспорт: <b>WARP MASQUE</b> → Proton WG · выход: <b>{(ch.reserve?.exit_cc || "?").toUpperCase()}</b>
-                  {ch.reserve?.guard_on && <span className="text-gray-500"> · гард 204×3 включён</span>}
-                  {typeof ch.reserve?.restarts === "number" && ch.reserve.restarts > 0 && (
-                    <span className="text-gray-500"> · рестартов: {ch.reserve.restarts}</span>
-                  )}
-                  {ch.reserve?.last_error && (
-                    <span className="text-red-600" title={ch.reserve.last_error}> · ошибка: {ch.reserve.last_error}</span>
-                  )}
-                </span>
-              )}
-              {liveCard?.id === "warp" && (
-                <span className="text-gray-600">
-                  {ch.warp?.ok && ch.warp?.warp === "on" ? (
-                    ch.warp?.loc === "RU" ? (
-                      <span className="text-amber-600 font-semibold">— туннель жив, но выход RU: варп гео не сменит</span>
-                    ) : (
-                      <span className="text-green-700 font-semibold">— туннель жив (Cloudflare, выход {ch.warp?.loc || "?"})</span>
-                    )
-                  ) : ch.warp?.checked_ts ? (
-                    <span className="text-amber-600 font-semibold" title={ch.warp?.error || ""}>
-                      — туннель под вопросом: {ch.warp?.error || "проба не отвечала"}
-                    </span>
-                  ) : (
-                    <span className="text-gray-500"> — ждём первую trace-пробу…</span>
-                  )}
-                </span>
-              )}
-              {(liveCard?.id === "awg" || liveCard?.id === "pawg" || liveCard?.id === "psiphon") && (
-                <span className="text-gray-600">
-                  {ch.warp?.ok ? (
-                    liveCard?.id === "awg" ? (
-                      ch.warp?.warp === "on" ? (
-                        <span className="text-green-700 font-semibold">— туннель жив (AWG поверх WARP, выход {ch.warp?.loc || "?"})</span>
-                      ) : (
-                        <span className="text-amber-600 font-semibold" title={ch.warp?.error || ""}>
-                          — туннель под вопросом: {ch.warp?.error || "проба не отвечала"}
-                        </span>
-                      )
-                    ) : ch.warp?.loc && ch.warp?.loc !== "RU" ? (
-                      <span className="text-green-700 font-semibold">
-                        — туннель жив (выход {ch.warp?.loc}){liveCard?.id === "psiphon" && " · медленный резерв"}
-                      </span>
-                    ) : (
-                      <span className="text-amber-600 font-semibold" title={ch.warp?.error || ""}>
-                        — туннель под вопросом: {ch.warp?.error || "проба не отвечала"}
-                      </span>
-                    )
-                  ) : ch.warp?.checked_ts ? (
-                    <span className="text-amber-600 font-semibold" title={ch.warp?.error || ""}>
-                      — туннель под вопросом: {ch.warp?.error || "проба не отвечала"}
-                    </span>
-                  ) : (
-                    <span className="text-gray-500"> — ждём первую trace-пробу…</span>
-                  )}
-                </span>
-              )}
-            </>
           ) : (
             <>
-              <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" />
-              <span className="text-red-600 font-semibold">ВЫКЛЮЧЕН</span>
-              <span className="text-gray-500">— включи нужную карточку ниже</span>
+              <span className={"w-2.5 h-2.5 rounded-full inline-block " + (liveCards.length > 0 ? "bg-green-500" : "bg-red-500")} />
+              <span className={liveCards.length > 0 ? "text-green-700 font-semibold" : "text-red-600 font-semibold"}>
+                {liveCards.length > 0
+                  ? `включено каналов: ${liveCards.length} — ${liveCards.map((c) => c.title).join(", ")}`
+                  : "ни один канал не включён"}
+              </span>
+              {pacCard && <span className="text-gray-500">· PAC → «{pacCard.title}»:{pacCard.port}</span>}
+              {relayActiveCh.length > 0 && (
+                <span className="text-green-700">· перехват: {relayActiveCh.map((x: any) => titleFor(x.id)).join(", ")}</span>
+              )}
             </>
           )}
         </div>
@@ -836,13 +800,69 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
         )}
       </div>
 
-      {cards.map((c) => (
-        <ChannelCard key={c.id} p={cardCtx(c)} />
-      ))}
-      {cards.length === 0 && (
+      {cards.length === 0 ? (
         <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 text-sm text-gray-500">
           <Loader2 size={14} className="animate-spin inline mr-2" />
           Загружаю список каналов…
+        </div>
+      ) : (
+        <div className="flex gap-4 items-start">
+          {/* СЛЕВА: список-индикаторы. Зелёная точка = канал включён и жив, жёлтая = процесс мёртв, серая = выключен. */}
+          <div className="w-64 shrink-0 flex flex-col gap-1.5">
+            {cards.map((c) => {
+              const p = cardCtx(c);
+              const sel = selectedCard?.id === c.id;
+              const tr = testCache.results[testKeyFor(c.id)];
+              const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-gray-300";
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => pickChannel(c.id)}
+                  title={p.missing ? `Не готов: ${p.missing}` : c.title}
+                  className={
+                    "text-left rounded-lg border px-3 py-2 transition-colors " +
+                    (sel
+                      ? "bg-sky-50 border-sky-300 shadow-sm"
+                      : "bg-white border-gray-100 hover:bg-gray-50")
+                  }
+                >
+                  <span className="flex items-center gap-2">
+                    <CardIcon kind={c.kind} />
+                    <span className="font-semibold text-gray-800 text-sm flex-1 truncate">{c.title}</span>
+                    <TestStatusIcons r={tr} />
+                  </span>
+                  <span className="mt-1 flex items-center gap-1.5 text-xs flex-wrap">
+                    <span className={"w-2.5 h-2.5 rounded-full inline-block " + dot} />
+                    {p.isLive ? (
+                      <span className="text-green-700 font-semibold">
+                        {c.has_port ? `вкл · порт ${p.livePort ?? c.port}` : "вкл · DPI-обход"}
+                      </span>
+                    ) : p.isDead ? (
+                      <span className="text-amber-700 font-semibold">процесс мёртв</span>
+                    ) : (
+                      <span className="text-gray-500">
+                        выключен{c.has_port ? ` · порт ${portDraft[c.id] ?? c.port}` : ""}
+                      </span>
+                    )}
+                    {c.has_port && p.interceptRunning && (
+                      <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
+                    )}
+                    {c.has_port && !p.interceptRunning && p.interceptOn && (
+                      <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
+                    )}
+                    {chState?.pac_channel === c.id && (
+                      <span className="px-1.5 py-0 rounded bg-sky-100 text-sky-700 font-bold">PAC</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* СПРАВА: выбранный канал — настройки, включение, порт, панель типа, перехват. */}
+          <div className="flex-1 min-w-0">
+            {selectedCard && <ChannelCard key={selectedCard.id} p={cardCtx(selectedCard)} />}
+          </div>
         </div>
       )}
     </div>
