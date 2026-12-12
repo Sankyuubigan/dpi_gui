@@ -1,5 +1,6 @@
+import { useState } from "react";
 import {
-  Globe, KeyRound, Shield, Cloud, Radio, Loader2, CheckCircle2, RotateCcw,
+  Globe, KeyRound, Shield, Cloud, Radio, Loader2, CheckCircle2, RotateCcw, Copy, FlaskConical,
 } from "lucide-react";
 import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
@@ -8,12 +9,24 @@ export type Card = {
   id: string;
   title: string;
   kind: string;
-  has_port: boolean;
+  has_socks_port: boolean;
+  has_mihomo_api: boolean;
+  supports_pac: boolean;
+  supports_intercept: boolean;
   needs: string;
   port: number;
   api_port: number;
   enabled: boolean;
   running: boolean;
+  intercept?: boolean;
+  dpi?: {
+    phase: string;
+    configured_port: number;
+    bound_port: number | null;
+    socks_address: string | null;
+    resolver: string;
+    last_error: string | null;
+  };
 };
 
 export function CardIcon({ kind }: { kind: string }) {
@@ -28,14 +41,25 @@ export function CardIcon({ kind }: { kind: string }) {
   }
 }
 
-/** Карточка канала: постоянная (тип нельзя создать/удалить), тумблер вкл/выкл,
- *  порт (если прокси), панель своего типа и перехват программ.
- *  Все данные/действия — в одном объекте `p` (см. ChannelTab). */
+/** Карточка канала: настройки типа, желаемый enable и фактическое live-состояние. */
 export default function ChannelCard({ p }: { p: any }) {
   const { card, isLive, isDead, channelBusy, missing, testResult, testRunning, onEnable, onRetest } = p;
   const c: Card = card;
-  // §9: платный канал — единственный со подтверждённой стабильностью.
-  const experimental = c.kind !== "paid" && c.kind !== "dpi";
+  const [copyResult, setCopyResult] = useState("");
+  const experimental = c.kind !== "paid";
+  const retryDpi = c.kind === "dpi" && c.enabled && !isLive;
+  const enableAction = retryDpi || !isLive;
+  const socksAddress = c.dpi?.socks_address || `socks5://127.0.0.1:${c.port}`;
+
+  async function copyDpiAddress() {
+    try {
+      await navigator.clipboard.writeText(socksAddress);
+      setCopyResult("Адрес скопирован.");
+    } catch {
+      setCopyResult("Не удалось скопировать адрес; выдели его вручную.");
+    }
+  }
+
   return (
     <div className="bg-white p-5 rounded-xl shadow-sm border border-gray-100">
       <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -47,13 +71,13 @@ export default function ChannelCard({ p }: { p: any }) {
               "inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold " +
               (isLive
                 ? "bg-green-100 text-green-700"
-                : isDead
+                : isDead || retryDpi
                   ? "bg-amber-100 text-amber-700"
                   : "bg-gray-100 text-gray-500")
             }
           >
             {isLive && <CheckCircle2 size={12} />}
-            {isLive ? "ВКЛЮЧЁН" : isDead ? "ПРОЦЕСС МЁРТВ" : "ВЫКЛЮЧЕН"}
+            {isLive ? "ВКЛЮЧЁН" : isDead ? "ОШИБКА ЗАПУСКА" : retryDpi ? "НЕ ЗАПУЩЕН" : "ВЫКЛЮЧЕН"}
           </span>
           {experimental && (
             <span
@@ -75,15 +99,26 @@ export default function ChannelCard({ p }: { p: any }) {
               <RotateCcw size={12} /> тест
             </button>
           )}
+          {retryDpi && (
+            <button
+              onClick={() => onEnable(c.id, false)}
+              disabled={channelBusy}
+              className="px-3 py-2 rounded-md border border-gray-300 text-gray-600 text-xs font-semibold"
+            >
+              Отключить
+            </button>
+          )}
           <button
-            onClick={() => onEnable(c.id, !isLive)}
+            onClick={() => onEnable(c.id, enableAction)}
             disabled={channelBusy || (!isLive && Boolean(missing))}
             title={
               isLive
                 ? "Выключить канал"
-                : missing
-                  ? `Канал не готов: ${missing}`
-                  : "Включить канал"
+                : retryDpi
+                  ? "Повторить запуск DPI listener и scoped winws"
+                  : missing
+                    ? `Канал не готов: ${missing}`
+                    : "Включить канал"
             }
             className={
               "inline-flex items-center gap-2 px-4 py-2 rounded-md font-bold text-sm transition-colors " +
@@ -95,7 +130,7 @@ export default function ChannelCard({ p }: { p: any }) {
             }
           >
             {channelBusy ? <Loader2 size={14} className="animate-spin" /> : null}
-            {isLive ? "Выключить" : "Включить"}
+            {isLive ? "Выключить" : retryDpi ? "Повторить" : "Включить"}
           </button>
         </div>
       </div>
@@ -107,38 +142,102 @@ export default function ChannelCard({ p }: { p: any }) {
         <p className="mt-2 text-sm text-gray-600">{p.liveNote}</p>
       )}
 
-      {c.has_port && (
+      {c.has_socks_port && (
         <div className="mt-3 flex items-center gap-2 flex-wrap text-sm">
           <span className="text-gray-600">Порт канала:</span>
           <input
             type="number"
             min={1024}
-            max={65000}
+            max={c.has_mihomo_api ? 65000 : 65535}
             value={p.portDraft[c.id] ?? String(c.port)}
             onChange={(e) => p.onPortDraft(c.id, e.target.value)}
+            disabled={channelBusy}
             className="border rounded px-2 py-1 w-24"
           />
-          <span className="text-gray-400 text-xs">API {c.api_port}</span>
+          {c.has_mihomo_api && <span className="text-gray-400 text-xs">API {c.api_port}</span>}
           <button
             onClick={() => p.onSavePort(c.id)}
+            disabled={channelBusy}
             className="px-3 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 text-xs font-semibold"
           >
             Сохранить
           </button>
-          {isLive && (
+          {isLive && c.has_mihomo_api && (
             <span className="text-xs text-gray-500">
               живой порт ядра: <b>{p.livePort ?? "?"}</b>
             </span>
           )}
           <span className="text-xs text-gray-500 basis-full">
-            Порт применяется при включении канала: если канал уже включён — выключи и включи
-            заново. Порт не должен совпадать с портом другого канала — сохранение это проверит.
+            {c.kind === "dpi" && isLive
+              ? "Включённый DPI сразу проверяет и применяет новый порт; старые SOCKS-сессии при смене порта закрываются. Ошибка bind сохраняет прежний рабочий listener."
+              : "Порт применяется при включении канала."} Порт не должен совпадать с listener,
+            API другого канала или служебными диапазонами DPI — сохранение проверит конфликты.
           </span>
         </div>
       )}
 
+      {c.kind === "dpi" && (
+        <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm">
+          <div className="flex items-center gap-2 flex-wrap">
+            <code className="text-gray-900 select-all">{socksAddress}</code>
+            <button
+              onClick={copyDpiAddress}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-white text-xs"
+            >
+              <Copy size={12} /> Копировать
+            </button>
+            <button
+              onClick={() => p.onProbeDpi()}
+              disabled={!isLive || p.dpiProbeBusy}
+              title="NO_AUTH negotiation и удалённый TCP CONNECT через фактический bound listener. Это НЕ probe UDP, DPI wire path, Discord или геоблока."
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-white disabled:text-gray-400 text-xs"
+            >
+              {p.dpiProbeBusy ? <Loader2 size={12} className="animate-spin" /> : <FlaskConical size={12} />}
+              TCP probe
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-gray-600">
+            {c.dpi?.socks_address ? `Фактический listener: ${c.dpi.bound_port}` : `Listener не запущен; настроен порт ${c.port}`}.
+            {c.dpi?.resolver ? ` Resolver: ${c.dpi.resolver}.` : ""}
+          </p>
+          <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
+            <span className="text-gray-600">Цель TCP probe:</span>
+            <input
+              aria-label="Hostname или IPv4 для DPI TCP probe"
+              value={p.dpiProbeTarget.host}
+              onChange={(e) => p.onDpiProbeTarget("host", e.target.value)}
+              disabled={!isLive || p.dpiProbeBusy}
+              className="border rounded px-2 py-1 w-48 bg-white"
+            />
+            <input
+              aria-label="TCP-порт для DPI probe"
+              type="number"
+              min={1}
+              max={65535}
+              value={p.dpiProbeTarget.port}
+              onChange={(e) => p.onDpiProbeTarget("port", e.target.value)}
+              disabled={!isLive || p.dpiProbeBusy}
+              className="border rounded px-2 py-1 w-24 bg-white"
+            />
+          </div>
+          <p className="mt-1 text-xs text-gray-600">
+            Поддержаны TCP CONNECT и UDP ASSOCIATE (multi-remote, без фрагментации), только если клиент сам использует эти команды SOCKS5.
+            Наличие адреса не добавляет UDP в Discord или другую программу без такой поддержки.
+            Внешний IP не меняется, геоблоки не обходятся. Прозрачный перехват — отдельный экспериментальный режим.
+          </p>
+          {copyResult && <p className="mt-1 text-xs text-gray-500">{copyResult}</p>}
+          {p.dpiProbe?.result && <p className="mt-1 text-xs text-green-700">{p.dpiProbe.result}</p>}
+          {p.dpiProbe?.error && <p className="mt-1 text-xs text-red-700">TCP probe: {p.dpiProbe.error}</p>}
+          {c.dpi?.last_error && (
+            <p className="mt-2 text-xs text-red-700">
+              {isLive ? "Последняя ошибка конфигурации: " : "Ошибка DPI: "}{c.dpi.last_error}
+            </p>
+          )}
+        </div>
+      )}
+
       <TypePanel p={p} />
-      {c.has_port && <InterceptBlock p={p} />}
+      {c.supports_intercept && <InterceptBlock p={p} />}
     </div>
   );
 }

@@ -2,8 +2,8 @@
 //! редирект в локальный SOCKS5-релей (или честный reinject без изменений).
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use crate::app_capture::{self, CaptureState, FlowKey};
@@ -14,13 +14,24 @@ const RECV_BUF: usize = 0xFFFF;
 
 /// Открыть NETWORK-хендл с приоритетом +1000 и крутить recv-цикл, пока не
 /// выставлен `state.stop`. Все не-наши пакеты реинжектируются как есть.
-pub fn run() -> Result<(), String> {
+pub fn run(ready: Option<SyncSender<Result<usize, String>>>) -> Result<(), String> {
     let filter = app_capture::network_filter();
-    let handle = win_divert::open_capture_handle_with_priority(
+    let handle = match win_divert::open_capture_handle_with_priority(
         &filter,
         win_divert::APP_ROUTE_PRIORITY,
-    ).map_err(|e| format!("WinDivert NETWORK открыть не удалось: {}", e))?;
-    app_capture::WINDIVERT_HANDLES.fetch_add(1, Ordering::SeqCst);
+    ) {
+        Ok(handle) => handle,
+        Err(e) => {
+            let message = format!("WinDivert NETWORK открыть не удалось: {}", e);
+            if let Some(ready) = ready { let _ = ready.send(Err(message.clone())); }
+            return Err(message);
+        }
+    };
+    if let Some(ready) = ready {
+        if ready.send(Ok(handle.raw() as usize)).is_err() {
+            return Err("NETWORK readiness: владелец диспетчера уже отменил запуск".into());
+        }
+    }
     for (_, st) in app_capture::active_states() {
         st.refresh_mihomo_pid();
     }
@@ -34,13 +45,13 @@ pub fn run() -> Result<(), String> {
         reserved2: 0,
         union_data: [0u8; 64],
     };
-    // Диспетчер жив, пока жив хоть один включённый перехват канала:
-    // stop последнего канала в карте = выход в следующем тике (см. stop_dispatcher).
+    // raw остаётся владением этой функции до Drop handle: stop_thread хранит
+    // числовой snapshot исключительно для официального WinDivertShutdown(RECV).
     while !app_capture::active_states().is_empty() {
         let n = match win_divert::recv_raw_packet(handle.raw(), &mut buf, &mut addr) {
             Ok(n) => n,
             Err(e) => {
-                if app_capture::active_states().is_empty() {
+                if e.code == 232 || app_capture::active_states().is_empty() {
                     break;
                 }
                 // Код 995 = ERROR_OPERATION_ABORTED (shutdown_read/закрытие).
@@ -61,7 +72,9 @@ pub fn run() -> Result<(), String> {
         process_packet(&handle, &pkt, &addr);
     }
 
-    app_capture::WINDIVERT_HANDLES.fetch_sub(1, Ordering::SeqCst);
+    for (_, state) in app_capture::active_states() {
+        state.running.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -131,7 +144,7 @@ fn process_packet(
         reinj!();
     }
     let key: FlowKey = (info.protocol, info.src, sport, info.dst, dport);
-    if active.iter().any(|(_, st)| st.flows.lock().map(|g| g.contains_key(&key)).unwrap_or(false)) {
+    if active.iter().any(|(_, st)| st.touch_flow(&key).is_some()) {
         reinj!();
     }
 
@@ -185,7 +198,12 @@ fn process_packet(
             reinj!();
         }
     };
-    if crate::proxy_core::instance_port(&rule_channel).is_none() && !rule_channel.is_empty() {
+    let channel_ready = if rule_channel == crate::channels::DPI {
+        crate::process::is_winws_for_apps_running()
+    } else {
+        rule_channel.is_empty() || crate::proxy_core::instance_port(&rule_channel).is_some()
+    };
+    if !channel_ready {
         log::warn!(
             "[AppRouting] канал правила «{}» не поднят как прокси — правило не применяется",
             rule_channel

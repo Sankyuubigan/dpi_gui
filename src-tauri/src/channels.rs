@@ -32,20 +32,23 @@ pub struct Descriptor {
     pub id: &'static str,
     pub title: &'static str,
     pub kind: &'static str,
-    /// Прокси-канал имеет порт; DPI работает на уровне пакетов — порта нет.
-    pub has_port: bool,
+    /// SOCKS5, mihomo API и перехват — отдельные возможности, а не один «порт канала».
+    pub has_socks_port: bool,
+    pub has_mihomo_api: bool,
+    pub supports_pac: bool,
+    pub supports_intercept: bool,
     pub needs: &'static str,
 }
 
 /// Порядок карточек в UI = порядок массива.
 pub const CHANNELS: [Descriptor; 7] = [
-    Descriptor { id: PAID, title: "Платный", kind: "paid", has_port: true, needs: "profile" },
-    Descriptor { id: DPI, title: "DPI-обход", kind: "dpi", has_port: false, needs: "dpi_profile" },
-    Descriptor { id: WG, title: "WG через WARP MASQUE", kind: "wg", has_port: true, needs: "wg_creds" },
-    Descriptor { id: WARP, title: "WARP (Cloudflare)", kind: "warp", has_port: true, needs: "warp_account" },
-    Descriptor { id: AWG, title: "WARP AWG", kind: "awg", has_port: true, needs: "awg_account" },
-    Descriptor { id: PAWG, title: "AWG Proton WARP", kind: "pawg", has_port: true, needs: "pawg" },
-    Descriptor { id: PSIPHON, title: "Psiphon", kind: "psiphon", has_port: true, needs: "psiphon" },
+    Descriptor { id: PAID, title: "Платный", kind: "paid", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "profile" },
+    Descriptor { id: DPI, title: "DPI-обход", kind: "dpi", has_socks_port: true, has_mihomo_api: false, supports_pac: false, supports_intercept: true, needs: "dpi_profile" },
+    Descriptor { id: WG, title: "WG через WARP MASQUE", kind: "wg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "wg_creds" },
+    Descriptor { id: WARP, title: "WARP (Cloudflare)", kind: "warp", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "warp_account" },
+    Descriptor { id: AWG, title: "WARP AWG", kind: "awg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "awg_account" },
+    Descriptor { id: PAWG, title: "AWG Proton WARP", kind: "pawg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "pawg" },
+    Descriptor { id: PSIPHON, title: "Psiphon", kind: "psiphon", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "psiphon" },
 ];
 
 pub fn descriptor(id: &str) -> Option<&'static Descriptor> {
@@ -56,9 +59,14 @@ fn state_path() -> PathBuf {
     proxy_dir().join("channels.json")
 }
 
-/// Порт по умолчанию: 7897 — боевой порт канала, дальше по порядку, чтобы
-/// мульти-инстанс не назначал один и тот же порт двум каналам.
+/// Отдельный listener DPI: не mihomo и не прозрачный relay-порт 58001.
+pub const DPI_DEFAULT_SOCKS_PORT: u16 = 7903;
+
+/// Порты mihomo-каналов не меняются; DPI получает собственный явный endpoint.
 pub fn default_port(id: &str) -> u16 {
+    if id == DPI {
+        return DPI_DEFAULT_SOCKS_PORT;
+    }
     const ORDER: [&str; 6] = [PAID, WARP, AWG, PAWG, WG, PSIPHON];
     ORDER
         .iter()
@@ -72,16 +80,40 @@ pub fn api_port(port: u16) -> u16 {
     port.saturating_add(1200)
 }
 
-/// Честная валидация: порт юзера не должен ломать API-порт (port + 1200).
-pub fn validate_port(port: u16) -> Result<(), String> {
+fn migrated_saved_port_checked(id: &str, port: u64) -> Option<u16> {
+    // Прежний 0 у DPI был не пользовательским выбором, а заглушкой без listener.
+    if id == DPI && port == 0 {
+        return Some(DPI_DEFAULT_SOCKS_PORT);
+    }
+    u16::try_from(port).ok()
+}
+
+/// Проверяет сам listener и его потенциальный API против наших портовых пулов.
+/// Реальная доступность bind проверяется только при запуске, без :0-fallback.
+pub fn validate_port(id: &str, port: u16) -> Result<(), String> {
+    let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
     if port < 1024 {
         return Err(format!("порт {} занят системой (нужен ≥ 1024)", port));
     }
-    if api_port(port) > 65000 {
+    if desc.has_mihomo_api && api_port(port) > 65000 {
         return Err(format!(
             "порт {} не подходит: API-порт {} за пределами диапазона",
-            port,
-            api_port(port)
+            port, api_port(port)
+        ));
+    }
+    if port == crate::routing::PAC_PORT {
+        return Err(format!("порт {} занят PAC-сервером", port));
+    }
+    let relay_first = crate::app_capture::relay_port_for(&CHANNELS[0].id);
+    let relay_last = crate::app_capture::relay_port_for(&CHANNELS[CHANNELS.len() - 1].id);
+    if (relay_first..=relay_last).contains(&port) {
+        return Err(format!("порт {} относится к прозрачным relay-listener ({}-{})", port, relay_first, relay_last));
+    }
+    let src = crate::dpi_direct::SRC_PORT_START..=crate::dpi_direct::SRC_PORT_END;
+    if src.contains(&port) {
+        return Err(format!(
+            "порт {} занят исходящим DPI-пулом {}-{}; выбери другой listener",
+            port, crate::dpi_direct::SRC_PORT_START, crate::dpi_direct::SRC_PORT_END
         ));
     }
     Ok(())
@@ -94,7 +126,7 @@ fn defaults() -> Value {
             d.id.to_string(),
             json!({
                 "enabled": false,
-                "port": if d.has_port { default_port(d.id) } else { 0 },
+                "port": if d.has_socks_port { default_port(d.id) } else { 0 },
             }),
         );
     }
@@ -130,12 +162,17 @@ pub fn load_state() -> Value {
                     slot["intercept"] = json!(iv);
                 }
                 if let Some(p) = entry.get("port").and_then(|v| v.as_u64()) {
-                    if let Ok(p) = u16::try_from(p) {
+                    if let Some(p) = migrated_saved_port_checked(id, p) {
                         slot["port"] = json!(p);
                     }
                 }
             }
         }
+    }
+    // В старом конфиге DPI не мог быть корректным SOCKS endpoint, поэтому
+    // автоматически не начинаем направлять PAC на новый listener.
+    if st.get("pac_channel").and_then(|v| v.as_str()) == Some(DPI) {
+        st["pac_channel"] = json!("");
     }
     st
 }
@@ -145,7 +182,9 @@ pub fn save_state(st: &Value) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
     let path = state_path();
     let text = serde_json::to_string_pretty(st).map_err(|e| format!("channels.json: {}", e))?;
-    std::fs::write(&path, text).map_err(|e| format!("не записать {}: {}", path.display(), e))
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text).map_err(|e| format!("не записать {}: {}", temp.display(), e))?;
+    crate::atomic_file::replace(&temp, &path)
 }
 
 /// live-режим proxy_core → id канала реестра.
@@ -220,16 +259,24 @@ pub fn state() -> Value {
                 "id": d.id,
                 "title": d.title,
                 "kind": d.kind,
-                "has_port": d.has_port,
+                "has_socks_port": d.has_socks_port,
+                "has_mihomo_api": d.has_mihomo_api,
+                "supports_pac": d.supports_pac,
+                "supports_intercept": d.supports_intercept,
                 "needs": d.needs,
-                "port": if d.has_port { port } else { 0 },
-                "api_port": if d.has_port { api_port(port) } else { 0 },
+                "port": if d.has_socks_port { port } else { 0 },
+                "api_port": if d.has_mihomo_api { api_port(port) } else { 0 },
                 "enabled": entry.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
                 // running — ЖИВОЕ состояние: инстанс канала поднят и порт жив.
-                "running": running_ids.contains(d.id),
+                "running": if d.id == DPI {
+                    live.get("dpi_running").and_then(|v| v.as_bool()).unwrap_or(false)
+                } else {
+                    running_ids.contains(d.id)
+                },
                 // intercept — чекбокс перехвата ЭТОГО канала (желаемое состояние,
                 // переживает рестарт; живой старт релея — app_routing_status).
                 "intercept": entry.get("intercept").and_then(|v| v.as_bool()).unwrap_or(false),
+                "dpi": if d.id == DPI { live.get("dpi").cloned().unwrap_or(Value::Null) } else { Value::Null },
             })
         })
         .collect();
@@ -263,46 +310,57 @@ fn clear_enabled(st: &mut Value, id: &str) {
 }
 
 /// Включить/выключить канал. Гейты — ДО остановки живого канала (AGENTS §8).
-/// Этап 1: движок одно-канальный (`proxy_core::channel_set`), поэтому второй
-/// одновременный канал честно отклоняется, а не «включается» в реестре.
+/// Мульти-инстанс: каждый канал имеет свой enabled/intercept-флаг и listener.
 pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, String> {
-    let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    let mut st = load_state();
+    descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    let _config_tx = channel_config_tx()?;
+    let before = load_state();
+    let was_on = before.get("channels").and_then(|v| v.get(id))
+        .and_then(|entry| entry.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
 
-    if !on {
-        crate::proxy_core::channel_enable_id(app, id, false)?;
-        clear_enabled(&mut st, id);
-        save_state(&st)?;
-        return Ok(state());
-    }
-
-    let mode = if id == PAID {
-        let profile = st
-            .get("paid_profile")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+    if on && id == PAID {
+        let profile = before.get("paid_profile").and_then(Value::as_str).unwrap_or("").trim();
         if profile.is_empty() {
             return Err("платному каналу нужен профиль — импортируй .yaml и выбери его".into());
         }
-        profile
-    } else {
-        format!("__{}__", desc.id)
-    };
+    }
 
-    crate::proxy_core::channel_enable_id(app, id, true)?;
-    set_enabled_flag(&mut st, id);
-    save_state(&st)?;
+    crate::proxy_core::channel_enable_id(app, id, on)?;
+    // Не сохраняем snapshot, прочитанный до долгого lifecycle: set_port мог уже
+    // измениться и был бы затёрт. Следующая транзакция ждёт на том же mutex.
+    let mut next = load_state();
+    if on { set_enabled_flag(&mut next, id); } else { clear_enabled(&mut next, id); }
+    persist_enabled_or_rollback(was_on, &next, save_state, |previous| {
+        crate::proxy_core::channel_enable_id(app, id, previous).map(|_| ())
+    })?;
     Ok(state())
+}
+
+fn persist_enabled_or_rollback(
+    was_on: bool,
+    next: &Value,
+    persist: impl FnOnce(&Value) -> Result<(), String>,
+    rollback: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let Err(save_error) = persist(next) else { return Ok(()); };
+    match rollback(was_on) {
+        Ok(()) => Err(format!(
+            "{}; live-канал возвращён в прежнее состояние enabled={}",
+            save_error, was_on,
+        )),
+        Err(error) => Err(format!(
+            "{}; откат live-канала тоже не удался: {}",
+            save_error, error,
+        )),
+    }
 }
 
 /// Чекбокс перехвата канала (per-channel, 11.12.26): желаемое состояние в
 /// channels.json. Живой релей стартует/гасится отдельно (app_routing_start/stop).
 pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
     let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    if !desc.has_port {
-        return Err(format!("у канала «{}» нет прокси-порта — перехватывать нечего", desc.title));
+    if !desc.supports_intercept {
+        return Err(format!("у канала «{}» нет пути перехвата программ", desc.title));
     }
     let mut st = load_state();
     st["channels"][id]["intercept"] = json!(on);
@@ -310,24 +368,57 @@ pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
     Ok(state())
 }
 
-/// Порт канала. Валидация + уникальность среди прокси-каналов: два канала с
+pub fn intercept_enabled(id: &str) -> bool {
+    load_state().get("channels").and_then(|v| v.get(id))
+        .and_then(|v| v.get("intercept")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn enabled(id: &str) -> bool {
+    load_state().get("channels").and_then(|v| v.get(id))
+        .and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+
 /// одинаковым портом в мульти-инстансе невозможны, тихо «поправить» нельзя.
+static CHANNEL_CONFIG_TX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn channel_config_tx() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    CHANNEL_CONFIG_TX.lock().map_err(|_| "состояние конфигурации DPI повреждено".into())
+}
+
 pub fn set_port(id: &str, port: u16) -> Result<Value, String> {
+    let _config_tx = channel_config_tx()?;
+    set_port_inner(id, port)
+}
+
+/// Caller уже владеет CHANNEL_CONFIG_TX: повторный pub fn set_port залочил бы транзакцию.
+pub(crate) fn set_port_dpi_locked(port: u16) -> Result<Value, String> {
+    set_port_inner(DPI, port)
+}
+
+fn set_port_inner(id: &str, port: u16) -> Result<Value, String> {
     let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    if !desc.has_port {
+    if !desc.has_socks_port {
         return Err(format!("у канала «{}» нет прокси-порта", desc.title));
     }
-    validate_port(port)?;
+    validate_port(id, port)?;
     let mut st = load_state();
     if let Some(ch) = st.get("channels").and_then(|v| v.as_object()) {
         for (cid, entry) in ch {
             if cid == id {
                 continue;
             }
-            if entry.get("port").and_then(|v| v.as_u64()) == Some(port as u64)
-                && descriptor(cid).map(|d| d.has_port).unwrap_or(false)
-            {
-                return Err(format!("порт {} уже занят каналом «{}»", port, cid));
+            let other = descriptor(cid);
+            let other_port = entry.get("port").and_then(|v| v.as_u64());
+            let collision = other_port == Some(port as u64)
+                && other.map(|d| d.has_socks_port).unwrap_or(false);
+            let my_api_collision = desc.has_mihomo_api && other_port == Some(api_port(port) as u64)
+                && other.map(|d| d.has_socks_port).unwrap_or(false);
+            let other_api_collision = other_port
+                .map(|p| other.map(|d| d.has_mihomo_api).unwrap_or(false)
+                    && u16::try_from(p).map(api_port) == Ok(port)).unwrap_or(false);
+            if collision || my_api_collision || other_api_collision {
+                return Err(format!("порт {} конфликтует с каналом «{}» или его API", port, cid));
             }
         }
     }
@@ -341,11 +432,8 @@ pub fn set_pac(id: &str) -> Result<Value, String> {
     let id = id.trim();
     if !id.is_empty() {
         let desc = descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-        if !desc.has_port {
-            return Err(format!(
-                "«{}» работает на уровне пакетов — PAC его не использует",
-                desc.title
-            ));
+        if !desc.supports_pac {
+            return Err(format!("«{}» не входит в автоматическую PAC-маршрутизацию", desc.title));
         }
     }
     let mut st = load_state();
@@ -429,9 +517,13 @@ mod tests {
 
     #[test]
     fn port_validation_is_honest() {
-        assert!(validate_port(7897).is_ok());
-        assert!(validate_port(80).is_err());
-        assert!(validate_port(64000).is_err());
+        assert!(validate_port(PAID, 7897).is_ok());
+        assert!(validate_port(PAID, 80).is_err());
+        assert!(validate_port(PAID, 64000).is_err());
+        assert!(validate_port(DPI, 64000).is_ok());
+        assert!(validate_port(DPI, crate::routing::PAC_PORT).is_err());
+        assert!(validate_port(DPI, crate::app_capture::relay_port_for(DPI)).is_err());
+        assert!(validate_port(DPI, crate::dpi_direct::SRC_PORT_START).is_err());
         assert_eq!(api_port(7897), 9097);
     }
 
@@ -441,9 +533,9 @@ mod tests {
         let ch = st["channels"].as_object().unwrap();
         assert_eq!(ch.len(), 7);
         let mut ports = Vec::new();
-        for d in CHANNELS.iter().filter(|d| d.has_port) {
+        for d in CHANNELS.iter().filter(|d| d.has_socks_port) {
             let p = ch[d.id]["port"].as_u64().unwrap();
-            assert!(validate_port(p as u16).is_ok(), "{} -> {}", d.id, p);
+            assert!(validate_port(d.id, p as u16).is_ok(), "{} -> {}", d.id, p);
             assert!(!ports.contains(&p), "дубль порта у {}", d.id);
             ports.push(p);
         }
@@ -460,9 +552,48 @@ mod tests {
     }
 
     #[test]
-    fn dpi_has_no_port() {
+    fn dpi_has_socks_without_api_or_pac() {
         let d = descriptor(DPI).unwrap();
-        assert!(!d.has_port);
-        assert_eq!(default_port(DPI), 7897); // порядок не важен: has_port=false
+        assert!(d.has_socks_port);
+        assert!(!d.has_mihomo_api);
+        assert!(!d.supports_pac);
+        assert!(d.supports_intercept);
+        assert_eq!(default_port(DPI), DPI_DEFAULT_SOCKS_PORT);
+        assert_eq!(migrated_saved_port_checked(DPI, 0), Some(DPI_DEFAULT_SOCKS_PORT));
+        assert_eq!(migrated_saved_port_checked(DPI, 7905), Some(7905));
+        assert_eq!(migrated_saved_port_checked(DPI, 70_000), None);
+    }
+
+    #[test]
+    fn failed_persistence_rolls_back_both_enable_directions() {
+        for (was_on, next_on) in [(false, true), (true, false)] {
+            let restored = std::cell::Cell::new(None);
+            let next = json!({"channels": {"dpi": {"enabled": next_on}}});
+            let error = persist_enabled_or_rollback(
+                was_on, &next,
+                |requested| {
+                    assert_eq!(requested["channels"]["dpi"]["enabled"], json!(next_on));
+                    Err("синтетический сбой записи".into())
+                },
+                |previous| {
+                    restored.set(Some(previous));
+                    Ok(())
+                },
+            ).expect_err("запись должна отказать");
+            assert_eq!(restored.get(), Some(was_on), "next_on={}", next_on);
+            assert!(error.contains(&format!("enabled={}", was_on)));
+        }
+    }
+
+    #[test]
+    fn failed_save_and_failed_rollback_are_reported_as_error() {
+        let error = persist_enabled_or_rollback(
+            false, &json!({"channels": {"dpi": {"enabled": true}}}),
+            |_| Err("сбой сохранения".into()),
+            |_| Err("worker ещё жив".into()),
+        ).expect_err("две ошибки");
+        assert!(error.contains("сбой сохранения"));
+        assert!(error.contains("worker ещё жив"));
+        assert!(!error.contains("возвращён в прежнее состояние"));
     }
 }

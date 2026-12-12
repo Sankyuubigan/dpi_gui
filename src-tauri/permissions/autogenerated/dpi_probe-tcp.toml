@@ -1,0 +1,7 @@
+# DPI: реальные SOCKS5 NO_AUTH negotiation и удалённый TCP CONNECT через live listener.
+
+[[permission]]
+identifier = "allow-dpi-probe-tcp"
+description = "Проверка фактического loopback SOCKS5 endpoint: TCP CONNECT, не UDP/Discord/геопроба."
+commands.allow = ["dpi_probe_tcp"]
+commands.deny = []

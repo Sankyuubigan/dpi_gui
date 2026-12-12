@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// v1 использует один слушатель на `RELAY_PORT`.
 pub const RELAY_PORT: u16 = 58000;
 /// Idle-таймаут записи таблицы (секунды). QUIC idle — 60–120 с.
-const FLOW_IDLE_SECS: u64 = 120;
+pub const FLOW_IDLE_SECS: u64 = 120;
 
 /// Ключ TCP/UDP-потока: proto, src_ip, src_port, dst_ip, dst_port.
 pub type FlowKey = (u8, [u8; 4], u16, [u8; 4], u16);
@@ -161,6 +161,20 @@ impl CaptureState {
         flow
     }
 
+    pub fn find_udp_by_client_port(&self, client_port: u16) -> Option<RelayFlow> {
+        self.flows.lock().ok()?.iter()
+            .filter(|(key, _)| key.0 == 17 && key.2 == client_port)
+            .max_by_key(|(_, flow)| flow.last_seen)
+            .map(|(_, flow)| flow.clone())
+    }
+
+    pub fn touch_flow(&self, key: &FlowKey) -> Option<RelayFlow> {
+        let mut map = self.flows.lock().ok()?;
+        let flow = map.get_mut(key)?;
+        flow.last_seen = Instant::now();
+        Some(flow.clone())
+    }
+
     /// Найти redirect-флоу по локальному порту релея (обратный путь).
     pub fn find_by_local_port(&self, local_port: u16) -> Option<(FlowKey, RelayFlow)> {
         let map = self.flows.lock().ok()?;
@@ -173,11 +187,12 @@ impl CaptureState {
     /// обязательно сверяем IP и порт исходного клиента.
     pub fn find_by_client(&self, proto: u8, client_ip: [u8; 4], client_port: u16) -> Option<RelayFlow> {
         let map = self.flows.lock().ok()?;
-        map.iter().find(|(k, _)| k.0 == proto && k.1 == client_ip && k.2 == client_port)
+        map.iter()
+            .filter(|(k, _)| k.0 == proto && k.1 == client_ip && k.2 == client_port)
+            .max_by_key(|(_, flow)| flow.last_seen)
             .map(|(_, v)| v.clone())
     }
-
-    /// Найти redirect-флоу по исходному 5-tuple (диагностика/тесты).
+    /// Найти конкретный флоу без обновления last_seen (диагностика/тесты).
     pub fn find_by_flow_key(&self, key: &FlowKey) -> Option<RelayFlow> {
         let map = self.flows.lock().ok()?;
         map.get(key).cloned()
@@ -207,10 +222,10 @@ impl CaptureState {
 
 /// Per-channel перехватчики (11.12.26): у КАЖДОГО канала свой CaptureState
 /// (свой relay-порт, таблица флоу, статистика) и свой чекбокс в карточке.
-/// NETWORK-хендл WinDivert — ОДИН общий диспетчер (`app_capture_loop::run`):
-/// несколько NETWORK-хендлов видят чужие пакеты и гоняют их друг другу
-/// (петля/потеря) — железное ограничение WinDivert, не лень. Диспетчер жив,
-/// пока жив хотя бы один включённый релей канала.
+/// NETWORK-хендл WinDivert — ОДИН общий диспетчер (`app_capture_loop::run`).
+/// WinDivert допускает несколько хендлов с разными приоритетами; общий
+/// диспетчер +1000 выбран чтобы не размножать таблицы и правила reinject.
+/// Диспетчер жив, пока жив хотя бы один включённый релей канала.
 pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<CaptureState>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
@@ -219,8 +234,13 @@ pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
 static RELAY_THREADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// Поток общего NETWORK-диспетчера. Жив, пока есть хоть один включённый канал.
-static DISPATCH_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+/// Snapshot raw для WinDivertShutdown живет рядом с JoinHandle и не переживает
+/// владельца CaptureHandle: после завершения thread сначала join, потом take.
+struct DispatcherThread {
+    raw: usize,
+    join: std::thread::JoinHandle<()>,
+}
+static DISPATCH_THREAD: Mutex<Option<DispatcherThread>> = Mutex::new(None);
 
 /// Relay-порт канала: RELAY_PORT + индекс в channels::CHANNELS (paid=58000,
 /// wg=58002, warp=58003, awg=58004, pawg=58005, psiphon=58006; dpi порта нет).
@@ -259,7 +279,12 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
             channel
         ));
     }
-    if crate::proxy_core::instance_port(channel).is_none() {
+    if channel == crate::channels::DPI {
+        if !crate::process::is_winws_for_apps_running() {
+            return Err("DPI-перехват требует scoped winws — включи канал и перехват через карточку DPI".into());
+        }
+        crate::dpi_direct::ensure_source_port_pool()?;
+    } else if crate::proxy_core::instance_port(channel).is_none() {
         return Err(format!(
             "канал «{}» не включён как прокси — сначала включи канал, потом перехват",
             channel
@@ -287,40 +312,69 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
     if let Ok(mut m) = RELAY_THREADS.lock() {
         m.insert(channel.to_string(), relay);
     }
-    ensure_dispatcher();
+    if let Err(e) = ensure_dispatcher() {
+        state.stop.store(true, Ordering::Relaxed);
+        state.running.store(false, Ordering::Relaxed);
+        if let Ok(mut captures) = CAPTURES.lock() { captures.remove(channel); }
+        if let Ok(mut relay_threads) = RELAY_THREADS.lock() {
+            if let Some(relay) = relay_threads.remove(channel) { let _ = relay.join(); }
+        }
+        if active_states().is_empty() {
+            if let Err(stop_error) = stop_dispatcher() { log::warn!("[AppRouting] {}", stop_error); }
+        }
+        return Err(format!("NETWORK-диспетчер канала «{}» не запущен: {}", channel, e));
+    }
     log::info!("[AppRouting] перехват канала «{}» запущен (релей порт {})", channel, state.relay_port);
     Ok(true)
 }
 
 /// Поднять общий NETWORK-диспетчер, если не жив. Один хендл на всех —
 /// см. комментарий у CAPTURES.
-fn ensure_dispatcher() {
-    let alive = DISPATCH_THREAD
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    if alive {
-        return;
+fn ensure_dispatcher() -> Result<(), String> {
+    let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
+    if guard.as_ref().is_some_and(|d| d.join.is_finished()) {
+        if let Some(old) = guard.take() {
+            if old.join.join().is_err() { log::warn!("[AppRouting] прежний NETWORK поток завершился panic"); }
+        }
     }
-    let dispatch = std::thread::Builder::new()
+    if guard.is_some() { return Ok(()); }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let join = std::thread::Builder::new()
         .name("dpi-app-capture".into())
         .spawn(move || {
-            if let Err(e) = crate::app_capture_loop::run() {
+            if let Err(e) = crate::app_capture_loop::run(Some(ready_tx)) {
                 log::warn!("[AppRouting] NETWORK-диспетчер остановлен: {}", e);
             }
-        });
-    match dispatch {
-        Ok(t) => {
-            if let Ok(mut g) = DISPATCH_THREAD.lock() {
-                *g = Some(t);
-            }
+        })
+        .map_err(|e| format!("NETWORK-диспетчер не стартовал: {}", e))?;
+    *guard = Some(DispatcherThread { raw: 0, join });
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(raw)) => {
+            guard.as_mut().expect("dispatcher создан выше").raw = raw;
+            Ok(())
         }
-        Err(e) => log::warn!("[AppRouting] NETWORK-диспетчер не стартовал: {}", e),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("NETWORK-диспетчер: нет подтверждения открытия handle: {}", e)),
     }
 }
 
-/// Остановить перехват ОДНОГО канала: его релей + состояние. Диспетчер
-/// останавливается, только когда каналов не осталось.
+/// stop_winws обязан закрыть все WinDivert-хендлы. Восстановить сохранённые
+/// чекбоксы прокси-каналов после запуска нового winws (DPI запускает caller).
+pub fn start_persisted_except(exclude: &str) {
+    for channel in crate::channels::CHANNELS {
+        if channel.id == exclude || !crate::channels::intercept_enabled(channel.id) {
+            continue;
+        }
+        if let Err(e) = start_channel(channel.id) {
+            log::warn!("[AppRouting] не восстановить перехват «{}»: {}", channel.id, e);
+        }
+    }
+}
+
+
+/// Остановить перехват ОДНОГО канала. Общий диспетчер останавливается,
+/// только когда ни одного активного канала не осталось.
 pub fn stop_channel(channel: &str) {
     let state = CAPTURES
         .lock()
@@ -332,23 +386,51 @@ pub fn stop_channel(channel: &str) {
     }
     if let Ok(mut m) = RELAY_THREADS.lock() {
         if let Some(t) = m.remove(channel) {
-            let _ = t.join();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                if t.join().is_err() { log::warn!("[AppRouting] relay «{}» завершился panic", channel); }
+            } else {
+                log::warn!("[AppRouting] relay «{}» не завершился за 2 секунды", channel);
+                m.insert(channel.to_string(), t);
+            }
         }
     }
     if active_states().is_empty() {
-        stop_dispatcher();
+        if let Err(e) = stop_dispatcher() {
+            log::warn!("[AppRouting] NETWORK-диспетчер ещё завершается: {}", e);
+        }
     }
+    // Пул принадлежит DpiRuntime, а не чекбоксу transparent capture. Там его
+    // освобождают только ПОСЛЕ закрытия SOCKS-сессий и bounded-join.
     log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
 }
 
-fn stop_dispatcher() {
-    if let Ok(mut g) = DISPATCH_THREAD.lock() {
-        if let Some(t) = g.take() {
-            // Диспетчер крутится в run() с проверкой active_states() —
-            // пустая карта каналов = выход в следующем тике цикла.
-            let _ = t.join();
+fn stop_dispatcher() -> Result<(), String> {
+    let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
+    let Some(dispatch) = guard.as_ref() else { return Ok(()); };
+    if !dispatch.join.is_finished() && dispatch.raw != 0 {
+        // Snapshot существует, пока Option владеет живым JoinHandle. После
+        // завершения thread raw не вызываем: сначала join, только потом take.
+        match crate::win_divert::get_sniff_syms() {
+            Ok(syms) if !syms.shutdown_read(dispatch.raw as *mut std::ffi::c_void) => {
+                log::warn!("[AppRouting] WinDivertShutdown(RECV) вернул false");
+            }
+            Err(e) => log::warn!("[AppRouting] WinDivertShutdown(RECV): {}", e),
+            _ => {}
         }
     }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dispatch.join.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !dispatch.join.is_finished() {
+        return Err("NETWORK recv не завершился за 2 секунды".into());
+    }
+    let dispatch = guard.take().expect("dispatcher проверен выше");
+    dispatch.join.join().map_err(|_| "NETWORK поток завершился panic".into())
 }
 
 /// ПОЛНАЯ остановка всех перехватчиков (stop_winws зовёт перед
@@ -362,8 +444,10 @@ pub fn stop() {
     for ch in channels {
         stop_channel(&ch);
     }
-    stop_dispatcher();
-    log::info!("[AppRouting] перехватчик полностью остановлен, хендлы закрыты");
+    if let Err(e) = stop_dispatcher() {
+        log::warn!("[AppRouting] полное закрытие NETWORK не подтверждено: {}", e);
+    }
+    log::info!("[AppRouting] остановка перехватчиков запрошена");
 }
 
 /// Compat: старый вызов start() без канала = старт ПЕРВОГО канала с правилами
@@ -371,7 +455,7 @@ pub fn stop() {
 pub fn start() -> Result<bool, String> {
     let candidate = crate::channels::CHANNELS
         .iter()
-        .find(|d| d.has_port && crate::app_routing::has_enabled_rules_for(d.id))
+        .find(|d| d.supports_intercept && crate::app_routing::has_enabled_rules_for(d.id))
         .map(|d| d.id.to_string());
     match candidate {
         Some(id) => start_channel(&id),
@@ -440,6 +524,9 @@ pub fn network_filter() -> String {
             " and tcp.DstPort != {} and udp.DstPort != {} and tcp.SrcPort != {} and udp.SrcPort != {}",
             p, p, p, p
         ));
+    }
+    if crate::dpi_direct::source_port_pool_is_active() {
+        f.push_str(&format!(" and not ({})", crate::dpi_direct::windivert_filter()));
     }
     f
 }
