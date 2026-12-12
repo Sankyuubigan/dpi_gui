@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod atomic_file;
 mod app_routing;
 mod channels;
 mod app_packet;
@@ -10,7 +11,13 @@ mod app_capture_loop;
 mod app_tcp_relay;
 mod app_udp_relay;
 mod dpi_direct;
+mod dpi_socks;
+mod dpi_socks_resolver;
+mod dpi_socks_framing;
+#[cfg(test)]
+mod dpi_socks_tests;
 mod dpi_channel;
+mod dpi_probe;
 mod process;
 mod analyzer;
 mod analyzer_probe;
@@ -130,13 +137,29 @@ fn open_file(file_type: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn start_bypass(app: AppHandle, profile_name: String, game_filter: bool) -> Result<String, String> {
-    process::start_winws(app, &profile_name, game_filter).map_err(|e| e.to_string())
+async fn start_bypass(
+    app: AppHandle, profile_name: String, game_filter: bool,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _dpi_tx = channels::channel_config_tx()?;
+        if dpi_channel::owns_transport() || channels::enabled(channels::DPI) {
+            dpi_channel::start_with_profile(&app, &profile_name)?;
+            return Ok("DPI-канал: явный SOCKS5 listener и scoped winws запущены (без AllTraffic fallback)".into());
+        }
+        process::start_winws(app, &profile_name, game_filter).map_err(|e| e.to_string())
+    }).await.unwrap_or_else(|e| Err(format!("запуск обхода: {}", e)))
 }
 
 #[tauri::command]
-fn stop_bypass() -> Result<String, String> {
-    process::stop_winws().map_err(|e| e.to_string())
+async fn stop_bypass(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _dpi_tx = channels::channel_config_tx()?;
+        if dpi_channel::owns_transport() || channels::enabled(channels::DPI) {
+            dpi_channel::stop(&app)?;
+            return Ok("DPI-канал, его SOCKS5-сессии и scoped winws остановлены.".into());
+        }
+        process::stop_winws().map_err(|e| e.to_string())
+    }).await.unwrap_or_else(|e| Err(format!("остановка обхода: {}", e)))
 }
 
 #[tauri::command]
@@ -217,8 +240,23 @@ async fn channel_enable(
 }
 
 #[tauri::command]
-fn channel_set_port(id: String, port: u16) -> Result<serde_json::Value, String> {
-    channels::set_port(&id, port)
+async fn channel_set_port(
+    app: AppHandle, id: String, port: u16,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if id == channels::DPI {
+            dpi_channel::set_port(&app, port)
+        } else {
+            channels::set_port(&id, port)
+        }
+    }).await.unwrap_or_else(|e| Err(format!("сохранение порта: {}", e)))
+}
+
+#[tauri::command]
+async fn dpi_probe_tcp(host: String, port: u16) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || dpi_probe::probe_tcp(host, port))
+        .await
+        .unwrap_or_else(|e| Err(format!("DPI TCP probe: {}", e)))
 }
 
 #[tauri::command]
@@ -645,6 +683,7 @@ fn main() {
             channel_set_pac,
             channel_set_intercept,
             channel_select_paid_profile,
+            dpi_probe_tcp,
             routing_status,
             routing_set_mode,
             pac_set,
@@ -698,6 +737,7 @@ fn main() {
                     // процессом GUI (честный нюанс PRP v3), сирота на 7897
                     // собьёт с толку следующий запуск.
                     proxy_core::shutdown_for_exit();
+                    dpi_channel::shutdown_for_exit();
                     let _ = process::stop_winws();
                 }
             }

@@ -17,8 +17,9 @@
 //! - Остановка чтения — ОФИЦИАЛЬНАЯ: `WinDivertShutdown(handle, WINDIVERT_SHUTDOWN_RECV)`;
 //!   при пустой очереди `WinDivertRecv` завершится ошибкой ERROR_NO_DATA (232).
 //! - Экспорт WinDivert: `extern __declspec(dllimport)` → конвенция cdecl (Rust: `extern "C"`).
-//! - DLL грузится динамически из bin рядом с экзешником (тот же bin, что и для
-//!   winws.exe — AGENTS.md §4.1); AppData тут ни при чём — DLL не «данные пользователя».
+//! - DLL не грузится напрямую из bin: процесс не должен блокировать bundle при
+//!   обновлении. process::runtime_winws() синхронизирует рабочую копию комплекта
+//!   WinDivert в AppData/Local/DPI_GUI/runtime/, DLL загружается оттуда (§4.1).
 
 use std::ffi::{c_char, c_void, CString};
 use std::fmt;
@@ -178,6 +179,21 @@ type WinDivertRecvFn = unsafe extern "C" fn(
 ) -> i32; // BOOL
 type WinDivertShutdownFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type WinDivertCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
+
+/// Единый учёт ВСЕХ реальных handle: dispatcher, sniff/reanim и quarantine.
+/// raw-only recv-цикл ничего не добавляет и не закрывает — владелец один.
+fn registered(handle: *mut c_void) -> *mut c_void {
+    crate::app_capture::WINDIVERT_HANDLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    handle
+}
+
+/// Сначала обычный Drop-владелец вызывает Close, только затем снимает учёт.
+unsafe fn close_counted(handle: *mut c_void, close: WinDivertCloseFn) {
+    if !handle.is_null() && handle as isize != INVALID_HANDLE_VALUE {
+        unsafe { close(handle) };
+        crate::app_capture::WINDIVERT_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 type WinDivertSendFn = unsafe extern "C" fn(
     *mut c_void,                  // handle
     *const u8,                    // pPacket
@@ -256,14 +272,12 @@ fn load_syms_from(dll_path: &Path) -> Result<Syms, String> {
     }
 }
 
-/// Загружает (однократно) WinDivert.dll из bin рядом с экзешником — того же bin,
-/// где живёт winws.exe (AGENTS.md §4.1). AppData тут ни при чём: get_app_dir —
-/// каталог пользовательских данных (config.json, lists), DLL в нём не бывает
-/// (именно из-за такого путаницы происходил код 126 из прошлого прогона).
+/// Загружает runtime-копию WinDivert.dll, не блокируя DLL в установочном bundle.
+/// Комплект winws+DLL+SYS синхронизируется атомарно относительно mutex SYMS.
 pub fn get_sniff_syms() -> Result<&'static Syms, String> {
     let mut guard = SYMS.lock().expect("SYMS mutex poisoned");
     if guard.is_none() {
-        let dll = crate::process::get_bin_dir()?.join("WinDivert.dll");
+        let dll = crate::process::runtime_winws()?.with_file_name("WinDivert.dll");
         *guard = Some(load_syms_from(&dll));
     }
     match guard.as_ref().expect("заполнен выше") {
@@ -290,7 +304,7 @@ pub fn open_sniff_handle(filter: &str) -> Result<SniffHandle, WinDivertError> {
             detail: format!("фильтры: «{}»", filter),
         });
     }
-    Ok(SniffHandle { handle, close: syms.close })
+    Ok(SniffHandle { handle: registered(handle), close: syms.close })
 }
 
 /// Открытие send-хендла (реаниматор): flags `SNIFF|SEND_ONLY`, приоритет LOWEST.
@@ -310,7 +324,7 @@ pub fn open_send_handle(filter: &str) -> Result<SendHandle, WinDivertError> {
             detail: format!("фильтры: «{}»", filter),
         });
     }
-    Ok(SendHandle { handle, close: syms.close })
+    Ok(SendHandle { handle: registered(handle), close: syms.close })
 }
 
 /// Открытие capture-хендла (карантин М4): flags 0 — пакет изымается из стека и
@@ -341,7 +355,7 @@ pub fn open_capture_handle_with_priority(
             detail: format!("фильтры: «{}»", filter),
         });
     }
-    Ok(CaptureHandle { handle, close: syms.close })
+    Ok(CaptureHandle { handle: registered(handle), close: syms.close })
 }
 
 /// RAII-хендл карантина (М4): recv-цикл треда глотает пакеты (не реинжектит),
@@ -389,7 +403,7 @@ impl CaptureHandle {
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() && self.handle as isize != INVALID_HANDLE_VALUE {
-            unsafe { (self.close)(self.handle) };
+            unsafe { close_counted(self.handle, self.close) };
         }
         self.handle = std::ptr::null_mut();
     }
@@ -436,7 +450,7 @@ impl SendHandle {
 impl Drop for SendHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() && self.handle as isize != INVALID_HANDLE_VALUE {
-            unsafe { (self.close)(self.handle) };
+            unsafe { close_counted(self.handle, self.close) };
         }
         self.handle = std::ptr::null_mut();
     }
@@ -513,7 +527,7 @@ pub fn recv_raw_packet(
 impl Drop for SniffHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() && self.handle as isize != INVALID_HANDLE_VALUE {
-            unsafe { (self.close)(self.handle) };
+            unsafe { close_counted(self.handle, self.close) };
         }
         self.handle = std::ptr::null_mut();
     }
@@ -605,5 +619,16 @@ mod tests {
         let res = open_sniff_handle("bad\0filter");
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().code, 87);
+    }
+
+    #[test]
+    fn every_handle_kind_is_closed_and_accounted_by_owner() {
+        unsafe extern "C" fn fake_close(_: *mut c_void) -> i32 { 1 }
+        let initial = crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst);
+        // Synthetic non-null handle идёт только в fake callback, DLL не нужна.
+        let handle = registered(2usize as *mut c_void);
+        assert_eq!(crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst), initial + 1);
+        unsafe { close_counted(handle, fake_close) };
+        assert_eq!(crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst), initial);
     }
 }

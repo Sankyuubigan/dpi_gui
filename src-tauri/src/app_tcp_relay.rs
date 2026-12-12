@@ -166,7 +166,8 @@ mod tests {
     fn relay_ports_do_not_overlap_direct_pool() {
         assert_eq!(crate::app_capture::RELAY_PORT, 58000);
         assert_eq!(crate::app_capture::relay_port_for(crate::channels::DPI), 58001);
-        assert!(crate::app_capture::relay_port_for(crate::channels::DPI) < crate::dpi_direct::SRC_PORT_START);
+        assert!(!(crate::dpi_direct::SRC_PORT_START..=crate::dpi_direct::SRC_PORT_END)
+            .contains(&crate::app_capture::relay_port_for(crate::channels::DPI)));
     }
 
     #[test]

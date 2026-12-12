@@ -29,6 +29,17 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
   const [relayBusy, setRelayBusy] = useState(false);
   const [ruleDrafts, setRuleDrafts] = useState<Record<string, { kind: string; value: string }>>({});
   const [portDraft, setPortDraft] = useState<Record<string, string>>({});
+  const [dpiProbeBusy, setDpiProbeBusy] = useState(false);
+  const [dpiProbeTarget, setDpiProbeTarget] = useState({ host: "example.com", port: "80" });
+  const [dpiProbe, setDpiProbe] = useState<{
+    result?: string;
+    error?: string;
+    endpoint?: string;
+    target?: string;
+    scope?: string;
+    source_port?: number;
+    duration_ms?: number;
+  } | null>(null);
   // Master-detail (11.12.26): слева список каналов-индикаторов, справа выбранный.
   const [selectedId, setSelectedId] = useState<string>(() => {
     try { return localStorage.getItem("dpi_channel_selected") || ""; } catch { return ""; }
@@ -229,6 +240,33 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
 
   const onPortDraft = (id: string, v: string) =>
     setPortDraft((d) => ({ ...d, [id]: v }));
+
+  const probeDpi = async () => {
+    if (dpiProbeBusy) return;
+    const host = dpiProbeTarget.host.trim();
+    const port = Number(dpiProbeTarget.port);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      setDpiProbe({ error: "Укажите hostname или IPv4 и TCP-порт 1–65535." });
+      return;
+    }
+    setDpiProbeBusy(true);
+    setDpiProbe(null);
+    try {
+      const result: any = await invoke("dpi_probe_tcp", { host, port });
+      if (!result?.ok || result?.scope !== "socks5_tcp_connect_only") {
+        throw "DPI TCP probe вернул неподтверждённый результат";
+      }
+      setDpiProbe(result);
+      logMsg(`DPI TCP probe: CONNECT ${result.target} успешен; source port ${result.source_port}.`);
+    } catch (e: any) {
+      const error = String(e);
+      setDpiProbe({ error });
+      logMsg(`DPI TCP probe не удался: ${error}`);
+    } finally {
+      setDpiProbeBusy(false);
+      invoke("channels_state").then(setChState).catch(() => {});
+    }
+  };
 
   const savePort = async (id: string) => {
     const card = ((chState?.channels || []) as Card[]).find((c) => c.id === id);
@@ -594,7 +632,10 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
 
   const cardCtx = (c: Card) => {
     const isLive = Boolean(c.running);
-    const isDead = !isLive && liveId === c.id && mode !== "off" && !ch?.running;
+    const isDead = !isLive && (
+      (liveId === c.id && mode !== "off" && !ch?.running)
+      || (c.kind === "dpi" && c.enabled)
+    );
     const myRules = rules
       .map((r: any, index: number) => ({ r, index }))
       .filter(({ r }) => (r.channel || "") === c.id);
@@ -607,7 +648,12 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
       interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
       onInterceptToggle: toggleChannelIntercept, relayBusy,
       testResult: testCache.results[testKeyFor(c.id)], testRunning: testCache.running,
-      portDraft, livePort: ch?.proxy_port, myRules, ruleDrafts,
+      portDraft, livePort: c.kind === "dpi" ? c.dpi?.bound_port ?? null : ch?.proxy_port,
+      dpiProbe, dpiProbeBusy, dpiProbeTarget, onProbeDpi: probeDpi,
+      onDpiProbeTarget: (field: "host" | "port", value: string) =>
+        setDpiProbeTarget((target) => ({ ...target, [field]: value })),
+      myRules, ruleDrafts,
+
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
       onPaidProfile: selectPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
       onImportWg: importWgPick, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
@@ -652,7 +698,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
               className="border rounded-md px-2 py-1 bg-white text-gray-800 text-sm"
             >
               <option value="">выключен</option>
-              {cards.filter((c) => c.has_port).map((c) => (
+              {cards.filter((c) => c.supports_pac).map((c) => (
                 <option key={c.id} value={c.id}>{c.title}</option>
               ))}
             </select>
@@ -816,19 +862,23 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
                     <span className={"w-2.5 h-2.5 rounded-full inline-block " + dot} />
                     {p.isLive ? (
                       <span className="text-green-700 font-semibold">
-                        {c.has_port ? `вкл · порт ${p.livePort ?? c.port}` : "вкл · DPI-обход"}
+                        {c.has_socks_port ? `вкл · порт ${p.livePort ?? c.port}` : "вкл · DPI-обход"}
                       </span>
                     ) : p.isDead ? (
-                      <span className="text-amber-700 font-semibold">процесс мёртв</span>
+                      <span className="text-amber-700 font-semibold">
+                        {c.kind === "dpi" && c.enabled
+                          ? "включён, но не запущен"
+                          : "процесс мёртв"}
+                      </span>
                     ) : (
                       <span className="text-gray-500">
-                        выключен{c.has_port ? ` · порт ${portDraft[c.id] ?? c.port}` : ""}
+                        выключен{c.has_socks_port ? ` · порт ${portDraft[c.id] ?? c.port}` : ""}
                       </span>
                     )}
-                    {c.has_port && p.interceptRunning && (
+                    {c.has_socks_port && p.interceptRunning && (
                       <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
                     )}
-                    {c.has_port && !p.interceptRunning && p.interceptOn && (
+                    {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
                       <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
                     )}
                     {chState?.pac_channel === c.id && (

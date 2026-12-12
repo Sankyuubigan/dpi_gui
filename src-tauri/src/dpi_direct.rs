@@ -1,21 +1,30 @@
-//! Прямой upstream для per-app DPI.
+//! Прямые upstream-сокеты только из зарезервированных исходящих портов.
 //!
-//! Relay-listener (58000+) НЕ входит в этот пул. Пока пул активен, свободные
-//! TCP/UDP-порты зарезервированы нашими сокетами: иначе Windows могла бы выдать
-//! такой же ephemeral-порт программе вне правил, а winws фильтрует именно порты.
+//! Relay/SOCKS-listener сюда не входят. Свободные порты заняты reserve-сокетами,
+//! чтобы другая программа не получила порт, обрабатываемый scoped winws.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::{LazyLock, Mutex};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-pub const SRC_PORT_START: u16 = 58100;
-pub const SRC_PORT_END: u16 = 58999;
+// Вне обычного Windows ephemeral range 49152..65535; 256 TCP + 256 UDP.
+pub const SRC_PORT_START: u16 = 38100;
+pub const SRC_PORT_END: u16 = 38355;
 
 static POOL: LazyLock<Mutex<Option<SourcePortPool>>> = LazyLock::new(|| Mutex::new(None));
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static TCP_LEASES: AtomicUsize = AtomicUsize::new(0);
+static UDP_LEASES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn active_leases() -> (usize, usize) {
+    (TCP_LEASES.load(Ordering::SeqCst), UDP_LEASES.load(Ordering::SeqCst))
+}
 
 #[derive(Default)]
 struct ReservedPort {
@@ -26,6 +35,7 @@ struct ReservedPort {
 struct SourcePortPool {
     start: u16,
     end: u16,
+    generation: u64,
     ports: BTreeMap<u16, ReservedPort>,
 }
 
@@ -34,31 +44,32 @@ impl SourcePortPool {
         if start == 0 || end < start {
             return Err(format!("некорректный диапазон исходящих портов {}-{}", start, end));
         }
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut ports = BTreeMap::new();
         for port in start..=end {
-            let reserved = ReservedPort {
+            // При ошибке ранее созданные Socket закрываются обычным Drop.
+            ports.insert(port, ReservedPort {
                 tcp: Some(bound_socket(port, Type::STREAM, Protocol::TCP)?),
-                udp: Some(bound_socket(port, Type::DGRAM, Protocol::UDP)?),
-            };
-            ports.insert(port, reserved);
+                udp: Some(bound_socket(port, Type::DGRAM, protocol_udp())?),
+            });
         }
-        Ok(Self { start, end, ports })
+        Ok(Self { start, end, generation, ports })
     }
 
-    fn take_tcp(&mut self) -> Result<(u16, Socket), String> {
-        let port = self.ports.iter().find_map(|(p, r)| r.tcp.is_some().then_some(*p));
-        let port = port.ok_or_else(|| self.exhausted("TCP"))?;
+    fn take_tcp(&mut self) -> Result<(u16, u64, Socket), String> {
+        let port = self.ports.iter().find_map(|(p, r)| r.tcp.is_some().then_some(*p))
+            .ok_or_else(|| self.exhausted("TCP"))?;
         let socket = self.ports.get_mut(&port).and_then(|r| r.tcp.take())
-            .ok_or_else(|| format!("порт {} исчез из пула DPI", port))?;
-        Ok((port, socket))
+            .ok_or_else(|| format!("TCP-порт {} исчез из пула DPI", port))?;
+        Ok((port, self.generation, socket))
     }
 
-    fn take_udp(&mut self) -> Result<(u16, Socket), String> {
-        let port = self.ports.iter().find_map(|(p, r)| r.udp.is_some().then_some(*p));
-        let port = port.ok_or_else(|| self.exhausted("UDP"))?;
+    fn take_udp(&mut self) -> Result<(u16, u64, Socket), String> {
+        let port = self.ports.iter().find_map(|(p, r)| r.udp.is_some().then_some(*p))
+            .ok_or_else(|| self.exhausted("UDP"))?;
         let socket = self.ports.get_mut(&port).and_then(|r| r.udp.take())
-            .ok_or_else(|| format!("порт {} исчез из пула DPI", port))?;
-        Ok((port, socket))
+            .ok_or_else(|| format!("UDP-порт {} исчез из пула DPI", port))?;
+        Ok((port, self.generation, socket))
     }
 
     fn exhausted(&self, proto: &str) -> String {
@@ -67,50 +78,47 @@ impl SourcePortPool {
             proto, self.start, self.end
         )
     }
+
+    fn free(&self) -> (usize, usize) {
+        self.ports.values().fold((0, 0), |(tcp, udp), r| {
+            (tcp + usize::from(r.tcp.is_some()), udp + usize::from(r.udp.is_some()))
+        })
+    }
 }
+
+fn protocol_udp() -> Protocol { Protocol::UDP }
 
 fn bound_socket(port: u16, kind: Type, protocol: Protocol) -> Result<Socket, String> {
     let socket = Socket::new(Domain::IPV4, kind, Some(protocol))
         .map_err(|e| format!("DPI {} socket: {}", protocol_name(protocol), e))?;
     #[cfg(windows)]
-    #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{
-            setsockopt, SO_REUSEADDR, SOL_SOCKET,
-        };
-        // WinSock: SO_EXCLUSIVEADDRUSE = ~SO_REUSEADDR (-5). В windows-sys
-        // 0.52 этой константы нет; сохраняем выражение C-заголовка явно.
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SO_REUSEADDR, SOL_SOCKET};
+        // В windows-sys 0.52 нет SO_EXCLUSIVEADDRUSE: C-заголовок даёт ~SO_REUSEADDR.
         const SO_EXCLUSIVEADDRUSE: i32 = !SO_REUSEADDR;
         let enabled: i32 = 1;
-        // socket2 0.6 не экспортирует этот Windows-флаг. Без него резерв
-        // защищён только от обычных bind; SO_EXCLUSIVEADDRUSE запрещает и
-        // повторный bind со стороны процесса, включившего SO_REUSEADDR.
         let result = unsafe {
             setsockopt(
-                socket.as_raw_socket() as usize,
-                SOL_SOCKET,
-                SO_EXCLUSIVEADDRUSE,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of::<i32>() as i32,
+                socket.as_raw_socket() as usize, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                (&enabled as *const i32).cast(), std::mem::size_of::<i32>() as i32,
             )
         };
         if result != 0 {
             return Err(format!(
                 "DPI {}:{} SO_EXCLUSIVEADDRUSE: {}",
-                protocol_name(protocol), port, std::io::Error::last_os_error(),
+                protocol_name(protocol), port, io::Error::last_os_error(),
             ));
         }
     }
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
         .map_err(|e| format!(
-            "исходящий {}-порт DPI {} уже занят; per-app режим безопасно не запущен: {}",
+            "исходящий {}-порт DPI {} уже занят; безопасный запуск невозможен: {}",
             protocol_name(protocol), port, e
         ))?;
     let actual = socket.local_addr()
         .map_err(|e| format!("DPI {}:{} local_addr: {}", protocol_name(protocol), port, e))?
-        .as_socket()
-        .ok_or_else(|| format!("DPI {}:{} адрес не IPv4", protocol_name(protocol), port))?;
+        .as_socket().ok_or_else(|| format!("DPI {}:{} адрес не IPv4", protocol_name(protocol), port))?;
     if actual.port() != port {
         return Err(format!("DPI: запрошен порт {}, ОС выдала {}", port, actual.port()));
     }
@@ -123,9 +131,7 @@ fn protocol_name(protocol: Protocol) -> &'static str {
 
 fn with_pool<T>(f: impl FnOnce(&mut SourcePortPool) -> Result<T, String>) -> Result<T, String> {
     let mut guard = POOL.lock().map_err(|_| "пул DPI-портов повреждён".to_string())?;
-    let pool = guard.as_mut().ok_or_else(|| {
-        "пул DPI-портов не подготовлен: сначала включи per-app DPI".to_string()
-    })?;
+    let pool = guard.as_mut().ok_or_else(|| "пул DPI-портов не подготовлен".to_string())?;
     f(pool)
 }
 
@@ -141,212 +147,280 @@ pub fn source_port_pool_is_active() -> bool {
     POOL.lock().map(|pool| pool.is_some()).unwrap_or(false)
 }
 
-pub fn release_source_port_pool() {
+pub fn source_pool_stats_json() -> serde_json::Value {
+    let (tcp_leases, udp_leases) = active_leases();
     match POOL.lock() {
-        Ok(mut guard) => *guard = None,
-        Err(_) => log::error!("[DPI] нельзя освободить пул: mutex повреждён"),
+        Ok(guard) => match guard.as_ref() {
+            Some(pool) => {
+                let (free_tcp, free_udp) = pool.free();
+                serde_json::json!({
+                    "active": true, "generation": pool.generation,
+                    "start": pool.start, "end": pool.end,
+                    "free_tcp": free_tcp, "free_udp": free_udp,
+                    "tcp_leases": tcp_leases, "udp_leases": udp_leases,
+                })
+            }
+            None => serde_json::json!({
+                "active": false, "start": SRC_PORT_START, "end": SRC_PORT_END,
+                "free_tcp": 0, "free_udp": 0,
+                "tcp_leases": tcp_leases, "udp_leases": udp_leases,
+            }),
+        },
+        Err(_) => serde_json::json!({"active": false, "error": "пул DPI-портов повреждён"}),
     }
 }
 
-pub fn windivert_filter() -> String {
+/// Вызывается владельцем DPI ПОСЛЕ остановки и bounded-join всех сессий.
+pub fn release_source_port_pool() -> Result<(), String> {
+    let mut guard = POOL.lock().map_err(|_| "нельзя освободить пул DPI: mutex повреждён".to_string())?;
+    let (tcp, udp) = active_leases();
+    if tcp != 0 || udp != 0 {
+        return Err(format!(
+            "DPI-пул сохранён: ещё активно TCP/UDP lease {}/{}; закройте сессии и повторите stop",
+            tcp, udp
+        ));
+    }
+    *guard = None;
+    Ok(())
+}
+
+/// Только порты/направления, для исключения нашего egress из capture-фильтра.
+pub fn port_range_filter() -> String {
     format!(
-        "(tcp.SrcPort >= {0} and tcp.SrcPort <= {1}) or (udp.SrcPort >= {0} and udp.SrcPort <= {1})",
+        "(outbound and ((tcp.SrcPort >= {0} and tcp.SrcPort <= {1}) or (udp.SrcPort >= {0} and udp.SrcPort <= {1}))) or \
+         (inbound and tcp and (tcp.Syn or tcp.Fin or tcp.Rst) and tcp.DstPort >= {0} and tcp.DstPort <= {1})",
         SRC_PORT_START, SRC_PORT_END
     )
 }
 
-/// Владеет исходным портом на всё время TCP-сессии: ОС не отдаст его чужой
-/// программе после открытия соединения или позднего закрытия релея.
-pub struct DpiTcpStream {
-    lease: std::sync::Arc<TcpPortLease>,
+/// Совместимое имя для capture-exclude; это НЕ полный --wf-raw.
+pub fn windivert_filter() -> String { port_range_filter() }
+
+fn public_address(field: &str) -> String {
+    // wf-raw заменяет даже built-in --wf-filter-lan, поэтому явно исключаем
+    // loopback и частные/Link-LAN подсети для конкретного направления.
+    format!(
+        "({f} < 10.0.0.0 or ({f} >= 11.0.0.0 and {f} < 127.0.0.0) or \
+         ({f} >= 128.0.0.0 and {f} < 169.254.0.0) or \
+         ({f} >= 169.255.0.0 and {f} < 172.16.0.0) or \
+         ({f} >= 172.32.0.0 and {f} < 192.168.0.0) or {f} >= 192.169.0.0)",
+        f = field
+    )
 }
 
+/// Полный фильтр winws: destination-фильтры СЕКЦИЙ профиля при этом сохраняются.
+pub fn windivert_raw_filter() -> String {
+    let (s, e) = (SRC_PORT_START, SRC_PORT_END);
+    let outbound = format!(
+        "(outbound and ((tcp.SrcPort >= {s} and tcp.SrcPort <= {e}) or (udp.SrcPort >= {s} and udp.SrcPort <= {e})))"
+    );
+    let inbound = format!(
+        "(inbound and tcp and (tcp.Syn or tcp.Fin or tcp.Rst) and tcp.DstPort >= {s} and tcp.DstPort <= {e})"
+    );
+    format!(
+        "!impostor and !loopback and (({outbound} and {remote_dst}) or ({inbound} and {remote_src}))",
+        outbound = outbound,
+        inbound = inbound,
+        remote_dst = public_address("ip.DstAddr"),
+        remote_src = public_address("ip.SrcAddr"),
+    )
+}
+
+/// Лиз держит порт до окончательного Drop upstream-сокета. Новое поколение пула
+/// никогда не получает чужой lease через pathological late Drop старой сессии.
 struct TcpPortLease {
+    socket: Option<Socket>,
     stream: Option<TcpStream>,
     source_port: u16,
+    generation: u64,
 }
 
 impl TcpPortLease {
-    fn stream(&self) -> &TcpStream { self.stream.as_ref().expect("TCP жив до Drop") }
+    fn new(socket: Socket, source_port: u16, generation: u64) -> Self {
+        TCP_LEASES.fetch_add(1, Ordering::SeqCst);
+        Self { socket: Some(socket), stream: None, source_port, generation }
+    }
 }
 
 impl Drop for TcpPortLease {
     fn drop(&mut self) {
         self.stream.take();
-        replace_tcp_reservation(self.source_port);
+        self.socket.take();
+        TCP_LEASES.fetch_sub(1, Ordering::SeqCst);
+        replace_reservation(self.source_port, self.generation, Type::STREAM, Protocol::TCP);
+    }
+}
+
+pub struct DpiTcpStream {
+    lease: Arc<TcpPortLease>,
+}
+
+impl Deref for DpiTcpStream {
+    type Target = TcpStream;
+    fn deref(&self) -> &Self::Target {
+        self.lease.stream.as_ref().expect("TCP stream жив до Drop")
     }
 }
 
 impl DpiTcpStream {
-    pub fn try_clone_stream(&self) -> std::io::Result<Self> {
-        Ok(Self { lease: std::sync::Arc::clone(&self.lease) })
+    pub fn try_clone_stream(&self) -> io::Result<Self> {
+        Ok(Self { lease: Arc::clone(&self.lease) })
     }
 
-    pub fn shutdown_write(&self) -> std::io::Result<()> {
-        self.lease.stream().shutdown(std::net::Shutdown::Write)
-    }
+    pub fn shutdown_write(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Write) }
+    pub fn shutdown_both(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Both) }
+    pub fn source_port(&self) -> u16 { self.lease.source_port }
 }
 
 impl Read for DpiTcpStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut stream = self.lease.stream();
-        stream.read(buf)
-    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { (&**self).read(buf) }
 }
 
 impl Write for DpiTcpStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut stream = self.lease.stream();
-        stream.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut stream = self.lease.stream();
-        stream.flush()
-    }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&**self).write(buf) }
+    fn flush(&mut self) -> io::Result<()> { (&**self).flush() }
 }
-
 
 pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
-    let (port, socket) = with_pool(SourcePortPool::take_tcp)?;
-    if let Err(e) = socket.connect_timeout(&target.into(), Duration::from_secs(5)) {
-        let _ = with_pool(|pool| {
-            pool.ports.entry(port).or_default().tcp = Some(socket);
-            Ok(())
-        });
-        return Err(format!("прямой TCP {} через DPI-порт {}: {}", target, port, e));
+    if !target.is_ipv4() {
+        return Err(format!("DPI direct pool IPv4-only, IPv6 {} не поддержан", target));
     }
-    let stream: TcpStream = socket.into();
-    let source = stream.local_addr()
-        .map_err(|e| format!("DPI TCP local_addr после connect: {}", e))?
-        .port();
-    if source != port {
-        return Err(format!("DPI TCP: пул назначил {}, фактический порт {}", port, source));
-    }
-    let _ = stream.set_nodelay(true);
-    Ok(DpiTcpStream {
-        lease: std::sync::Arc::new(TcpPortLease { stream: Some(stream), source_port: port }),
-    })
-}
-
-fn replace_tcp_reservation(port: u16) {
-    let replacement = match bound_socket(port, Type::STREAM, Protocol::TCP) {
-        Ok(s) => s,
+    let mut lease = with_pool(|pool| {
+        let (source_port, generation, socket) = pool.take_tcp()?;
+        // Регистрация lease происходит под pool mutex: release-счётчик
+        // не может проскочить между take() и созданием guard.
+        Ok(TcpPortLease::new(socket, source_port, generation))
+    })?;
+    let source_port = lease.source_port;
+    let socket = lease.socket.take().expect("TCP lease создан с reserve-сокетом");
+    let stream = match socket.connect_timeout(&target.into(), Duration::from_secs(5)) {
+        Ok(()) => TcpStream::from(socket),
         Err(e) => {
-            log::warn!("[DPI] TCP-порт {} не возвращён в пул: {}", port, e);
-            return;
+            // Drop закроет неудачный Socket и попробует восстановить резерв.
+            return Err(format!("прямой TCP {} через DPI-порт {}: {}", target, source_port, e));
         }
     };
-    match POOL.lock() {
-        Ok(mut guard) => {
-            if let Some(pool) = guard.as_mut() {
-                pool.ports.entry(port).or_default().tcp = Some(replacement);
-            }
-        }
-        Err(_) => log::error!("[DPI] освобождение TCP {}: mutex повреждён", port),
+    lease.stream = Some(stream);
+    let source = lease.stream.as_ref().expect("TCP записан")
+        .local_addr().map_err(|e| format!("DPI TCP local_addr после connect: {}", e))?.port();
+    if source != source_port {
+        return Err(format!("DPI TCP: пул назначил {}, фактический порт {}", source_port, source));
+    }
+    let _ = lease.stream.as_ref().expect("TCP записан").set_nodelay(true);
+    Ok(DpiTcpStream { lease: Arc::new(lease) })
+}
+
+struct UdpPortLease {
+    socket: Option<UdpSocket>,
+    source_port: u16,
+    generation: u64,
+}
+
+impl UdpPortLease {
+    fn new(socket: UdpSocket, source_port: u16, generation: u64) -> Self {
+        UDP_LEASES.fetch_add(1, Ordering::SeqCst);
+        Self { socket: Some(socket), source_port, generation }
     }
 }
 
-pub fn bind_udp() -> Result<(UdpSocket, u16), String> {
-    let (port, socket) = with_pool(SourcePortPool::take_udp)?;
-    let socket: UdpSocket = socket.into();
-    socket.set_read_timeout(Some(Duration::from_millis(250)))
+impl Drop for UdpPortLease {
+    fn drop(&mut self) {
+        // Важен порядок: исходный UDP descriptor должен закрыться ДО нового
+        // exclusive bind резерва. Иначе bind того же порта вернёт WSAEADDRINUSE.
+        drop(self.socket.take());
+        UDP_LEASES.fetch_sub(1, Ordering::SeqCst);
+        replace_reservation(self.source_port, self.generation, Type::DGRAM, Protocol::UDP);
+    }
+}
+
+pub struct DpiUdpSocket {
+    lease: Arc<UdpPortLease>,
+}
+
+impl Clone for DpiUdpSocket {
+    fn clone(&self) -> Self { Self { lease: Arc::clone(&self.lease) } }
+}
+
+impl Deref for DpiUdpSocket {
+    type Target = UdpSocket;
+    fn deref(&self) -> &Self::Target { self.lease.socket.as_ref().expect("UDP socket жив до Drop") }
+}
+
+impl DpiUdpSocket {
+    /// Совместно владеет одним дескриптором/портом, не создаёт неучтённые raw-копии.
+    pub fn try_clone(&self) -> io::Result<Self> { Ok(self.clone()) }
+    pub fn source_port(&self) -> u16 { self.lease.source_port }
+}
+
+#[cfg(windows)]
+fn disable_udp_connection_reset(socket: &UdpSocket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let enabled: u32 = 0;
+    let mut returned: u32 = 0;
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize, SIO_UDP_CONNRESET,
+            (&enabled as *const u32).cast(), std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(), 0, &mut returned,
+            std::ptr::null_mut(), None,
+        )
+    };
+    if result != 0 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
+pub fn bind_udp() -> Result<DpiUdpSocket, String> {
+    let lease = with_pool(|pool| {
+        let (source_port, generation, socket) = pool.take_udp()?;
+        // Guard и активный счётчик создаются ДО возможной ошибки SIO/timeout,
+        // ещё под pool mutex, чтобы release не проскочил перед владельцем.
+        Ok(UdpPortLease::new(socket.into(), source_port, generation))
+    })?;
+    let socket = lease.socket.as_ref().expect("UDP lease создан с сокетом");
+    #[cfg(windows)]
+    disable_udp_connection_reset(socket)
+        .map_err(|e| format!("DPI UDP SIO_UDP_CONNRESET=false: {}", e))?;
+    socket.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| format!("DPI UDP read timeout: {}", e))?;
     let actual = socket.local_addr()
-        .map_err(|e| format!("DPI UDP local_addr: {}", e))?
-        .port();
-    if actual != port {
-        return Err(format!("DPI UDP: пул назначил {}, фактический порт {}", port, actual));
+        .map_err(|e| format!("DPI UDP local_addr: {}", e))?.port();
+    if actual != lease.source_port {
+        return Err(format!("DPI UDP: пул назначил {}, фактический порт {}", lease.source_port, actual));
     }
-    Ok((socket, port))
+    Ok(DpiUdpSocket { lease: Arc::new(lease) })
 }
 
-/// Вернуть порт ПОСЛЕ закрытия всех try_clone() этой UDP-розетки.
-pub fn release_udp(port: u16) {
-    let replacement = match bound_socket(port, Type::DGRAM, Protocol::UDP) {
-        Ok(s) => s,
+fn replace_reservation(port: u16, generation: u64, kind: Type, protocol: Protocol) {
+    // Не создаём объект в новом пуле и не возвращаем порт после Off/restart.
+    let current_matches = POOL.lock().ok().map(|guard| {
+        guard.as_ref().is_some_and(|pool| pool.generation == generation)
+    }).unwrap_or(false);
+    if !current_matches { return; }
+    let replacement = match bound_socket(port, kind, protocol) {
+        Ok(socket) => socket,
         Err(e) => {
-            log::warn!("[DPI] порт {} не возвращён в пул: {}", port, e);
+            log::warn!("[DPI] {}-порт {} не возвращён в pool: {}", protocol_name(protocol), port, e);
             return;
         }
     };
     match POOL.lock() {
         Ok(mut guard) => {
-            if let Some(pool) = guard.as_mut() {
-                pool.ports.entry(port).or_default().udp = Some(replacement);
+            if let Some(pool) = guard.as_mut().filter(|p| p.generation == generation) {
+                let slot = pool.ports.entry(port).or_default();
+                let target = if protocol == Protocol::TCP { &mut slot.tcp } else { &mut slot.udp };
+                if target.is_none() {
+                    *target = Some(replacement);
+                } else {
+                    log::warn!("[DPI] {}-порт {} уже занят при возврате lease", protocol_name(protocol), port);
+                }
             }
         }
-        Err(_) => log::error!("[DPI] освобождение UDP {}: mutex повреждён", port),
+        Err(_) => log::error!("[DPI] освобождение {} {}: mutex повреждён", protocol_name(protocol), port),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    #[test]
-    fn filter_matches_the_same_pool_as_socket_binds() {
-        let filter = windivert_filter();
-        assert!(filter.contains(&format!("tcp.SrcPort >= {}", SRC_PORT_START)));
-        assert!(filter.contains(&format!("udp.SrcPort <= {}", SRC_PORT_END)));
-        assert!(crate::app_capture::relay_port_for(crate::channels::DPI) < SRC_PORT_START);
-    }
-
-    fn free_port() -> u16 {
-        // Номер выдаёт ОС, а не жёсткая константа теста — параллельный прогон
-        // не дерётся за один локальный порт. TCP и UDP независимы, поэтому
-        // временная TCP-розетка сразу освобождается перед резервом обоих типов.
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("free test port")
-            .local_addr().expect("test address").port()
-    }
-
-    #[test]
-    fn reserved_udp_port_cannot_be_taken_twice_or_replaced_by_random_port() {
-        let requested_port = free_port();
-        let mut pool = SourcePortPool::reserve(requested_port, requested_port).expect("тестовый диапазон свободен");
-        let (port, socket) = pool.take_udp().expect("первый bind");
-        assert_eq!(port, requested_port);
-        let err = pool.take_udp().expect_err("не должен уходить на порт 0");
-        assert!(err.contains("НЕ будет"));
-        pool.ports.get_mut(&port).expect("порт").udp = Some(socket);
-        assert_eq!(pool.take_udp().expect("повторный bind").0, port);
-    }
-
-    #[test]
-    fn occupied_pool_is_an_honest_startup_error() {
-        let port = free_port();
-        let reserved = SourcePortPool::reserve(port, port).expect("первая резервация");
-        let error = match SourcePortPool::reserve(port, port) {
-            Err(error) => error,
-            Ok(_) => panic!("занятый порт не должен молча пропускаться"),
-        };
-        assert!(error.contains("уже занят"), "{}", error);
-        drop(reserved);
-    }
-
-    #[test]
-    fn direct_tcp_uses_bound_source_port_on_loopback_socket() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback listener");
-        let target = listener.local_addr().expect("listener address");
-        let server = std::thread::spawn(move || {
-            let (mut stream, client) = listener.accept().expect("accept");
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).expect("read");
-            stream.write_all(&byte).expect("write");
-            client.port()
-        });
-        let port = free_port();
-        let mut pool = SourcePortPool::reserve(port, port).expect("тестовый пул");
-        let (port, socket) = pool.take_tcp().expect("зарезервированный порт");
-        socket.connect_timeout(&target.into(), Duration::from_secs(2)).expect("local TCP connect");
-        let mut stream: TcpStream = socket.into();
-        assert_eq!(stream.local_addr().expect("bound source").port(), port);
-        stream.write_all(&[7]).expect("write");
-        let mut reply = [0u8; 1];
-        stream.read_exact(&mut reply).expect("reply");
-        assert_eq!(reply, [7]);
-        assert_eq!(server.join().expect("server join"), port);
-    }
-}
+#[path = "dpi_direct_tests.rs"]
+mod tests;

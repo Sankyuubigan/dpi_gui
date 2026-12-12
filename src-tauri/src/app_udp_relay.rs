@@ -12,8 +12,9 @@ use crate::app_capture::{CaptureState, FLOW_IDLE_SECS};
 use crate::app_socks::{self, UdpAssociate};
 use crate::dpi_direct;
 
+/// Обёртка не меняет transparent flow identity: исправлены только lease/owner/stop.
 enum Outbound {
-    Direct(UdpSocket),
+    Direct(dpi_direct::DpiUdpSocket),
     Socks(UdpAssociate),
 }
 
@@ -24,7 +25,7 @@ impl Outbound {
         })?;
         let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(flow.remote_ip)), flow.remote_port);
         if flow.channel == crate::channels::DPI {
-            let socket = dpi_direct::bind_udp()?.0;
+            let socket = dpi_direct::bind_udp()?;
             // Не посылаем нулевую датаграмму ради connect: первым наружу уйдёт
             // только реальный payload программы. connect ограничивает peer reader-а.
             socket.connect(target)
@@ -64,12 +65,6 @@ impl Outbound {
         }
     }
 
-    fn direct_source_port(&self) -> Option<u16> {
-        match self {
-            Self::Direct(socket) => socket.local_addr().ok().map(|a| a.port()),
-            Self::Socks(_) => None,
-        }
-    }
 }
 
 struct UdpSession {
@@ -141,12 +136,9 @@ impl UdpSession {
                 log::warn!("[AppRouting] UDP reader завершился с паникой");
             }
         }
-        if let Some(outbound) = self.outbound.take() {
-            if let Some(port) = outbound.direct_source_port() {
-                drop(outbound);
-                dpi_direct::release_udp(port);
-            }
-        }
+        // reader уже завершён и отпустил клон; Drop последнего owner
+        // сам вернёт lease в pool того же generation.
+        self.outbound.take();
     }
 }
 
@@ -230,17 +222,19 @@ mod tests {
 
     #[test]
     fn direct_recv_returns_payload_not_byte_count() {
-        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
-        receiver.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
-        let target = receiver.local_addr().expect("receiver address");
+        dpi_direct::ensure_source_port_pool().expect("bounded source pool");
+        let direct = dpi_direct::bind_udp().expect("DPI UDP");
+        let target = direct.local_addr().expect("reserved address");
+        let outbound = Outbound::Direct(direct);
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
-        sender.send_to(b"discord-voice", target).expect("request");
-        let outbound = Outbound::Direct(receiver);
+        sender.send_to(b"discord-voice", (Ipv4Addr::LOCALHOST, target.port())).expect("request");
         let mut buf = [0; 128];
         let payload = outbound.recv(&mut buf).expect("receive")
             .expect("received datagram");
         assert_eq!(payload, b"discord-voice");
         assert_ne!(payload.len(), buf.len());
+        drop(outbound);
+        dpi_direct::release_source_port_pool().expect("lease released");
     }
 
     #[test]

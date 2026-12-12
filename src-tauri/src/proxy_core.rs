@@ -714,9 +714,25 @@ pub fn status() -> serde_json::Value {
     // PAC, чтобы UI честно показывал «браузеры подхвачены / нет».
     let pac_url = crate::pac_server::pac_configured();
     let pac_on = pac_url.as_deref() == Some(crate::routing::PAC_URL);
-    // DPI-канал — не proxy: порт 7897 мёртв честно, UI не должен рисовать
-    // «канал работает» по мёртвому прокси (§9: честность статуса).
-    let is_dpi = mode == crate::dpi_channel::DPI_CHANNEL_ID;
+    // DPI не имеет mihomo instance, поэтому его primary-mode восстанавливаем
+    // только из принадлежащего нами scoped winws. До SOCKS-ready это не доказательство listener;
+    // полноценные desired/bound/pаckets поля добавляет DpiRuntime.
+    let dpi_status = crate::dpi_channel::status_json();
+    let dpi_running = dpi_status.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dpi_scoped = dpi_status.get("transparent")
+        .and_then(|v| v.get("winws_scoped")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let dpi_phase = dpi_status.get("phase").and_then(|v| v.as_str()).unwrap_or("error");
+    let is_dpi = mode == crate::dpi_channel::DPI_CHANNEL_ID || dpi_phase != "disabled";
+    let mode = if is_dpi && mode.is_empty() {
+        crate::dpi_channel::DPI_CHANNEL_ID.to_string()
+    } else {
+        mode
+    };
+    let mode_name = if mode_name.is_empty() && is_dpi {
+        crate::dpi_channel::DPI_CHANNEL_NAME.to_string()
+    } else {
+        mode_name
+    };
     json!({
         "mode": if mode.is_empty() { "off".to_string() } else { mode },
         "mode_name": mode_name,
@@ -727,9 +743,9 @@ pub fn status() -> serde_json::Value {
         "instances": instances,
         // DPI: прокси-порт не используется — UI рисует «выключен», не «мёртв».
         "dpi_mode": is_dpi,
-        "dpi_running": crate::channels::enabled(crate::channels::DPI)
-            && crate::process::is_winws_running(),
-        "dpi_scoped": crate::process::is_winws_for_apps_running(),
+        "dpi_running": dpi_running,
+        "dpi_scoped": dpi_scoped,
+        "dpi": dpi_status,
         "dpi_note": if is_dpi { crate::dpi_channel::DPI_STATUS_NOTE } else { "" },
         "reserve": crate::reserve::guard_status(),
         // WARP (Этап B): последний trace-гард (warp=on/off, loc) для честного UI.
@@ -1529,8 +1545,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             if let Err(e) = crate::routing::write_channel_exclude(&[]) {
                 emit_log(app, format!("[DPI] channel-exclude не очищен: {}", e));
             }
-            // Режим DPI берётся из intercept-флага карточки: scoped per-app
-            // или прежний AllTraffic. Смена профиля не сбрасывает scoped-фильтр.
+            // Listener, direct source pool и scoped winws принадлежат одному runtime.
             crate::dpi_channel::start(app)?;
             set_primary(crate::channels::DPI, mode);
             mark_active_channel(mode);
@@ -1722,11 +1737,11 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
 }
 
 /// Выключение ОДНОГО инстанса канала (этап 2): свой ребёнок + его конфиг/
-/// гард. Чужие инстансы живы. DPI-канал: stop_winws (winws сам по себе).
+/// гард. Чужие инстансы живы. DPI: единый owner listener/sessions/pool/winws.
 /// После выключения channel-exclude собираю по ОСТАВШИМСЯ инстансам.
 pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     if id == crate::channels::DPI {
-        crate::process::stop_winws()?;
+        crate::dpi_channel::stop(app)?;
         if let Ok(mut g) = CHANNEL.lock() {
             if g.primary == id {
                 g.primary = String::new();
@@ -1817,10 +1832,13 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
         crate::channels::DPI => {
             crate::dpi_channel::selected_profile()?;
+            crate::channels::validate_port(
+                crate::channels::DPI,
+                crate::channels::port_for_mode(crate::dpi_channel::DPI_CHANNEL_ID),
+            )?;
+            crate::dpi_direct::ensure_source_port_pool()?;
             if crate::channels::intercept_enabled(crate::channels::DPI) {
-                // Резерв пула — гейт ДО stop_winws/stop_capture и kill_koala:
-                // занятый порт не должен стоить пользователю уже живого канала.
-                crate::dpi_direct::ensure_source_port_pool()?;
+                // Правила нужны только дополнительному перехвату, не явному SOCKS5.
                 if !crate::app_routing::has_enabled_rules_for(crate::channels::DPI) {
                     return Err("для DPI-перехвата добавь и включи правило программы в карточке DPI".into());
                 }
@@ -1836,22 +1854,24 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         format!("__{}__", id)
     };
     let (port, api_port) = if id == crate::channels::DPI {
-        (0, 0)
+        (crate::channels::port_for_mode(&mode), 0)
     } else {
         let p = crate::channels::port_for_mode(&mode);
         (p, crate::channels::api_port(p))
     };
 
     // Конфликт портов с другим ЖИВЫМ инстансом — честная ошибка (не убиваем чужого).
-    if id != crate::channels::DPI {
-        if let Ok(g) = CHANNEL.lock() {
-            for (other_id, inst) in g.instances.iter() {
-                if other_id != id && (inst.port == port || inst.api_port == api_port) {
-                    return Err(format!(
-                        "порт {} занят живым каналом «{}» — выключи его или смени порт в карточке",
-                        port, other_id
-                    ));
-                }
+    // DPI не создаёт instance/API, но его listener всё равно участвует в проверке.
+    if let Ok(g) = CHANNEL.lock() {
+        for (other_id, inst) in g.instances.iter() {
+            let proxy_collision = other_id != id && (inst.port == port || inst.api_port == port);
+            let api_collision = other_id != id && api_port != 0
+                && (inst.port == api_port || inst.api_port == api_port);
+            if proxy_collision || api_collision {
+                return Err(format!(
+                    "порт {} занят живым каналом «{}» — выключи его или смени порт в карточке",
+                    port, other_id
+                ));
             }
         }
     }

@@ -1,5 +1,6 @@
 # Rust
 /src-tauri/target
+/target/
 /src-tauri/Cargo.lock
 /package-lock.json
 

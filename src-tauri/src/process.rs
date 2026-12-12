@@ -126,7 +126,29 @@ pub enum ResolveMode {
     AppPorts,
 }
 
-static WINWS_SCOPED_PORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Режим последнего успешно запущенного нами winws. Capability DPI не
+/// выводится из имени winws.exe: чужой/manual процесс не принадлежит каналу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinwsScope {
+    Off,
+    Hostlist,
+    AllTraffic,
+    BoundedDirectPorts,
+}
+
+static WINWS_SCOPE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(WinwsScope::Off as u8);
+static WINWS_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn winws_scope() -> WinwsScope {
+    match WINWS_SCOPE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => WinwsScope::Hostlist,
+        2 => WinwsScope::AllTraffic,
+        3 => WinwsScope::BoundedDirectPorts,
+        _ => WinwsScope::Off,
+    }
+}
 
 
 /// Чистое ядро resolve_args без AppHandle: плейсхолдеры → пути, ipset-аргументы
@@ -180,20 +202,21 @@ fn resolve_args_core_mode(
     let channel_exclude_arg = format!("--hostlist-exclude={}/defaults/channel-exclude.txt", lists_dir);
 
     if mode == ResolveMode::AppPorts {
-        final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_filter()));
+        final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
+        final_args.push("--wf-l3=ipv4".into());
     }
     for arg in parsed_args {
-        // Оба DPI-режима без доменов сохраняют --wf-filter-lan=1.
-        // Только per-app дополнительно снимает прежние packet-port фильтры:
-        // новый raw-фильтр ровно один и совпадает с пулом direct-розеток.
+        // Полный raw-filter сам исключает локальные адреса. Аргументы
+        // --filter-tcp/--filter-udp — DESTINATION внутри профильных секций,
+        // их нельзя терять при сужении SNIFF-области до direct source ports.
         if mode != ResolveMode::Hostlist
             && (arg.starts_with("--hostlist")
                 || (mode == ResolveMode::AppPorts
                     && (arg.starts_with("--wf-tcp=")
                         || arg.starts_with("--wf-udp=")
                         || arg.starts_with("--wf-raw=")
-                        || arg.starts_with("--filter-tcp=")
-                        || arg.starts_with("--filter-udp=")))) {
+                        || arg.starts_with("--wf-filter-lan")))
+                ) {
             skipped_args.push(arg);
             continue;
         }
@@ -286,10 +309,31 @@ fn resolve_args_with_mode(
 }
 
 /// Собственно запуск winws с готовым списком аргументов.
-fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scoped_ports: bool) -> Result<String, String> {
-    // Убиваем старый процесс ДО обновления runtime-копии: живой обход держит
-    // WinDivert64.sys — копия в его момент упала бы с os error 32.
-    let _ = stop_winws();
+static WINWS_LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: WinwsScope) -> Result<String, String> {
+    let _guard = WINWS_LIFECYCLE.lock()
+        .map_err(|_| "состояние процессов winws повреждено".to_string())?;
+    let scoped_ports = scope == WinwsScope::BoundedDirectPorts;
+    if scoped_ports {
+        // Пул нужен до остановки прежнего владельца: ошибка после spawn
+        // оставила бы неучтённый процесс и открытый WinDivert.
+        crate::dpi_direct::ensure_source_port_pool()?;
+        if winws_scope() == WinwsScope::BoundedDirectPorts {
+            stop_winws_for_apps_locked()?;
+        }
+        if is_winws_running() {
+            return Err("обнаружен другой winws.exe; DPI не будет его останавливать".into());
+        }
+    } else {
+        // Проверка под process-lock, не только в UI: legacy запуск не может
+        // пересечь DPI enable и снести его scoped процесс глобальным kill.
+        if winws_scope() == WinwsScope::BoundedDirectPorts {
+            return Err("DPI владеет scoped winws; сначала отключите его канал".into());
+        }
+        stop_winws_locked()?;
+    }
+    let _ = app.emit("log", "Старые процессы остановлены. Запускаем новый...".to_string());
     let _ = app.emit("log", "Старые процессы остановлены. Запускаем новый...".to_string());
 
     // Исполняется из runtime-копии (AppData/runtime), а не из бандла: живой
@@ -322,13 +366,9 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scoped_por
         ));
     }
 
-    if scoped_ports {
-        crate::dpi_direct::ensure_source_port_pool()?;
-        WINWS_SCOPED_PORTS.store(true, std::sync::atomic::Ordering::SeqCst);
-    } else {
-        WINWS_SCOPED_PORTS.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
     let pid = child.id();
+    WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit("log", format!("Процесс запущен успешно. PID: {}", pid));
 
     // Автомонитор блокировок (PRP «21.10.26»): фоновый sniff-детектор.
@@ -389,7 +429,7 @@ fn start_winws_inner(app: AppHandle, profile_name: &str, game_filter: bool, quie
 
     let args_template = profile["args"].as_str().unwrap_or("");
     let final_args = resolve_args(&app, args_template, game_filter, quiet)?;
-    spawn_winws(&app, final_args, quiet, false)
+    spawn_winws(&app, final_args, quiet, WinwsScope::Hostlist)
 }
 
 /// DPI-канал «всё подряд без доменов»: выбранный профиль применяется ко всему
@@ -405,7 +445,7 @@ pub fn start_winws_all_traffic(app: &AppHandle, profile_name: &str) -> Result<St
     let (final_args, _) = resolve_args_core_mode(
         args_template, true, &lists_dir, &bin_dir, true, ResolveMode::AllTraffic,
     )?;
-    spawn_winws(app, final_args, false, false)
+    spawn_winws(app, final_args, false, WinwsScope::AllTraffic)
 }
 
 /// Per-app DPI: обычные портовые и hostlist-фильтры профиля не участвуют.
@@ -422,17 +462,24 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
     let (final_args, _) = resolve_args_core_mode(
         profile["args"].as_str().unwrap_or(""), true, &lists_dir, &bin_dir, true, ResolveMode::AppPorts,
     )?;
-    spawn_winws(app, final_args, false, true)
+    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts)
 }
 
 /// Тихий запуск произвольного шаблона аргументов (используется диагностикой).
 pub fn start_winws_custom_quiet(app: AppHandle, raw_args_template: &str, game_filter: bool) -> Result<String, String> {
     let final_args = resolve_args(&app, raw_args_template, game_filter, true)?;
-    spawn_winws(&app, final_args, true, false)
+    spawn_winws(&app, final_args, true, WinwsScope::Hostlist)
 }
 
 pub fn stop_winws() -> Result<String, String> {
-    WINWS_SCOPED_PORTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _guard = WINWS_LIFECYCLE.lock()
+        .map_err(|_| "состояние процессов winws повреждено".to_string())?;
+    stop_winws_locked()
+}
+
+fn stop_winws_locked() -> Result<String, String> {
+    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
+    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
     // Сниффер-детектор глушим ПЕРВЫМ шагом: его поток должен успеть увидеть
     // shutdown и выйти до смерти обхода/службы (PRP ШАГ 3). Ошибка не роняет
     // штатную остановку обхода.
@@ -479,6 +526,89 @@ pub fn stop_winws() -> Result<String, String> {
     }
 
     Ok("Процессы остановлены".to_string())
+}
+
+/// DPI останавливает только собственный scoped PID и только DPI capture.
+/// Ни marker/PID, ни состояние канала не очищаются, пока PID ещё существует.
+pub fn stop_winws_for_apps() -> Result<String, String> {
+    let _guard = WINWS_LIFECYCLE.lock()
+        .map_err(|_| "состояние процессов winws повреждено".to_string())?;
+    stop_winws_for_apps_locked()
+}
+
+fn stop_winws_for_apps_locked() -> Result<String, String> {
+    if winws_scope() != WinwsScope::BoundedDirectPorts {
+        return Err("scoped stop отклонён: текущий winws не принадлежит DPI".into());
+    }
+    crate::app_capture::stop_channel(crate::channels::DPI);
+    let pid = WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+    let command_error = if owned_winws_is_running() {
+        match Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(format!("taskkill PID={} завершился с {:?}", pid, output.status.code())),
+            Err(error) => Some(format!("taskkill PID={}: {}", pid, error)),
+        }
+    } else { None };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while owned_winws_is_running() && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if let Err(error) = finish_scoped_stop_marker(owned_winws_is_running()) {
+        return Err(command_error.map_or(error.clone(), |cause| format!("{}; {}", error, cause)));
+    }
+    if let Some(error) = command_error {
+        log::warn!("[DPI] PID={} уже отсутствует после ошибки команды остановки: {}", pid, error);
+    }
+    stop_windivert_when_unused();
+    Ok("scoped winws и DPI capture остановлены".into())
+}
+
+fn finish_scoped_stop_marker(still_running: bool) -> Result<(), String> {
+    if still_running {
+        return Err("scoped winws ещё жив: owner PID/scope сохранены для повторной остановки".into());
+    }
+    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
+    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+fn stop_windivert_when_unused() {
+    let handles = crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst);
+    if handles != 0 { return; }
+    if is_winws_running() {
+        // Другой winws может пользоваться общей службой: scoped stop её не трогает.
+        log::warn!("[DPI] WinDivert оставлен: в системе есть другой winws.exe");
+        return;
+    }
+    stop_windivert_services();
+    thread::sleep(std::time::Duration::from_millis(800));
+}
+
+#[cfg(test)]
+mod scoped_stop_tests {
+    #[test]
+    fn failed_stop_preserves_owned_pid_and_scope() {
+        let scope = super::WINWS_SCOPE.load(std::sync::atomic::Ordering::SeqCst);
+        let pid = super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+        super::WINWS_SCOPE.store(super::WinwsScope::BoundedDirectPorts as u8, std::sync::atomic::Ordering::SeqCst);
+        super::WINWS_CHILD_PID.store(4242, std::sync::atomic::Ordering::SeqCst);
+        let alive_error = super::finish_scoped_stop_marker(true).expect_err("живой owner");
+        let still_owned = super::winws_scope() == super::WinwsScope::BoundedDirectPorts
+            && super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst) == 4242;
+        let stopped = super::finish_scoped_stop_marker(false);
+        let cleared = super::winws_scope() == super::WinwsScope::Off
+            && super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst) == 0;
+        super::WINWS_SCOPE.store(scope, std::sync::atomic::Ordering::SeqCst);
+        super::WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+        assert!(alive_error.contains("owner PID/scope сохранены"));
+        assert!(still_owned);
+        assert_eq!(stopped, Ok(()));
+        assert!(cleared);
+    }
 }
 
 /// Жёсткое убийство winws.exe не выгружает драйвер-службу WinDivert из ядра,
@@ -560,15 +690,41 @@ pub fn is_winws_running() -> bool {
     })
 }
 
-/// Scoped-флаг задаётся только удачным spawn_winws(..., scoped_ports=true).
-/// Один winws без этого флага может быть старым global/hostlist DPI.
+/// Жив именно наш запущенный child: имя без PID может принадлежать любому
+/// другому экземпляру winws, а загруженный драйвер доказательством не является.
+pub fn owned_winws_is_running() -> bool {
+    let pid = WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+    if pid == 0 {
+        return false;
+    }
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+    sys.processes().get(&sysinfo::Pid::from_u32(pid)).is_some_and(|process| {
+        process.name().to_string_lossy().to_lowercase() == WINWS_EXE
+    })
+}
+
 pub fn is_winws_for_apps_running() -> bool {
-    WINWS_SCOPED_PORTS.load(std::sync::atomic::Ordering::SeqCst) && is_winws_running()
+    winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws_is_running()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winws_scope_is_explicit_and_stable_in_status() {
+        let variants = [
+            (WinwsScope::Off, "off"),
+            (WinwsScope::Hostlist, "hostlist"),
+            (WinwsScope::AllTraffic, "all_traffic"),
+            (WinwsScope::BoundedDirectPorts, "bounded_direct_ports"),
+        ];
+        for (index, (scope, name)) in variants.into_iter().enumerate() {
+            assert_eq!(scope as u8 as usize, index);
+            assert_eq!(serde_json::to_value(scope).unwrap(), name);
+        }
+    }
 
     fn default_profiles() -> Vec<serde_json::Value> {
         serde_json::from_str(include_str!("../profiles_default.json")).expect("дефолтный JSON профилей")
@@ -758,11 +914,23 @@ mod tests {
                     ResolveMode::AppPorts,
                 ).unwrap_or_else(|e| panic!("{}: scoped resolve: {}", name, e));
                 assert_eq!(final_args.iter().filter(|a| a.starts_with("--wf-raw=")).count(), 1, "{}", name);
-                assert_eq!(final_args[0], format!("--wf-raw={}", crate::dpi_direct::windivert_filter()));
+                assert_eq!(final_args[0], format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
+                assert!(final_args.contains(&"--wf-l3=ipv4".to_string()), "{}: IPv4 scope", name);
                 for arg in &final_args {
                     assert!(!arg.starts_with("--hostlist"), "{}: остался hostlist: {}", name, arg);
                     assert!(!arg.starts_with("--wf-tcp=") && !arg.starts_with("--wf-udp="), "{}: прошлый packet filter: {}", name, arg);
-                    assert!(!arg.starts_with("--filter-tcp=") && !arg.starts_with("--filter-udp="), "{}: destination-port фильтр: {}", name, arg);
+                    assert!(!arg.starts_with("--wf-raw=") || arg.as_str() == final_args[0].as_str(), "{}: старый raw filter", name);
+                    assert!(!arg.starts_with("--wf-filter-lan"), "{}: raw сам исключает private/LAN", name);
+                }
+                // Тестовый профиль корпуса содержит destination-фильтры внутри
+                // --new секций: скоуп НЕ имеет права их удалять.
+                if args.contains("--filter-") {
+                    let destination: Vec<String> = shlex::split(&args.replace("{GAME_FILTER}", "1024-65535"))
+                        .expect("профиль").into_iter()
+                        .filter(|arg| arg.starts_with("--filter-tcp=") || arg.starts_with("--filter-udp=")).collect();
+                    let actual: Vec<String> = final_args.iter()
+                        .filter(|arg| arg.starts_with("--filter-tcp=") || arg.starts_with("--filter-udp=")).cloned().collect();
+                    assert_eq!(destination, actual, "{}: destination фильтры секций", name);
                 }
                 let resolved_l7: Vec<String> = final_args.iter()
                     .filter(|arg| arg.starts_with("--filter-l7=")).cloned().collect();
@@ -781,8 +949,11 @@ mod tests {
             true,
             ResolveMode::AppPorts,
         ).expect("scoped resolve");
-        assert!(args.contains(&"--wf-filter-lan=1".to_string()));
+        assert!(!args.contains(&"--wf-filter-lan=1".to_string()));
         assert!(args.contains(&"--filter-l7=tls,quic".to_string()));
+        assert!(args.contains(&"--filter-tcp=80".to_string()));
+        assert!(args.contains(&"--filter-udp=443".to_string()));
+        assert!(args.contains(&"--wf-l3=ipv4".to_string()));
     }
 
     #[test]

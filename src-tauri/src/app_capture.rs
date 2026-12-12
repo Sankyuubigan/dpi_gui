@@ -234,8 +234,13 @@ pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
 static RELAY_THREADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-/// Поток общего NETWORK-диспетчера. Жив, пока есть хоть один включённый канал.
-static DISPATCH_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+/// Snapshot raw для WinDivertShutdown живет рядом с JoinHandle и не переживает
+/// владельца CaptureHandle: после завершения thread сначала join, потом take.
+struct DispatcherThread {
+    raw: usize,
+    join: std::thread::JoinHandle<()>,
+}
+static DISPATCH_THREAD: Mutex<Option<DispatcherThread>> = Mutex::new(None);
 
 /// Relay-порт канала: RELAY_PORT + индекс в channels::CHANNELS (paid=58000,
 /// wg=58002, warp=58003, awg=58004, pawg=58005, psiphon=58006; dpi порта нет).
@@ -307,35 +312,50 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
     if let Ok(mut m) = RELAY_THREADS.lock() {
         m.insert(channel.to_string(), relay);
     }
-    ensure_dispatcher();
+    if let Err(e) = ensure_dispatcher() {
+        state.stop.store(true, Ordering::Relaxed);
+        state.running.store(false, Ordering::Relaxed);
+        if let Ok(mut captures) = CAPTURES.lock() { captures.remove(channel); }
+        if let Ok(mut relay_threads) = RELAY_THREADS.lock() {
+            if let Some(relay) = relay_threads.remove(channel) { let _ = relay.join(); }
+        }
+        if active_states().is_empty() {
+            if let Err(stop_error) = stop_dispatcher() { log::warn!("[AppRouting] {}", stop_error); }
+        }
+        return Err(format!("NETWORK-диспетчер канала «{}» не запущен: {}", channel, e));
+    }
     log::info!("[AppRouting] перехват канала «{}» запущен (релей порт {})", channel, state.relay_port);
     Ok(true)
 }
 
 /// Поднять общий NETWORK-диспетчер, если не жив. Один хендл на всех —
 /// см. комментарий у CAPTURES.
-fn ensure_dispatcher() {
-    let alive = DISPATCH_THREAD
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    if alive {
-        return;
+fn ensure_dispatcher() -> Result<(), String> {
+    let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
+    if guard.as_ref().is_some_and(|d| d.join.is_finished()) {
+        if let Some(old) = guard.take() {
+            if old.join.join().is_err() { log::warn!("[AppRouting] прежний NETWORK поток завершился panic"); }
+        }
     }
-    let dispatch = std::thread::Builder::new()
+    if guard.is_some() { return Ok(()); }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let join = std::thread::Builder::new()
         .name("dpi-app-capture".into())
         .spawn(move || {
-            if let Err(e) = crate::app_capture_loop::run() {
+            if let Err(e) = crate::app_capture_loop::run(Some(ready_tx)) {
                 log::warn!("[AppRouting] NETWORK-диспетчер остановлен: {}", e);
             }
-        });
-    match dispatch {
-        Ok(t) => {
-            if let Ok(mut g) = DISPATCH_THREAD.lock() {
-                *g = Some(t);
-            }
+        })
+        .map_err(|e| format!("NETWORK-диспетчер не стартовал: {}", e))?;
+    *guard = Some(DispatcherThread { raw: 0, join });
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(raw)) => {
+            guard.as_mut().expect("dispatcher создан выше").raw = raw;
+            Ok(())
         }
-        Err(e) => log::warn!("[AppRouting] NETWORK-диспетчер не стартовал: {}", e),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("NETWORK-диспетчер: нет подтверждения открытия handle: {}", e)),
     }
 }
 
@@ -366,26 +386,51 @@ pub fn stop_channel(channel: &str) {
     }
     if let Ok(mut m) = RELAY_THREADS.lock() {
         if let Some(t) = m.remove(channel) {
-            let _ = t.join();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !t.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if t.is_finished() {
+                if t.join().is_err() { log::warn!("[AppRouting] relay «{}» завершился panic", channel); }
+            } else {
+                log::warn!("[AppRouting] relay «{}» не завершился за 2 секунды", channel);
+                m.insert(channel.to_string(), t);
+            }
         }
     }
     if active_states().is_empty() {
-        stop_dispatcher();
+        if let Err(e) = stop_dispatcher() {
+            log::warn!("[AppRouting] NETWORK-диспетчер ещё завершается: {}", e);
+        }
     }
-    if channel == crate::channels::DPI {
-        crate::dpi_direct::release_source_port_pool();
-    }
+    // Пул принадлежит DpiRuntime, а не чекбоксу transparent capture. Там его
+    // освобождают только ПОСЛЕ закрытия SOCKS-сессий и bounded-join.
     log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
 }
 
-fn stop_dispatcher() {
-    if let Ok(mut g) = DISPATCH_THREAD.lock() {
-        if let Some(t) = g.take() {
-            // Диспетчер крутится в run() с проверкой active_states() —
-            // пустая карта каналов = выход в следующем тике цикла.
-            let _ = t.join();
+fn stop_dispatcher() -> Result<(), String> {
+    let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
+    let Some(dispatch) = guard.as_ref() else { return Ok(()); };
+    if !dispatch.join.is_finished() && dispatch.raw != 0 {
+        // Snapshot существует, пока Option владеет живым JoinHandle. После
+        // завершения thread raw не вызываем: сначала join, только потом take.
+        match crate::win_divert::get_sniff_syms() {
+            Ok(syms) if !syms.shutdown_read(dispatch.raw as *mut std::ffi::c_void) => {
+                log::warn!("[AppRouting] WinDivertShutdown(RECV) вернул false");
+            }
+            Err(e) => log::warn!("[AppRouting] WinDivertShutdown(RECV): {}", e),
+            _ => {}
         }
     }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dispatch.join.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !dispatch.join.is_finished() {
+        return Err("NETWORK recv не завершился за 2 секунды".into());
+    }
+    let dispatch = guard.take().expect("dispatcher проверен выше");
+    dispatch.join.join().map_err(|_| "NETWORK поток завершился panic".into())
 }
 
 /// ПОЛНАЯ остановка всех перехватчиков (stop_winws зовёт перед
@@ -399,8 +444,10 @@ pub fn stop() {
     for ch in channels {
         stop_channel(&ch);
     }
-    stop_dispatcher();
-    log::info!("[AppRouting] перехватчик полностью остановлен, хендлы закрыты");
+    if let Err(e) = stop_dispatcher() {
+        log::warn!("[AppRouting] полное закрытие NETWORK не подтверждено: {}", e);
+    }
+    log::info!("[AppRouting] остановка перехватчиков запрошена");
 }
 
 /// Compat: старый вызов start() без канала = старт ПЕРВОГО канала с правилами
@@ -408,7 +455,7 @@ pub fn stop() {
 pub fn start() -> Result<bool, String> {
     let candidate = crate::channels::CHANNELS
         .iter()
-        .find(|d| d.has_port && crate::app_routing::has_enabled_rules_for(d.id))
+        .find(|d| d.supports_intercept && crate::app_routing::has_enabled_rules_for(d.id))
         .map(|d| d.id.to_string());
     match candidate {
         Some(id) => start_channel(&id),

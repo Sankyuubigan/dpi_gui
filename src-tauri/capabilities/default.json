@@ -71,6 +71,7 @@
     "allow-channel-enable",
     "allow-channel-set-port",
     "allow-channel-set-pac",
-    "allow-channel-select-paid-profile"
+    "allow-channel-select-paid-profile",
+    "allow-dpi-probe-tcp"
   ]
 }
