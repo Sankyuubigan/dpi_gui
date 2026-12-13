@@ -49,6 +49,9 @@ pub struct CaptureState {
     pending_flow_events: AtomicU32,
     summary_started: Mutex<Instant>,
     matched_example: Mutex<Option<(String, String)>>,
+    /// Уже залогированные пары (exe_basename, канал) для first-match/first-reply.
+    /// Bounded: после 64 элементов новые пары не логируются (07-Q1).
+    first_logged: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,6 +87,7 @@ impl CaptureState {
             relay_connections: Mutex::new(HashMap::new()), next_relay_id: AtomicU64::new(1),
             pending_flow_events: AtomicU32::new(0), summary_started: Mutex::new(Instant::now()),
             matched_example: Mutex::new(None),
+            first_logged: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -134,10 +138,16 @@ impl CaptureState {
     pub fn find_exact_flow(
         &self, proto: u8, client_ip: [u8; 4], client_port: u16, remote_ip: [u8; 4],
     ) -> Option<RelayFlow> {
-        self.flows.lock().ok()?.iter()
-            .filter(|(key, _)| key.0 == proto && key.1 == client_ip
+        // Помечаем найденный flow свежим (07-Q2): без этого долгая WS-сессия
+        // молчащего клиента вымывается retain'ом, и ответы идут в relay_unknown.
+        let mut map = self.flows.lock().ok()?;
+        let key = map.keys()
+            .filter(|key| key.0 == proto && key.1 == client_ip
                 && key.2 == client_port && key.3 == remote_ip)
-            .max_by_key(|(_, flow)| flow.last_seen).map(|(_, flow)| flow.clone())
+            .max_by_key(|key| map[key].last_seen).cloned()?;
+        let flow = map.get_mut(&key)?;
+        flow.last_seen = Instant::now();
+        Some(flow.clone())
     }
 
     pub fn find_relay_reply(&self, proto: u8, client_ip: [u8; 4], client_port: u16, remote_ip: [u8; 4]) -> Option<RelayFlow> {
@@ -161,9 +171,10 @@ impl CaptureState {
     /// подменяется условным primary destination одной клиентской identity.
     pub fn remember_udp_reply(&self, client: [u8; 4], client_port: u16, from: std::net::SocketAddr, channel: String) {
         if let IpAddr::V4(ip) = from.ip() {
+            // local_port = РЕАЛЬНЫЙ порт клиента, не релея (07-Q2, баг №1).
             self.remember_flow_ch(
                 (17, client, client_port, ip.octets(), from.port()),
-                self.relay_port, (IpAddr::V4(ip), from.port()), channel,
+                client_port, (IpAddr::V4(ip), from.port()), channel,
             );
         }
     }
@@ -176,10 +187,44 @@ impl CaptureState {
     /// Один summary за 30 секунд или каждые 32 новых flow — без packet storm.
     pub fn note_flow(&self, reason: &str) { self.note_flow_with_route(reason, None, None); }
 
+    /// Однократный лог первого события на пару (basename, канал), bounded 64
+    /// (07-Q1). Возвращает true, если пара новая и её надо залогировать.
+    pub(crate) fn note_first_once(&self, kind: &str, exe_basename: &str, channel: &str) -> bool {
+        let key = (format!("{kind}:{exe_basename}"), channel.to_string());
+        if let Ok(mut set) = self.first_logged.lock() {
+            if set.len() >= 64 { return false; }
+            return set.insert(key);
+        }
+        false
+    }
+
+    /// Печать накопленной summary принудительно (07-Q1: при stop канала и по
+    /// таймеру). Сбрасывает pending-счётчик; только для диагностики, без payload.
+    pub fn flush_flow_summary(&self) {
+        let remaining = self.pending_flow_events.swap(0, Ordering::Relaxed);
+        if let Ok(mut at) = self.summary_started.lock() { *at = Instant::now(); }
+        let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let example = self.matched_example.lock().ok().and_then(|e| e.clone())
+            .map(|(exe, channel)| format!(" example={} channel={}", exe, channel)).unwrap_or_default();
+        log::info!(
+            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={}{}",
+            remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
+            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
+            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp, s.relay_reply_udp, example,
+        );
+    }
+
     pub fn note_flow_with_route(&self, reason: &str, exe: Option<&str>, channel: Option<&str>) {
         if let (Some(exe), Some(channel)) = (exe, channel) {
             let basename = exe.replace('/', "\\").rsplit('\\').next().unwrap_or(exe).to_string();
-            if let Ok(mut slot) = self.matched_example.lock() { *slot = Some((basename, channel.to_string())); }
+            if let Ok(mut slot) = self.matched_example.lock() { *slot = Some((basename.clone(), channel.to_string())); }
+            // Первый матч приложения на канал — сразу в лог (07-Q1): без этого
+            // при падении Vesktop за 2–3с summary-порог не достигается и лог пуст.
+            if reason.starts_with("matched_route")
+                && self.note_first_once("first-match", &basename, channel) {
+                log::info!("[AppRouting] first-match exe={} channel={} proto={}",
+                    basename, channel, if reason.ends_with("tcp") { "tcp" } else { "udp" });
+            }
         }
         self.bump_stat(|s| match reason {
             "owner_pid_missing" => s.owner_pid_missing = s.owner_pid_missing.saturating_add(1),
@@ -233,6 +278,24 @@ impl CaptureState {
         if let Some(control) = control { let _ = control.shutdown(std::net::Shutdown::Both); }
     }
 
+    /// Чистка завершённых TCP-воркеров (07-Q7): вызывается из accept-цикла.
+    /// Guard в Drop воркера НЕ может удалить свой handle (is_finished на себе
+    /// всегда false) — удаление делает владелец-поток, который join'ит finished.
+    pub fn cleanup_finished_relays(&self) {
+        let finished: Vec<(u64, TcpStream, std::thread::JoinHandle<()>)> = {
+            let mut jobs = match self.relay_connections.lock() { Ok(g) => g, Err(_) => return };
+            let ids: Vec<u64> = jobs.iter()
+                .filter(|(_, (_, job))| job.is_finished())
+                .map(|(id, _)| *id).collect();
+            ids.into_iter().filter_map(|id| {
+                jobs.remove(&id).map(|(control, job)| (id, control, job))
+            }).collect()
+        };
+        for (_, _control, job) in finished {
+            if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+        }
+    }
+
     pub fn stop_relay_connections(&self) {
         let jobs = self.relay_connections.lock().map(|mut jobs| {
             let jobs: Vec<_> = jobs.drain().map(|(id, (stream, job))| (id, stream, job)).collect();
@@ -273,16 +336,10 @@ impl RelayConnectionGuard {
 
 impl Drop for RelayConnectionGuard {
     fn drop(&mut self) {
+        // Только shutdown control-стрима. Удаление/join JoinHandle из своего же
+        // потока невозможно (07-Q7): handle удаляет accept-цикл через
+        // cleanup_finished_relays(), а stop — через stop_relay_connections().
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        let Some(state) = self.state.upgrade() else { return; };
-        let finished = state.relay_connections.lock().ok().and_then(|mut jobs| {
-            let job = jobs.get(&self.id)?;
-            if !job.1.is_finished() { return None; }
-            jobs.remove(&self.id).map(|(_, job)| job)
-        });
-        if let Some(job) = finished {
-            if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
-        }
     }
 }
 
@@ -347,20 +404,20 @@ fn relay_firewall_args(relay_port: u16) -> Result<Vec<(&'static str, Vec<String>
     Ok(groups)
 }
 
-/// Firewall scoped только на отражённые relay-пакеты; query-then-add делает его
-/// идемпотентным между перезапусками GUI. Сбой фиксируется честно в логе,
-/// но не маскирует реальную работу relay локально.
+/// Firewall scoped только на отражённые relay-пакеты (07-Q3). Раньше query по
+/// ИМЕНИ принимался за «правило ок», включая правило от другой сборки/пути
+/// exe — текущий бинарь молча блокировался. Теперь: delete по имени (ошибка
+/// «нет такого правила» игнорируется), затем add строго для current_exe.
+/// Сбой фиксируется честно в логе, но не маскирует relay локально (caller warn).
 fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         for (protocol, args) in relay_firewall_args(relay_port)? {
-            let suffix = format!("{} {}", relay_port, protocol);
-            let name = format!("DPI GUI per-app relay[{}]", suffix);
-            let query = std::process::Command::new("netsh.exe")
-                .args(["advfirewall", "firewall", "show", "rule", &format!("name={name}")])
-                .creation_flags(0x08000000).output().map_err(|e| e.to_string())?;
-            if query.status.success() { continue; }
+            let name = format!("DPI GUI per-app relay[{relay_port}] {}", protocol);
+            let _ = std::process::Command::new("netsh.exe")
+                .args(["advfirewall", "firewall", "delete", "rule", &format!("name={name}")])
+                .creation_flags(0x08000000).output();
             let add = std::process::Command::new("netsh.exe").args(&args)
                 .creation_flags(0x08000000).output()
                 .map_err(|e| format!("netsh add {} rule: {}", protocol, e))?;
@@ -437,6 +494,12 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
         return Err(format!("NETWORK-диспетчер канала «{}» не запущен: {}", channel, e));
     }
     log::info!("[AppRouting] перехват канала «{}» запущен (релей порт {})", channel, state.relay_port);
+    // Диагностика обхода канала: если системный PAC настроен, браузеры/Electron
+    // могут ходить через 7897 мимо этого перехвата (07-Q1/Q5).
+    match crate::pac_server::pac_configured() {
+        Some(url) => log::info!("[AppRouting] системный PAC настроен: {} (приложения могут ходить мимо перехвата)", url),
+        None => log::info!("[AppRouting] системный PAC: не настроен"),
+    }
     Ok(true)
 }
 
@@ -495,6 +558,9 @@ pub fn stop_channel(channel: &str) {
     if let Some(st) = state {
         st.stop.store(true, Ordering::Relaxed);
         st.running.store(false, Ordering::Relaxed);
+        // Финальная summary при остановке (07-Q1): иначе события последних
+        // секунд (падений Vesktop) терялись, не достигая порога 32/30с.
+        st.flush_flow_summary();
         st.stop_relay_connections();
     }
     if let Ok(mut m) = RELAY_THREADS.lock() {

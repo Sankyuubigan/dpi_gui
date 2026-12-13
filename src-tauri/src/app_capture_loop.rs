@@ -110,19 +110,31 @@ fn process_packet(
         };
         let mut restored = addr.clone();
         let mut packet = pkt.to_vec();
+        // dport пакета релея — клиентский порт приложения; local_port flow'а
+        // обязан с ним совпадать (07-Q2). Несовпадение = баг записи flow.
+        debug_assert_eq!(flow.local_port, dport, "flow.local_port рассинхрон с dport релея");
         if restore_relay_tuple(&mut packet, info, flow.remote_port, flow.local_port).is_none() {
             st.bump_stat(|s| s.errors = s.errors.saturating_add(1));
             return;
         }
         restored.mark_streamdump_inbound(info.protocol);
         match handle.send_packet(&packet, &restored) {
-            Ok(()) => st.bump_stat(|s| {
-                s.reinjected = s.reinjected.saturating_add(1);
-                match info.protocol {
-                    6 => s.relay_reply_tcp = s.relay_reply_tcp.saturating_add(1),
-                    _ => s.relay_reply_udp = s.relay_reply_udp.saturating_add(1),
+            Ok(()) => {
+                st.bump_stat(|s| {
+                    s.reinjected = s.reinjected.saturating_add(1);
+                    match info.protocol {
+                        6 => s.relay_reply_tcp = s.relay_reply_tcp.saturating_add(1),
+                        _ => s.relay_reply_udp = s.relay_reply_udp.saturating_add(1),
+                    }
+                });
+                // Первый успешный ответ релея на канал — сразу в лог (07-Q1):
+                // видно, дошли ли ответы обратно к приложениям, а не только «матч был».
+                let kind = if info.protocol == 6 { "relay_reply_tcp" } else { "relay_reply_udp" };
+                if st.note_first_once(kind, "", &flow.channel.clone()) {
+                    log::info!("[AppRouting] first-reply channel={} proto={}",
+                        flow.channel, if info.protocol == 6 { "tcp" } else { "udp" });
                 }
-            }),
+            }
             Err(e) => {
                 log::warn!("[AppRouting] relay restore inject: {}", e);
                 st.bump_stat(|s| s.errors = s.errors.saturating_add(1));
@@ -192,8 +204,10 @@ fn process_packet(
         reinject(&chan_state, handle, pkt, addr);
         return;
     };
+    // local_port в RelayFlow — РЕАЛЬНЫЙ порт приложения (sport), НЕ порт релея:
+    // restore_relay_tuple пишет его в dst_port ответов релея (07-Q2, баг №1).
     chan_state.remember_flow_ch(
-        key, chan_state.relay_port,
+        key, sport,
         (IpAddr::V4(Ipv4Addr::from(info.dst)), dport), rule_channel,
     );
     chan_state.note_flow_with_route(
@@ -294,7 +308,8 @@ mod tests {
             if proto == 6 { original[32] = 0x02; }
             let key = (proto, info.src, 51000, info.dst, if proto == 6 { 443 } else { 3478 });
             let state = CaptureState::new_with_port(58001);
-            state.remember_flow_ch(key, 58001, (IpAddr::V4(Ipv4Addr::from(info.dst)), key.4), "dpi".into());
+            // local_port — клиентский порт приложения (sport), как в process_packet.
+            state.remember_flow_ch(key, 51000, (IpAddr::V4(Ipv4Addr::from(info.dst)), key.4), "dpi".into());
             for packet in [original.clone(), sample(proto)] {
                 assert!(state.touch_flow(&key).is_some());
                 let (packet, addr) = redirect_relay_tuple(&packet, &direction(), info.dst, 58001).unwrap();
@@ -314,7 +329,7 @@ mod tests {
         let state = CaptureState::new_with_port(58001);
         state.remember_flow_ch(
             (6, [192, 168, 1, 5], 51000, [8, 8, 8, 8], 443),
-            58001, (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443), "dpi".into(),
+            51000, (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443), "dpi".into(),
         );
         assert!(state.find_relay_reply(6, [192, 168, 1, 5], 51000, [8, 8, 8, 8]).is_some());
         assert!(state.find_relay_reply(6, [192, 168, 1, 6], 51000, [8, 8, 8, 8]).is_none());
@@ -332,5 +347,57 @@ mod tests {
         app_packet::rewrite_tuple_and_checksums(
             packet, info, info.dst, 58001, info.src, 51000,
         ).unwrap();
+    }
+
+    /// Регресс 07-Q2 (баг №1): полная цепочка record→lookup→restore обязана
+    /// возвращать ответы на РЕАЛЬНЫЕ порты приложения (51000/53555), а не на
+    /// порт релея 58001. Раньше старые тесты зашивали 58001 в remember_flow_ch
+    /// и баг не ловился. Здесь local_port берётся как в process_packet —
+    /// из sport исходящего пакета, через тот же remember_flow_ch.
+    #[test]
+    fn reply_destination_is_client_port_not_relay_port() {
+        let state = CaptureState::new_with_port(58001);
+        // TCP: SYN приложения 51000 -> 443 (remote 8.8.8.8:443).
+        let syn = sample(6);
+        let info = app_packet::parse_ipv4(&syn).unwrap();
+        let (sport, dport) = app_packet::tcp_ports(&syn, info).unwrap();
+        assert_eq!((sport, dport), (51000, 443));
+        let key: FlowKey = (6, info.src, sport, info.dst, dport);
+        state.remember_flow_ch(
+            key, sport, (IpAddr::V4(Ipv4Addr::from(info.dst)), dport), "dpi".into(),
+        );
+        // Ответ релея: 58001 -> 51000, src=клиентский relay-сокет слушает как
+        // отражённого пира; capture находит flow по (proto, client_ip, 51000, remote_ip).
+        let flow = state.find_relay_reply(6, [192, 168, 1, 5], sport, [8, 8, 8, 8])
+            .expect("flow найден по клиентскому порту");
+        assert_eq!(flow.local_port, 51000, "local_port обязан быть клиентским, не 58001");
+        // Восстановим tuple ответа релея тем же путём, что process_packet.
+        let mut reply = sample(6);
+        app_packet::redirect_tuple_to_relay(&mut reply, info, [8, 8, 8, 8], 58001).unwrap();
+        rewrite_reverse(&mut reply);
+        let rinfo = app_packet::parse_ipv4(&reply).unwrap();
+        restore_relay_tuple(&mut reply, rinfo, flow.remote_port, flow.local_port).unwrap();
+        let ports = app_packet::tcp_ports(&reply, app_packet::parse_ipv4(&reply).unwrap()).unwrap();
+        assert_eq!(ports, (443, 51000), "dst_port ответа — клиентский 51000, НЕ 58001");
+
+        // UDP: 53555 -> 3478, ответ релея обязан вернуться на 53555.
+        let mut udp = sample(17);
+        udp[20..22].copy_from_slice(&53555u16.to_be_bytes());
+        let uinfo = app_packet::parse_ipv4(&udp).unwrap();
+        let (usport, udport) = app_packet::udp_ports(&udp, uinfo).unwrap();
+        assert_eq!((usport, udport), (53555, 3478));
+        let ukey: FlowKey = (17, uinfo.src, usport, uinfo.dst, udport);
+        state.remember_flow_ch(
+            ukey, usport, (IpAddr::V4(Ipv4Addr::from(uinfo.dst)), udport), "dpi".into(),
+        );
+        let uflow = state.find_relay_reply(17, [192, 168, 1, 5], 53555, [8, 8, 8, 8])
+            .expect("UDP flow найден");
+        assert_eq!(uflow.local_port, 53555);
+        let mut ureply = udp.clone();
+        app_packet::redirect_tuple_to_relay(&mut ureply, uinfo, [8, 8, 8, 8], 58001).unwrap();
+        let urinfo = app_packet::parse_ipv4(&ureply).unwrap();
+        app_packet::restore_tuple_from_relay(&mut ureply, urinfo, uflow.remote_port, uflow.local_port).unwrap();
+        let uports = app_packet::udp_ports(&ureply, app_packet::parse_ipv4(&ureply).unwrap()).unwrap();
+        assert_eq!(uports, (3478, 53555), "UDP dst_port ответа — клиентский 53555, НЕ 58001");
     }
 }

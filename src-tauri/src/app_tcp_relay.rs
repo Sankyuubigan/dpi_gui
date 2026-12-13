@@ -14,12 +14,28 @@ use std::time::Duration;
 use crate::app_capture::CaptureState;
 use crate::app_socks;
 
+/// Единственный владелец relay-порта (07-Q6): reuse выключен (= SO_EXCLUSIVEADDRUSE
+/// на Windows, паттерн dpi_direct), чтобы чужой процесс не перехватил 5800x.
+fn bind_exclusive_tcp(port: u16) -> Result<TcpListener, String> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP),
+    ).map_err(|e| format!("TCP-релей {} socket: {}", port, e))?;
+    socket.set_reuse_address(false)
+        .map_err(|e| format!("TCP-релей {} reuse off: {}", port, e))?;
+    socket.set_nonblocking(true)
+        .map_err(|e| format!("TCP-релей {} nonblocking: {}", port, e))?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+        .map_err(|e| format!("TCP-релей {} bind: {}", port, e))?;
+    socket.listen(128)
+        .map_err(|e| format!("TCP-релей {} listen: {}", port, e))?;
+    Ok(socket.into())
+}
+
 /// Поднять слушатель релея и блокирующе принимать соединения, пока
 /// `state.stop` не выставлен. Каждое соединение обрабатывается в своём треде.
 pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
-    let listener = TcpListener::bind(bind)
-        .map_err(|e| format!("TCP-релей {}: {}", bind, e))?;
+    let listener = bind_exclusive_tcp(state.relay_port)?;
     let udp_state = Arc::clone(&state);
     let udp = std::thread::Builder::new()
         .name("dpi-app-udp-relay".into())
@@ -29,10 +45,12 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("UDP-релей тред: {}", e))?;
-    listener.set_nonblocking(true).ok();
     log::info!("[AppRouting] TCP-релей слушает {}", bind);
 
     while !state.stop.load(Ordering::Relaxed) {
+        // Чистка завершённых воркеров (07-Q7): иначе JoinHandle'ы копятся
+        // до остановки канала (guard в Drop не может удалить себя сам).
+        state.cleanup_finished_relays();
         match listener.accept() {
             Ok((stream, peer)) => {
                 let Ok(local_addr) = stream.local_addr() else { continue; };
@@ -186,10 +204,11 @@ mod tests {
     fn tcp_flow_lookup_distinguishes_clients_on_shared_listener() {
         let state = CaptureState::new_with_port(58001);
         for (port, destination) in [(51000, [8, 8, 8, 8]), (51001, [1, 1, 1, 1])] {
-            state.remember_flow_ch(
-                (6, [192, 168, 1, 5], port, destination, 443),
-                58001,
-                (IpAddr::V4(Ipv4Addr::from(destination)), 443),
+        // local_port — клиентский порт приложения, как в process_packet (07-Q2).
+        state.remember_flow_ch(
+            (6, [192, 168, 1, 5], port, destination, 443),
+            port,
+            (IpAddr::V4(Ipv4Addr::from(destination)), 443),
                 crate::channels::DPI.into(),
             );
         }

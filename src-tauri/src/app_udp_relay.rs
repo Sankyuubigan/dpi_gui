@@ -301,9 +301,21 @@ impl UdpSession {
     }
 }
 
+/// Единственный владелец relay-порта (07-Q6): reuse выключен перед bind.
+fn bind_exclusive_udp(port: u16) -> Result<UdpSocket, String> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP),
+    ).map_err(|e| format!("UDP-релей {} socket: {}", port, e))?;
+    socket.set_reuse_address(false)
+        .map_err(|e| format!("UDP-релей {} reuse off: {}", port, e))?;
+    socket.bind(&std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+        .map_err(|e| format!("UDP-релей {} bind: {}", port, e))?;
+    Ok(socket.into())
+}
+
 pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
-    let listener = UdpSocket::bind(bind).map_err(|e| format!("UDP-релей {}: {}", bind, e))?;
+    let listener = bind_exclusive_udp(state.relay_port)?;
     reflected::prepare(&listener).map_err(|e| format!("UDP IP_PKTINFO/CONNRESET: {}", e))?;
     listener.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| format!("UDP-релей timeout: {}", e))?;
@@ -383,9 +395,10 @@ mod tests {
         let destination1 = first.local_addr().expect("target1");
         let destination2 = second.local_addr().expect("target2");
         let client_port = 53555;
+        // local_port — клиентский порт приложения, как в process_packet (07-Q2).
         state.remember_flow_ch(
             (17, [192, 168, 1, 5], client_port, ipv4_octets(destination1), destination1.port()),
-            state.relay_port, (destination1.ip(), destination1.port()), crate::channels::DPI.into(),
+            client_port, (destination1.ip(), destination1.port()), crate::channels::DPI.into(),
         );
         let outbound = Outbound::Direct(crate::dpi_direct::bind_udp().expect("DPI UDP"));
         for (payload, destination, socket) in [

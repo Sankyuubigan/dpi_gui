@@ -358,6 +358,9 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
     let pid = child.id();
     WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit("log", format!("Процесс запущен успешно. PID: {}", pid));
+    // Аудит 07 (Q-аудит process.rs): фактическая командная строка winws в логе —
+    // видно --wf-raw scoped-фильтр/профиль и отсутствие потерянных --filter-*.
+    log::info!("[winws] scope={:?} args={}", if scoped_ports { "BoundedDirectPorts" } else { "Legacy" }, final_args.join(" "));
 
     // Автомонитор блокировок (PRP «21.10.26»): фоновый sniff-детектор.
     // Запускается только для обычного (не-тихого) запуска — тихий режим

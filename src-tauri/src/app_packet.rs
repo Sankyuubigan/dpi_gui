@@ -101,6 +101,9 @@ fn fix_transport_checksum(pkt: &mut [u8], info: Ipv4Info, pseudo_src: [u8; 4], p
     pseudo.extend_from_slice(&(seg_len as u16).to_be_bytes());
     pseudo.extend_from_slice(&pkt[info.ihl..info.total_len]);
     let sum = checksum(&pseudo);
+    // RFC 768: для UDP вычисленная сумма 0 передаётся как 0xFFFF
+    // (0 на проводе означает «checksum не посчитан»).
+    let sum = if proto == IPPROTO_UDP && sum == 0 { 0xFFFF } else { sum };
     write_u16be(&mut pkt[checksum_offset..checksum_offset + 2], sum);
 }
 
