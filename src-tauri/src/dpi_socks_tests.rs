@@ -223,7 +223,8 @@ fn tcp_ipv4_and_domain_reach_echo_with_reserved_source() {
         let mut control = greeting(&fixture.server);
         let (rep, bound) = send_request(&mut control, 1, destination);
         assert_eq!(rep, 0);
-        assert!((dpi_direct::SRC_PORT_START..=dpi_direct::SRC_PORT_END).contains(&bound.port()));
+        let bounds = dpi_direct::test_source_port_bounds();
+        assert!((bounds.0..=bounds.1).contains(&bound.port()));
         control.write_all(payload).expect("send through SOCKS");
         let mut answer = vec![0u8; payload.len()];
         control.read_exact(&mut answer).expect("TCP through SOCKS");
@@ -388,7 +389,8 @@ fn control_eof_returns_udp_reservation_and_closes_workers() {
     }
     assert_eq!(dpi_direct::active_leases(), (0, 0), "EOF закрыл upstream и reader");
     let recovered = dpi_direct::bind_udp().expect("source port доступен снова");
-    assert!((dpi_direct::SRC_PORT_START..=dpi_direct::SRC_PORT_END).contains(&recovered.source_port()));
+    let bounds = dpi_direct::test_source_port_bounds();
+    assert!((bounds.0..=bounds.1).contains(&recovered.source_port()));
     drop(recovered);
     fixture.finish();
 }

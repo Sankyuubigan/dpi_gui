@@ -17,6 +17,23 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub const SRC_PORT_START: u16 = 38100;
 pub const SRC_PORT_END: u16 = 38355;
 
+#[cfg(test)]
+pub(crate) fn test_source_port_bounds() -> (u16, u16) {
+    // Живой GUI на паре TCP+UDP резервирует весь production-пул. Тестовый
+    // override не участвует в production binary (только cfg(test)), не меняет
+    // winws-фильтр и не отключает ни одной проверки резервирования/владения.
+    let start = std::env::var("DPI_GUI_TEST_SRC_PORT_START")
+        .ok()
+        .map(|v| v.parse::<u16>().expect("DPI_GUI_TEST_SRC_PORT_START: нужен номер порта"))
+        .unwrap_or(SRC_PORT_START);
+    assert!(start >= 1024, "тестовый пул не должен быть системным");
+    let end = start
+        .checked_add(SRC_PORT_END - SRC_PORT_START)
+        .filter(|end| *end < 49152)
+        .expect("тестовый DPI-пул должен заканчиваться ниже Windows ephemeral range");
+    (start, end)
+}
+
 static POOL: LazyLock<Mutex<Option<SourcePortPool>>> = LazyLock::new(|| Mutex::new(None));
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static TCP_LEASES: AtomicUsize = AtomicUsize::new(0);
@@ -138,7 +155,11 @@ fn with_pool<T>(f: impl FnOnce(&mut SourcePortPool) -> Result<T, String>) -> Res
 pub fn ensure_source_port_pool() -> Result<(), String> {
     let mut guard = POOL.lock().map_err(|_| "пул DPI-портов повреждён".to_string())?;
     if guard.is_none() {
-        *guard = Some(SourcePortPool::reserve(SRC_PORT_START, SRC_PORT_END)?);
+        #[cfg(not(test))]
+        let bounds = (SRC_PORT_START, SRC_PORT_END);
+        #[cfg(test)]
+        let bounds = test_source_port_bounds();
+        *guard = Some(SourcePortPool::reserve(bounds.0, bounds.1)?);
     }
     Ok(())
 }
@@ -186,11 +207,13 @@ pub fn release_source_port_pool() -> Result<(), String> {
 
 /// Только порты/направления, для исключения нашего egress из capture-фильтра.
 pub fn port_range_filter() -> String {
-    format!(
-        "(outbound and ((tcp.SrcPort >= {0} and tcp.SrcPort <= {1}) or (udp.SrcPort >= {0} and udp.SrcPort <= {1}))) or \
-         (inbound and tcp and (tcp.Syn or tcp.Fin or tcp.Rst) and tcp.DstPort >= {0} and tcp.DstPort <= {1})",
-        SRC_PORT_START, SRC_PORT_END
-    )
+    crate::packet_filter::direct_source_port_predicate(SRC_PORT_START, SRC_PORT_END).render()
+}
+
+/// Capture не должен повторно перехватывать direct-сокеты релея.
+/// WinDivert допускает `not` только перед простым TEST, не перед составной группой.
+pub(crate) fn capture_source_port_exclusion() -> String {
+    crate::packet_filter::direct_source_port_predicate(SRC_PORT_START, SRC_PORT_END).render_negated()
 }
 
 /// Совместимое имя для capture-exclude; это НЕ полный --wf-raw.

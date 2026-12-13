@@ -179,6 +179,15 @@ type WinDivertRecvFn = unsafe extern "C" fn(
 ) -> i32; // BOOL
 type WinDivertShutdownFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type WinDivertCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
+#[cfg(all(test, windows))]
+type WinDivertHelperCompileFilterFn = unsafe extern "C" fn(
+    *const c_char,          // filter
+    i32,                    // layer
+    *mut c_void,            // optional compiled object
+    u32,                    // object length
+    *mut *const c_char,     // static error string, не освобождается
+    *mut u32,               // error position
+) -> i32; // BOOL
 
 /// Единый учёт ВСЕХ реальных handle: dispatcher, sniff/reanim и quarantine.
 /// raw-only recv-цикл ничего не добавляет и не закрывает — владелец один.
@@ -210,6 +219,8 @@ pub struct Syms {
     shutdown: WinDivertShutdownFn,
     close: WinDivertCloseFn,
     send: WinDivertSendFn,
+    #[cfg(all(test, windows))]
+    compile_filter: WinDivertHelperCompileFilterFn,
 }
 
 impl Syms {
@@ -267,8 +278,18 @@ fn load_syms_from(dll_path: &Path) -> Result<Syms, String> {
         let shutdown: WinDivertShutdownFn = proc!("WinDivertShutdown");
         let close: WinDivertCloseFn = proc!("WinDivertClose");
         let send: WinDivertSendFn = proc!("WinDivertSend");
+        #[cfg(all(test, windows))]
+        let compile_filter: WinDivertHelperCompileFilterFn = proc!("WinDivertHelperCompileFilter");
 
-        Ok(Syms { open, recv, shutdown, close, send })
+        Ok(Syms {
+            open,
+            recv,
+            shutdown,
+            close,
+            send,
+            #[cfg(all(test, windows))]
+            compile_filter,
+        })
     }
 }
 
@@ -632,3 +653,7 @@ mod tests {
         assert_eq!(crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst), initial);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "win_divert_compile_tests.rs"]
+mod compile_tests;

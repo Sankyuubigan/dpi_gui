@@ -71,7 +71,8 @@ fn udp_lease_is_multi_remote_and_restores_slot_only_after_last_clone() {
     let before = source_pool_stats_json()["free_udp"].as_u64().expect("free before");
     let socket = bind_udp().expect("reserved UDP socket");
     let source = socket.local_addr().expect("source").port();
-    assert!((SRC_PORT_START..=SRC_PORT_END).contains(&source));
+    let (test_start, test_end) = test_source_port_bounds();
+    assert!((test_start..=test_end).contains(&source));
     let clone = socket.try_clone().expect("shared UDP owner");
     let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver");
     clone.send_to(b"probe", receiver.local_addr().expect("target")).expect("send_to");

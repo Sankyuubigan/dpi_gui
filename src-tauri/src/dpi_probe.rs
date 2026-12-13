@@ -130,7 +130,8 @@ mod tests {
         assert_eq!(result["scope"], "socks5_tcp_connect_only");
         assert!(result["ok"].as_bool().unwrap_or(false));
         let source = result["source_port"].as_u64().expect("source port") as u16;
-        assert!((crate::dpi_direct::SRC_PORT_START..=crate::dpi_direct::SRC_PORT_END).contains(&source));
+        let bounds = crate::dpi_direct::test_source_port_bounds();
+        assert!((bounds.0..=bounds.1).contains(&source));
         drop(remote.join().expect("remote connection"));
         server.stop().expect("stop probe session");
         assert_eq!(crate::dpi_direct::active_leases(), (0, 0));

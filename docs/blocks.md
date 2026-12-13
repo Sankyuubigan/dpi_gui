@@ -188,6 +188,23 @@ capture-потоки выбранных программ идут в локал�
 Недоступность пула, отсутствие flow-destination и UDP таймауты не считаются
 доказательством работоспособности голоса: нужен пользовательский live-тест Discord.
 
+**Изоляция unit-тестов:** живой GUI резервирует production TCP+UDP-пул целиком,
+поэтому внешний test-bin может конфликтовать с ним на первом bind (`os error 10048`).
+`#[cfg(test)] dpi_direct::test_source_port_bounds()` позволяет передать
+`DPI_GUI_TEST_SRC_PORT_START` (например, 39100) только тестовому процессу.
+Production `ensure_source_port_pool` и winws-фильтр по-прежнему используют
+38100..38355; это не runtime-override и не новый портовый fallback.
+
+**Фильтр NETWORK и исключение direct-egress (инвариант 13.12.26):** WinDivert 2.2
+допускает `not`/`!` только перед простым TEST, не перед составной скобочной группой.
+Нельзя оборачивать scoped TCP/UDP source-port предикат в `not (...)`/`!(...)`: это
+выдаёт `ERROR_INVALID_PARAMETER (87)` на запуске NETWORK dispatcher. Положительный
+предикат и его capture-исключение выводятся из одной логической модели; отрицание
+спускается по Де Моргану к атомарным `not FIELD op VALUE`, без инверсии `>=`/`<=`
+(нерелевантное протоколу поле не равно логическому отрицанию исходного сравнения).
+Compile-only проверка `WinDivertHelperCompileFilter` не открывает handle и не
+доказывает packet routing, работу Discord/UDP или круглосуточную стабильность.
+
 ### 4.2 ChaosWire — отложенный референс (не зависимость)
 
 **ChaosWire** (<https://github.com/bol-van/chaoswire>) — инструментарий для

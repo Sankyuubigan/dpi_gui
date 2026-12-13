@@ -507,6 +507,10 @@ pub fn can_stop_windivert() -> bool {
 /// Фильтр NETWORK-хендла: только TCP/UDP, не impostor, без loopback и
 /// служебных портов (наш релей, mihomo proxy/API, winws-фильтр не ломаем).
 pub fn network_filter() -> String {
+    network_filter_for_pool_state(crate::dpi_direct::source_port_pool_is_active())
+}
+
+pub(crate) fn network_filter_for_pool_state(pool_active: bool) -> String {
     // Мульти-инстанс: исключаем служебные порты ВСЕХ живых ядер (proxy+api
     // каждого канала), боевые 7897/9097 — всегда (сирота дорестартной GUI).
     let mut ports: Vec<u16> = vec![
@@ -525,8 +529,8 @@ pub fn network_filter() -> String {
             p, p, p, p
         ));
     }
-    if crate::dpi_direct::source_port_pool_is_active() {
-        f.push_str(&format!(" and not ({})", crate::dpi_direct::windivert_filter()));
+    if pool_active {
+        f.push_str(&format!(" and {}", crate::dpi_direct::capture_source_port_exclusion()));
     }
     f
 }
@@ -551,6 +555,27 @@ mod tests {
         assert!(f.contains("not impostor"));
         assert!(f.contains("7897"));
         assert!(f.contains("9097"));
+    }
+
+    #[test]
+    fn scoped_pool_adds_atomic_exclusion_without_changing_capture_base() {
+        let inactive = network_filter_for_pool_state(false);
+        let active = network_filter_for_pool_state(true);
+        for port in [crate::proxy_core::PROXY_PORT, crate::proxy_core::API_PORT] {
+            let exclusion = format!(
+                "tcp.DstPort != {port} and udp.DstPort != {port} and tcp.SrcPort != {port} and udp.SrcPort != {port}"
+            );
+            assert!(inactive.contains(&exclusion), "{inactive}");
+            assert!(active.contains(&exclusion), "{active}");
+        }
+        assert!(active.starts_with(&(inactive.clone() + " and ")), "{active}");
+        assert!(active.ends_with(&crate::dpi_direct::capture_source_port_exclusion()));
+        assert!(!inactive.contains("38100"), "{inactive}");
+        assert!(!active.contains("not ("), "{active}");
+        assert!(!active.contains("!("), "{active}");
+        assert!(active.contains("not tcp.SrcPort >= 38100 or not tcp.SrcPort <= 38355"), "{active}");
+        assert!(active.contains("not udp.SrcPort >= 38100 or not udp.SrcPort <= 38355"), "{active}");
+        assert!(active.contains("not tcp.Syn and not tcp.Fin and not tcp.Rst"), "{active}");
     }
 
     #[test]

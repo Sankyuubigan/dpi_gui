@@ -5,6 +5,7 @@ mod atomic_file;
 mod app_routing;
 mod channels;
 mod app_packet;
+mod packet_filter;
 mod app_socks;
 mod app_capture;
 mod app_capture_loop;
