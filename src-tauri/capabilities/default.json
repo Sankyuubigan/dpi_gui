@@ -40,8 +40,6 @@
     "allow-channel-status",
     "allow-channel-set",
     "allow-channel-fix-system",
-    "allow-routing-status",
-    "allow-routing-set-mode",
     "allow-pac-set",
     "allow-paid-profiles-list",
     "allow-paid-profile-add",

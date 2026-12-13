@@ -124,40 +124,36 @@ pub(crate) fn group_members(n: usize) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// Сборка полного конфига из шаблона: подстановка блока + хвост rules из
-/// компилятора групп (routing.rs): ПЕРВОЕ правило — trace (критерий гарда),
-/// дальше компиляторные с 2-пробельным отступом (инцидент 02:33). Паттерн
-/// warp.rs::generate_warp_config / psiphon.rs::generate_psiphon_config.
+/// Сборка полного конфига: транспортные блоки шаблона, затем trace и входящий
+/// трафик в собственный канал. Это не доменная выборка: программы/браузеры
+/// выбирают канал до поступления пакетов в mihomo.
 fn assemble(
     tpl: &str,
     proxies_block: &str,
     members: &str,
     target: &str,
 ) -> Result<String, String> {
-    let mut out = tpl
+    let out = tpl
         .replace("__PROXIES_BLOCK__", proxies_block)
-        .replace("__GROUP_MEMBERS__", members);
-    let modes = crate::routing::load_modes()?;
-    let art = crate::routing::compile_from_fs(
-        &modes,
-        true,
-        Some(target),
-        &[],
-        proxy_core::PROXY_PORT,
-    )?;
+        .replace("__GROUP_MEMBERS__", members)
+        .replace("__CHANNEL_TARGET__", target);
     let mut lines: Vec<String> = out.lines().map(|l| l.to_string()).collect();
     let Some(ri) = lines.iter().position(|l| l.trim() == "rules:") else {
         return Err(format!("Шаблон AWG: не найдена секция rules (target {})", target));
     };
+    let trace = format!("DOMAIN,www.cloudflare.com,{}", target);
+    let first = lines
+        .get(ri + 1)
+        .map(|line| line.trim())
+        .ok_or_else(|| format!("Шаблон AWG: пустая секция rules (target {})", target))?;
+    if first != format!("- {}", trace) {
+        return Err(format!("Шаблон AWG: первое правило — не trace канала (target {})", target));
+    }
     lines.truncate(ri);
     lines.push(String::from("rules:"));
-    lines.push(format!("  - DOMAIN,www.cloudflare.com,{}", target));
-    lines.extend(art.mihomo_rules.iter().map(|r| format!("  {}", r)));
-    out = lines.join("\n") + "\n";
-    if !out.contains(&format!("DOMAIN,www.cloudflare.com,{}", target)) {
-        return Err(format!("Сборка AWG: trace-правило не вшилось (target {})", target));
-    }
-    Ok(out)
+    lines.push(format!("  - {}", trace));
+    lines.push(format!("  - MATCH,{}", target));
+    Ok(lines.join("\n") + "\n")
 }
 
 /// Конфиг AWG-канала → proxy_dir/awg_profile.yaml.
@@ -376,6 +372,31 @@ mod tests {
         assert!(block.contains(&format!("name: \"AWG {}\"", eps.len())));
     }
 
+    #[test]
+    fn test_assemble_routes_awg_and_pawg_to_their_own_target() {
+        let eps = vec![String::from("8.39.125.77:4500")];
+        let tpl = include_str!("../defaults/awg_template.yaml");
+        let awg_block = build_proxies_block(&eps, &dummy_account(), None).unwrap();
+        let awg = assemble(tpl, &awg_block, &group_members(1), "AWG WARP").unwrap();
+        let pawg = assemble_pawg_like("");
+        for (text, target) in [(&awg, "AWG WARP"), (&pawg, "PROTON")] {
+            assert!(text.contains(&format!("  - DOMAIN,www.cloudflare.com,{}", target)));
+            assert!(text.contains(&format!("  - MATCH,{}", target)));
+            assert!(!text.contains("  - MATCH,DIRECT"));
+            assert!(!text.contains("__CHANNEL_TARGET__"));
+        }
+        assert!(!awg.contains("  - MATCH,PROTON"));
+        assert!(!pawg.contains("  - MATCH,AWG WARP"));
+    }
+
+    #[test]
+    fn test_assemble_rejects_missing_or_wrong_trace_rule() {
+        let err = assemble("mixed-port: 7897\n", "x", "[]", "AWG WARP").unwrap_err();
+        assert!(err.contains("rules"));
+        let err = assemble("rules:\n  - MATCH,DIRECT\n", "x", "[]", "PROTON").unwrap_err();
+        assert!(err.contains("trace"));
+    }
+
     // Собранный из РЕАЛЬНОГО шаблона профиль (с докой-комментарием «НЕ
     // добавлять remote-dns-resolve…» и «плейсхолдеры __...__» в шапке)
     // обязан проходить валидацию. Инцидент 22.11.26: contains по сырому
@@ -384,9 +405,13 @@ mod tests {
         let eps = vec![String::from("8.39.125.77:4500")];
         let mut block = build_proxies_block(&eps, &dummy_account(), Some(&dummy_creds())).unwrap();
         block.push_str(block_tail);
-        include_str!("../defaults/awg_template.yaml")
-            .replace("__PROXIES_BLOCK__", &block)
-            .replace("__GROUP_MEMBERS__", &group_members(1))
+        assemble(
+            include_str!("../defaults/awg_template.yaml"),
+            &block,
+            &group_members(1),
+            "PROTON",
+        )
+        .expect("реальный PAWG-шаблон должен собираться")
     }
 
     #[test]

@@ -111,24 +111,9 @@ pub(crate) fn generate_bootstrap_config() -> Result<String, String> {
     build_psiphon_yaml(BOOT_LISTEN_PORT, BOOT_API_PORT, BOOT_LISTENER_PORT, false)
 }
 
-/// Регенерация боевого конфига Psiphon-канала: подстановка учётки + правила
-/// компилятора групп (channel-домены → PSIPHON, остальное DIRECT) + trace-правило
-/// для гарда (первым, через PSIPHON-outbound — критерий гарда loc != RU).
-pub fn generate_psiphon_config() -> Result<PathBuf, String> {
-    let mut text = build_psiphon_yaml(
-        proxy_core::PROXY_PORT,
-        proxy_core::API_PORT,
-        LISTENER_PORT,
-        true,
-    )?;
-    let modes = crate::routing::load_modes()?;
-    let art = crate::routing::compile_from_fs(
-        &modes,
-        true,
-        Some("PSIPHON"),
-        &[],
-        proxy_core::PROXY_PORT,
-    )?;
+/// Финальные правила боевого Psiphon-канала. Выбор приложения/браузера уже
+/// выполнен до mihomo, поэтому доменной групповой выборки здесь нет.
+fn apply_psiphon_rules(text: String) -> Result<String, String> {
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
     let Some(ri) = lines.iter().position(|l| l.trim() == "rules:") else {
         return Err(String::from("Шаблон psiphon: не найдена секция rules"));
@@ -136,8 +121,19 @@ pub fn generate_psiphon_config() -> Result<PathBuf, String> {
     lines.truncate(ri);
     lines.push(String::from("rules:"));
     lines.push(String::from("  - DOMAIN,www.cloudflare.com,PSIPHON"));
-    lines.extend(art.mihomo_rules.iter().map(|r| format!("  {}", r)));
-    text = lines.join("\n") + "\n";
+    lines.push(String::from("  - MATCH,PSIPHON"));
+    Ok(lines.join("\n") + "\n")
+}
+
+/// Регенерация боевого конфига Psiphon-канала: trace гарда и входящий трафик
+/// собственному PSIPHON-outbound. Bootstrap с psiphon_out=false не затрагивается.
+pub fn generate_psiphon_config() -> Result<PathBuf, String> {
+    let text = apply_psiphon_rules(build_psiphon_yaml(
+        proxy_core::PROXY_PORT,
+        proxy_core::API_PORT,
+        LISTENER_PORT,
+        true,
+    )?)?;
 
     let path = profile_path();
     if let Some(parent) = path.parent() {
@@ -353,7 +349,7 @@ mod tests {
     // («плейсхолдеры __...__ подставляются из warp_account.json», строка 3) —
     // Psiphon-канал нельзя было включить даже с полностью подставленной учёткой.
     fn assemble_psiphon_like(server: &str) -> String {
-        include_str!("../defaults/psiphon_template.yaml")
+        let text = include_str!("../defaults/psiphon_template.yaml")
             .replace("__LISTEN_PORT__", &proxy_core::PROXY_PORT.to_string())
             .replace("__API_PORT__", &proxy_core::API_PORT.to_string())
             .replace("__LISTENER_PORT__", &LISTENER_PORT.to_string())
@@ -368,7 +364,26 @@ mod tests {
                     "- name: \"PSIPHON\"\n    type: socks5\n    server: 127.0.0.1\n    port: {}\n    udp: false",
                     SOCKS_PORT
                 ),
-            )
+            );
+        apply_psiphon_rules(text).expect("реальный PSIPHON-шаблон должен собираться")
+    }
+
+    #[test]
+    fn test_runtime_rules_keep_trace_and_own_outbound() {
+        let text = assemble_psiphon_like("203.0.113.7");
+        assert!(text.contains("  - DOMAIN,www.cloudflare.com,PSIPHON"));
+        assert!(text.contains("  - MATCH,PSIPHON"));
+        assert!(!text.contains("  - MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn test_runtime_rules_require_rules_section_and_leave_bootstrap_alone() {
+        let err = apply_psiphon_rules(String::from("mixed-port: 7897\n")).unwrap_err();
+        assert!(err.contains("rules"));
+        // Bootstrap не проходит через боевые правила: DIRECT нужен до готовности aether.
+        let bootstrap = include_str!("../defaults/psiphon_template.yaml");
+        assert!(bootstrap.contains("  - MATCH,DIRECT"));
+        assert!(!bootstrap.contains("  - MATCH,PSIPHON"));
     }
 
     #[test]

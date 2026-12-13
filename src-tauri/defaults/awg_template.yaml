@@ -17,8 +17,8 @@
 #  - КАНАЛ — YouTube-only (28.11.26): loc=RU остаётся даже на европейском
 #    colo (WARP из РФ геофидится в RU), поэтому aistudio/openrouter через
 #    него не открываются — это ожидаемо, НЕ баг. Гео даёт PAWG (Proton NL).
-#  Хвост rules дописывает generate_awg_config из компилятора групп
-#  (routing.rs, Этап A): селективно — channel-домены → AWG WARP, остальное DIRECT.
+#  Хвост rules сохраняет trace канала и направляет весь входящий в экземпляр
+#  трафик в __CHANNEL_TARGET__ (AWG WARP или PROTON), без доменной выборки.
 mixed-port: 7897
 allow-lan: false
 mode: rule
@@ -52,5 +52,5 @@ proxy-groups:
     proxies: __GROUP_MEMBERS__
 
 rules:
-  - DOMAIN,www.cloudflare.com,AWG WARP
-  - MATCH,AWG WARP
+  - DOMAIN,www.cloudflare.com,__CHANNEL_TARGET__
+  - MATCH,__CHANNEL_TARGET__

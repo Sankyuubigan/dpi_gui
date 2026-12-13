@@ -36,8 +36,8 @@
 #    youtube/generate_204 на DME проходит ЛОЖНО (реальный youtube.com на DME
 #    таймаутит). googlevideo — единственный критерий, совпавший с фактом.
 #
-# Хвост rules дописывает generate_warp_config из компилятора групп
-# (routing.rs, Этап A): селективно — geo-домены → WARP-GROUP, остальное DIRECT.
+# Хвост rules: trace канала и MATCH,WARP-GROUP для всего входящего трафика.
+# Выбор программы/браузера происходит до mihomo; доменных групп здесь нет.
 mixed-port: 7897
 allow-lan: false
 mode: rule

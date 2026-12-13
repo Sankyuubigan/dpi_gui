@@ -582,9 +582,8 @@ fn taxi_and_warp_blocks(
     Ok((format!("{}\n{}", taxi, warp), format!("[{}]", members.join(", "))))
 }
 
-/// warp_profile.yaml из шаблона + учётки: плейсхолдеры → креды, хвост rules
-/// заменяется правилами компилятора групп (Этап A; ревью спеца п.6) — в
-/// шаблоне v3 остаётся только www.cloudflare.com → WARP-GROUP; здоровье
+/// warp_profile.yaml из шаблона + учётки. Хвост rules сохраняет trace и
+/// терминальный MATCH,WARP-GROUP; доменных групп больше нет. Здоровье
 /// группы проверяется end-to-end через googlevideo/generate_204 (не trace).
 pub fn generate_warp_config() -> Result<PathBuf, String> {
     let acct = load_account().ok_or(
@@ -592,15 +591,9 @@ pub fn generate_warp_config() -> Result<PathBuf, String> {
 (MASQUE-учётка создаётся в 1 клик; wgcf-импорт с MASQUE несовместим)",
     )?;
     let tpl = include_str!("../defaults/warp_template.yaml");
-    let modes = crate::routing::load_modes()?;
-    let art = crate::routing::compile_from_fs(
-        &modes,
-        true,
-        Some("WARP-GROUP"),
-        &[],
-        crate::proxy_core::PROXY_PORT,
-    )?;
-
+    // Весь поступивший в этот экземпляр трафик идёт в его собственный канал.
+    // Доменных групп нет; выбор выполняется программой или PAC до mihomo.
+    let rules = vec![String::from("- MATCH,WARP-GROUP")];
     // Пул такси: явные TAXI-N + WARP-N. Пустой пул = нет файлов провайдеров →
     // честная ошибка, а не молчаливый конфиг без единого outbound'а.
     let nodes = pick_taxi_nodes(WARP_TAXI_POOL);
@@ -612,7 +605,7 @@ pub fn generate_warp_config() -> Result<PathBuf, String> {
     }
     let blocks = taxi_and_warp_blocks(&nodes, &acct)?;
 
-    let out = assemble_warp_config(tpl, &blocks.0, &blocks.1, &art.mihomo_rules)?;
+    let out = assemble_warp_config(tpl, &blocks.0, &blocks.1, &rules)?;
 
     let path = warp_profile_path();
     if let Some(parent) = path.parent() {
@@ -889,15 +882,11 @@ mod warp_tests {
     // ---- колонки рвали yaml; юнит-тесты парсеров этот класс не видели —
     // ---- сборка чистая и покрыта на РЕАЛЬНОМ шаблоне).
 
-    /// Реальные правила компилятора приходят с нулевой колонки — как в
-    /// routing-артефакте. Сборка обязана посадить их под отступ.
+    /// Терминальное правило канала сохраняет нужный YAML-отступ на реальном
+    /// шаблоне. Выбор канала происходит до mihomo, доменной выборки здесь нет.
     #[test]
-    fn assemble_indents_compiler_rules_on_real_template() {
-        let rules = vec![
-            String::from("- DOMAIN-SUFFIX,aistudio.google.com,WARP-GROUP"),
-            String::from("- DOMAIN-SUFFIX,openrouter.ai,WARP-GROUP"),
-            String::from("- MATCH,DIRECT"),
-        ];
+    fn assemble_indents_channel_rules_on_real_template() {
+        let rules = vec![String::from("- MATCH,WARP-GROUP")];
         let block = "  - name: \"TAXI-1\"\n    type: vless\n    server: 1.2.3.4\n    port: 443\n\n  - name: \"WARP-1\"\n    type: masque\n    server: 162.159.198.2\n    port: 443\n    private-key: \"MHcCAQEEpriv=\"\n    public-key: MFkwEwYHpub=\n    ip: 172.16.0.2\n    ipv6: 2606:4700:110::/128\n    mtu: 1280\n    network: h2\n    sni: consumer-masque.cloudflareclient.com\n    dialer-proxy: \"TAXI-1\"\n    remote-dns-resolve: true\n    dns: [1.1.1.1, 8.8.8.8]\n";
         let out = assemble_warp_config(
             include_str!("../defaults/warp_template.yaml"),
@@ -931,8 +920,7 @@ mod warp_tests {
         for l in it {
             assert!(!l.starts_with('-'), "нулевая колонка: «{}»", l);
         }
-        assert!(tail.contains("  - DOMAIN-SUFFIX,aistudio.google.com,WARP-GROUP"));
-        assert!(tail.contains("  - MATCH,DIRECT"));
+        assert_eq!(tail, "rules:\n  - DOMAIN,www.cloudflare.com,WARP-GROUP\n  - MATCH,WARP-GROUP\n");
     }
 
     /// Критерий здоровья группы — googlevideo, НЕ trace и НЕ youtube/204.

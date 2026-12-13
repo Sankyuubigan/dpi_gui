@@ -101,7 +101,7 @@ pub fn validate_port(id: &str, port: u16) -> Result<(), String> {
             port, api_port(port)
         ));
     }
-    if port == crate::routing::PAC_PORT {
+    if port == crate::pac_server::PAC_PORT {
         return Err(format!("порт {} занят PAC-сервером", port));
     }
     let relay_first = crate::app_capture::relay_port_for(&CHANNELS[0].id);
@@ -462,30 +462,6 @@ pub fn legacy_default_channel() -> String {
     if id.is_empty() { PAID.to_string() } else { id }
 }
 
-/// Порт, на который должен смотреть proxy.pac: выбранный канал реестра,
-/// иначе живой канал, иначе боевой порт. PAC пересобирается на каждый запрос
-/// (`routing::compile_from_fs`), поэтому смена выбора применяется без рестарта.
-pub fn pac_port() -> u16 {
-    let st = load_state();
-    let pac = st.get("pac_channel").and_then(|v| v.as_str()).unwrap_or("");
-    if !pac.is_empty() {
-        if let Some(p) = st
-            .get("channels")
-            .and_then(|c| c.get(pac))
-            .and_then(|e| e.get("port"))
-            .and_then(|p| p.as_u64())
-        {
-            return p as u16;
-        }
-    }
-    let mode = crate::proxy_core::channel_mode();
-    let paid = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("");
-    if !id_of_mode(&mode, paid).is_empty() {
-        return port_for_mode(&mode);
-    }
-    crate::proxy_core::PROXY_PORT
-}
-
 /// Порт, на котором должен работать канал (этап 2 применяет его к ядру).
 pub fn port_for_mode(mode: &str) -> u16 {
     let st = load_state();
@@ -521,7 +497,7 @@ mod tests {
         assert!(validate_port(PAID, 80).is_err());
         assert!(validate_port(PAID, 64000).is_err());
         assert!(validate_port(DPI, 64000).is_ok());
-        assert!(validate_port(DPI, crate::routing::PAC_PORT).is_err());
+        assert!(validate_port(DPI, crate::pac_server::PAC_PORT).is_err());
         assert!(validate_port(DPI, crate::app_capture::relay_port_for(DPI)).is_err());
         assert!(validate_port(DPI, crate::dpi_direct::SRC_PORT_START).is_err());
         assert_eq!(api_port(7897), 9097);

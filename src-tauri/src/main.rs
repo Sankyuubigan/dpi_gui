@@ -62,7 +62,8 @@ mod proxy_core;
 // из живого REST mihomo, yaml — только имя MATCH-группы.
 mod paid_countries;
 mod reserve;
-mod routing;
+mod channel_endpoints;
+mod pac_policy;
 mod pac_server;
 // WARP-канал (Этап B, PRP 19.11.26): учётка/парсеры — warp.rs, оркестрация
 // регистрации/гарда — warp_ops.rs (файл ≤ 500 строк).
@@ -94,9 +95,8 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // встроенных defaults — контракт владельца) + тихая миграция личных данных
     // прошлых версий в списки вкладки «Канал» (PRP 18.11.26).
     proxy_core::ensure_proxy_files(&app).map_err(|e| e.to_string())?;
-    // PAC-слушатель (Этап A 19.11.26): локальный 127.0.0.1:7896 отдаёт
-    // proxy.pac, скомпилированный routing.rs на каждый запрос. Живёт всю
-    // сессию; включение системного подхвата — команда pac_set (тумблер в UI).
+    // PAC-слушатель сохраняет подключение браузеров к выбранному живому
+    // каналу без расширения; доменных групп в его скрипте больше нет.
     pac_server::start(app.clone());
     // Миграция правил перехвата старой схемы (08.12.26): цель `active` →
     // конкретный канал (тот, что был активен), `direct` → отброшено (в новой
@@ -180,25 +180,6 @@ async fn channel_status() -> serde_json::Value {
 #[tauri::command]
 fn channel_set(app: AppHandle, mode: String) -> Result<String, String> {
     proxy_core::channel_set(&app, &mode)
-}
-
-/// Статус маршрутизации (Этап A 19.11.26): режимы групп, счётчики списков,
-/// состояние PAC. Бизнес-логика в pac_server (routing.rs остаётся чистым).
-#[tauri::command]
-fn routing_status() -> Result<serde_json::Value, String> {
-    pac_server::routing_status_json()
-}
-
-/// Смена режимов групп маршрутизации (dpi/geo/route) с пересборкой артефактов:
-/// routing.json → channel-exclude → рестарт запасного (если живой).
-#[tauri::command]
-fn routing_set_mode(
-    app: AppHandle,
-    dpi_mode: String,
-    geo_mode: String,
-    route_mode: String,
-) -> Result<String, String> {
-    pac_server::routing_set_mode(&app, &dpi_mode, &geo_mode, &route_mode)
 }
 
 /// Системный PAC-подхват браузеров (Этап A): включить/выключить наш proxy.pac
@@ -684,8 +665,6 @@ fn main() {
             channel_set_intercept,
             channel_select_paid_profile,
             dpi_probe_tcp,
-            routing_status,
-            routing_set_mode,
             pac_set,
             paid_profiles_list,
             paid_profile_add,

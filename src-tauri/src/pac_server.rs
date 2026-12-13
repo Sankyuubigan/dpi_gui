@@ -1,21 +1,18 @@
-// pac_server.rs — Этап A «Группы маршрутизации» (19.11.26, PRP tasks/261113_1838-7053fad3).
-// Две роли:
-//  1) Локальный HTTP-слушатель 127.0.0.1:7896 (SSOT порта — routing::PAC_PORT), отдающий
-//     proxy.pac, скомпилированный routing.rs НА КАЖДЫЙ запрос: правка списков/режимов
-//     подхватывается браузерами без дополнительных действий.
-//  2) Command-слой маршрутизации: статус/смена режимов + системный PAC
-//     (AutoConfigURL в HKCU\...\Internet Settings + refresh WinINet).
-// routing.rs остаётся чистым (модель+компилятор), вся механика ОС — здесь.
+// Системный PAC браузеров: loopback HTTP + AutoConfigURL в HKCU.
+// Скрипт собирается на каждый запрос из выбранного живого канала (pac_policy),
+// без доменных групп. Это не VPN и не замена правил перехвата программ.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 use winreg::RegKey;
 use windows_sys::Win32::Networking::WinInet::InternetSetOptionW;
+
+pub const PAC_PORT: u16 = 7896;
+pub const PAC_URL: &str = "http://127.0.0.1:7896/proxy.pac";
 
 const AUTOCONFIG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 // InternetSetOptionW без именованных констант: 39 = INTERNET_OPTION_SETTINGS_CHANGED,
@@ -23,24 +20,22 @@ const AUTOCONFIG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Interne
 const OPT_SETTINGS_CHANGED: u32 = 39;
 const OPT_REFRESH: u32 = 37;
 
-// ---------- PAC-слушатель ----------
-
 /// Стартует слушатель PAC в фоновом треде. Порт занят (второй экземпляр
 /// приложения) → честный warn, включение PAC позже вернёт ошибку браузера 404.
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
-        let listener = match std::net::TcpListener::bind(("127.0.0.1", crate::routing::PAC_PORT)) {
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", PAC_PORT)) {
             Ok(l) => l,
             Err(e) => {
                 log::warn!(
                     "[PAC] 127.0.0.1:{} не открыт: {} — PAC-подхват браузеров недоступен",
-                    crate::routing::PAC_PORT,
+                    PAC_PORT,
                     e
                 );
                 return;
             }
         };
-        log::info!("[PAC] слушает http://127.0.0.1:{}/proxy.pac", crate::routing::PAC_PORT);
+        log::info!("[PAC] слушает {}", PAC_URL);
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let app2 = app.clone();
@@ -82,38 +77,19 @@ fn handle_conn(stream: &mut TcpStream, _app: &AppHandle) {
     }
 }
 
-/// Тело PAC на конкретный момент. Честный фолбэк при непрочитанных режимах:
-/// всё-DIRECT (ничего через прокси не гоняем), причина — в лог.
+/// PAC читает только выбор канала и внутреннее состояние его живого инстанса.
+/// Получение скрипта не меняет системные настройки и не запускает канал.
 fn pac_body() -> String {
-    let active = crate::proxy_core::active_channel_id();
-    // DPI-канал — не proxy: порт 7897 выключен, PAC обязан отдавать всё DIRECT
-    // (иначе браузеры пойдут в мёртвый прокси и «интернет пропал»).
-    let proxy_on = active != "off" && active != crate::dpi_channel::DPI_CHANNEL_ID;
-    match crate::routing::load_modes() {
-        Ok(modes) => match crate::routing::compile_from_fs(
-            &modes,
-            proxy_on,
-            None,
-            &[],
-            crate::channels::pac_port(),
-        ) {
-            Ok(art) => art.pac_script,
-            Err(e) => {
-                log::warn!("[PAC] компиляция не удалась — отдаю всё-DIRECT: {}", e);
-                all_direct()
-            }
-        },
-        Err(e) => {
-            log::warn!("[PAC] routing.json не прочитан — отдаю всё-DIRECT: {}", e);
-            all_direct()
-        }
-    }
-}
-
-fn all_direct() -> String {
-    String::from(
-        "// Честный фолбэк DPI_GUI: режимы маршрутизации не прочитаны.\nfunction FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n",
-    )
+    let state = crate::channels::load_state();
+    let own_pac_url = pac_configured().as_deref() == Some(PAC_URL);
+    let active = crate::channels::id_of_live_mode();
+    let port = crate::pac_policy::selected_port(
+        &state,
+        &active,
+        own_pac_url,
+        crate::proxy_core::instance_port,
+    );
+    crate::pac_policy::script(port)
 }
 
 // ---------- Системный PAC (AutoConfigURL) ----------
@@ -167,106 +143,25 @@ fn refresh_wininet() -> Result<(), String> {
 pub fn pac_set(enabled: bool) -> Result<String, String> {
     if enabled {
         if let Some(url) = pac_configured() {
-            if url != crate::routing::PAC_URL {
+            if url != PAC_URL {
                 return Err(format!(
                     "Система уже использует чужой PAC ({}). Наш не перезаписываю — сними его и повтори.",
                     url
                 ));
             }
         }
-        set_autoconfig_url(Some(crate::routing::PAC_URL))?;
+        set_autoconfig_url(Some(PAC_URL))?;
         Ok(format!(
-            "PAC включён: {} — браузеры подхватят домены групп «канал» автоматически (открытому браузеру может понадобиться перезапуск).",
-            crate::routing::PAC_URL
+            "PAC включён: {} — браузеры подхватят выбранный живой канал автоматически; если он недоступен, скрипт даёт DIRECT. Открытому браузеру может понадобиться перезапуск.",
+            PAC_URL
         ))
     } else {
         if let Some(url) = pac_configured() {
-            if url != crate::routing::PAC_URL {
+            if url != PAC_URL {
                 return Err(format!("Активен чужой PAC ({}), наш не трогаю.", url));
             }
         }
         set_autoconfig_url(None)?;
         Ok("PAC выключен — браузеры вернулись к обычным настройкам.".into())
     }
-}
-
-// ---------- Статус/смена режимов (command-слой) ----------
-
-/// Полный статус маршрутизации для UI «Маршрутизатора».
-pub fn routing_status_json() -> Result<serde_json::Value, String> {
-    let modes = crate::routing::load_modes()?;
-    let pac = pac_configured();
-    Ok(json!({
-        "dpi_mode": crate::routing::dpi_mode_str(modes.dpi_mode),
-        "geo_mode": crate::routing::geo_mode_str(modes.geo_mode),
-        "route_mode": crate::routing::route_mode_str(modes.route_mode),
-        "dpi_count": crate::routing::dpi_domains().len(),
-        "geo_count": crate::routing::geo_domains().len(),
-        "trusted_count": crate::routing::trusted_domains().len(),
-        "channel": crate::proxy_core::active_channel_id(),
-        "pac_on": pac.as_deref() == Some(crate::routing::PAC_URL),
-        "pac_url": pac.unwrap_or_default(),
-        "proxy_port": crate::channels::pac_port(),
-        "pac_port": crate::routing::PAC_PORT,
-    }))
-}
-
-/// Смена режимов групп (dpi/geo/route) с пересборкой артефактов:
-/// 1) routing.json сохранён (ошибки значений отловены ДО записи);
-/// 2) channel-exclude.txt пересобран под текущий канал;
-/// 3) живой запасной канал перезапущен (его rules зависят от режимов);
-///    платный НЕ рестартуем — его yaml мы не патчим, а winws перечитывает
-///    channel-exclude по изменению файла;
-/// 4) PAC пересобирается сам на каждый запрос — действий не нужно.
-pub fn routing_set_mode(
-    app: &AppHandle,
-    dpi_mode: &str,
-    geo_mode: &str,
-    route_mode: &str,
-) -> Result<String, String> {
-    let new_modes = crate::routing::RoutingModes {
-        dpi_mode: crate::routing::parse_dpi_mode(dpi_mode)?,
-        geo_mode: crate::routing::parse_geo_mode(geo_mode)?,
-        route_mode: crate::routing::parse_route_mode(route_mode)?,
-    };
-    crate::routing::save_modes(&new_modes)?;
-    app.emit(
-        "log",
-        format!("[ROUTING] режимы сохранены: dpi={}, geo={}, route={}", dpi_mode, geo_mode, route_mode),
-    )
-    .ok();
-
-    let excluded = crate::proxy_core::refresh_channel_exclude()?;
-    app.emit(
-        "log",
-        format!(
-            "[ROUTING] channel-exclude пересобран: {} доменов (winws перечитывает hostlist по изменению файла).",
-            excluded
-        ),
-    )
-    .ok();
-
-    // rules запасного канала генерируются из режимов → живой запасной
-    // перезапускаем, чтобы применились. Платный не трогаем (см. доку выше).
-    if crate::proxy_core::instance_port(crate::channels::WG).is_some() {
-        crate::proxy_core::restart_instance(app, crate::channels::WG)?;
-    }
-
-    let mut reply = format!(
-        "Режимы применены: dpi={} ({} доменов), geo={} ({} доменов), route={}.",
-        dpi_mode,
-        crate::routing::dpi_domains().len(),
-        geo_mode,
-        crate::routing::geo_domains().len(),
-        route_mode
-    );
-    // Честность: списки winws фиксируются на старте обхода — активный обход
-    // примет новый dpi-режим только при следующем запуске (PAC и
-    // channel-exclude применились уже сейчас).
-    if crate::process::is_winws_running() {
-        reply.push_str(
-            " Обход сейчас активен: новый режим dpi применится при его следующем запуске.",
-        );
-    }
-    Ok(reply)
 }

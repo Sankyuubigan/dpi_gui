@@ -694,7 +694,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
             <select
               value={chState?.pac_channel || ""}
               onChange={(e) => selectPac(e.target.value)}
-              title="Какой канал браузеры получают через proxy.pac (AutoConfigURL в системе)"
+              title="Браузеры без расширения получают выбранный живой канал через proxy.pac, без фильтрации по доменам. Это не VPN: остальные программы выбираются правилами перехвата."
               className="border rounded-md px-2 py-1 bg-white text-gray-800 text-sm"
             >
               <option value="">выключен</option>

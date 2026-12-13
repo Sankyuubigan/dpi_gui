@@ -81,10 +81,8 @@ fn main() {
                 "channel_status",
                 "channel_set",
                 "channel_fix_system",
-                // Этап A «Группы маршрутизации» (19.11.26): статус/смена
-                // режимов групп доменов + системный PAC-подхват браузеров.
-                "routing_status",
-                "routing_set_mode",
+                // Системный PAC-подхват браузеров — отдельно от per-app правил;
+                // старые routing_status/routing_set_mode групп доменов удалены.
                 "pac_set",
                 "paid_profiles_list",
                 "paid_profile_add",

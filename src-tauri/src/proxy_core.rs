@@ -713,7 +713,7 @@ pub fn status() -> serde_json::Value {
     // PAC-подхват браузеров (Этап A, 19.11.26): на что настроен системный
     // PAC, чтобы UI честно показывал «браузеры подхвачены / нет».
     let pac_url = crate::pac_server::pac_configured();
-    let pac_on = pac_url.as_deref() == Some(crate::routing::PAC_URL);
+    let pac_on = pac_url.as_deref() == Some(crate::pac_server::PAC_URL);
     // DPI не имеет mihomo instance, поэтому его primary-mode восстанавливаем
     // только из принадлежащего нами scoped winws. До SOCKS-ready это не доказательство listener;
     // полноценные desired/bound/pаckets поля добавляет DpiRuntime.
@@ -1337,7 +1337,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             // Артефакт маршрутизации (Этап A): канала нет → channel-доменам
             // снова можно дизсинк (если dpi-режим = winws). Пустой exclude =
             // «ничего не исключать».
-            if let Err(e) = crate::routing::write_channel_exclude(&[]) {
+            if let Err(e) = crate::channel_endpoints::write_channel_exclude(&[]) {
                 emit_log(app, format!("[ROUTING] channel-exclude не очищен: {}", e));
             }
             if was {
@@ -1542,7 +1542,7 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
             kill_koala(app);
             kill_mihomo_any();
             // PAC в DPI-канале — всё DIRECT: channel-доменам незачем исключаться.
-            if let Err(e) = crate::routing::write_channel_exclude(&[]) {
+            if let Err(e) = crate::channel_endpoints::write_channel_exclude(&[]) {
                 emit_log(app, format!("[DPI] channel-exclude не очищен: {}", e));
             }
             // Listener, direct source pool и scoped winws принадлежат одному runtime.
@@ -1587,30 +1587,19 @@ pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
     }
 }
 
-/// Артефакт маршрутизации (Этап A): перезаписать lists/defaults/channel-exclude.txt
-/// под включённый канал — channel-домены групп (routing.rs) + домены нод из текста
-/// конфига. Пустой канал = winws дизсинкит всё как обычно. Ошибки не роняют
-/// переключение канала (обход важнее артефакта), но честно пишутся в лог.
+/// Защита адресов прокси-нод: свежий конфиг плюс конфиги всех остальных
+/// живых инстансов. Доменных групп здесь нет: исключение защищает транспорт
+/// канала от winws, а не выбирает сайты. Ошибки не роняют старт канала.
 fn apply_channel_exclude(app: &AppHandle, config_text: &str) {
-    let modes = match crate::routing::load_modes() {
-        Ok(m) => m,
-        Err(e) => {
-            emit_log(app, format!("[ROUTING] routing.json не прочитан — channel-exclude не обновлён: {}", e));
-            return;
-        }
-    };
-    let nodes = crate::routing::node_domains_from_yaml(config_text);
-    match crate::routing::compile_from_fs(&modes, true, None, &nodes, PROXY_PORT) {
-        Ok(art) => match crate::routing::write_channel_exclude(&art.channel_exclude) {
-            Ok(n) => emit_log(app, format!("[ROUTING] channel-exclude обновлён: {} доменов (winws их не дизсинкит).", n)),
-            Err(e) => emit_log(app, format!("[ROUTING] channel-exclude не записан: {}", e)),
-        },
-        Err(e) => emit_log(app, format!("[ROUTING] компиляция channel-exclude не удалась: {}", e)),
+    let nodes = crate::channel_endpoints::node_domains_from_yaml(config_text);
+    match refresh_channel_exclude_from(&nodes) {
+        Ok(n) => emit_log(app, format!("[ROUTING] channel-exclude обновлён: {} доменов узлов (winws их не дизсинкит).", n)),
+        Err(e) => emit_log(app, format!("[ROUTING] channel-exclude не обновлён: {}", e)),
     }
 }
 
-/// Активный канал («off», если ничего не включено). Нужен PAC-серверу
-/// (компиляция pac_script без протекания состояния CHANNEL) и routing_set_mode.
+/// Активный канал («off», если ничего не включено) для health-guard'ов.
+/// PAC использует канонический id через channels::id_of_live_mode.
 pub fn active_channel_id() -> String {
     match CHANNEL.lock() {
         Ok(g) => {
@@ -1626,18 +1615,19 @@ pub fn active_channel_id() -> String {
     }
 }
 
-/// Пересборка channel-exclude под текущее состояние: канал off → пусто;
-/// живой канал → текст его конфига (домены нод). Вызывается из routing_set_mode
-/// после смены режимов. Ошибка — наверх честно (режимы сохранены, exclude старый).
+/// После выключения канала объединяем адреса только оставшихся инстансов.
 pub fn refresh_channel_exclude() -> Result<usize, String> {
-    // Мульти-инстанс: домены нод собираем по ВСЕМ живым mihomo-инстансам
-    // (union) — winws не должен дизсинкать ClientHello ни одного из них.
-    // DPI живёт без mihomo: если ни одного proxy-инстанса — пустой exclude.
+    refresh_channel_exclude_from(&[])
+}
+
+fn refresh_channel_exclude_from(fresh_nodes: &[String]) -> Result<usize, String> {
+    // Мульти-инстанс: union адресов свежего конфига и всех живых каналов,
+    // иначе включение следующего канала снимает защиту нод предыдущего.
     let live = live_instance_ids();
-    if live.is_empty() {
-        return crate::routing::write_channel_exclude(&[]);
+    if live.is_empty() && fresh_nodes.is_empty() {
+        return crate::channel_endpoints::write_channel_exclude(&[]);
     }
-    let mut nodes: Vec<String> = Vec::new();
+    let mut nodes = fresh_nodes.to_vec();
     for id in &live {
         let path = if id == WG_CHANNEL_ID {
             crate::reserve::reserve_profile_path()
@@ -1646,24 +1636,22 @@ pub fn refresh_channel_exclude() -> Result<usize, String> {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
-                for d in crate::routing::node_domains_from_yaml(&text) {
+                for d in crate::channel_endpoints::node_domains_from_yaml(&text) {
                     if !nodes.contains(&d) {
                         nodes.push(d);
                     }
                 }
             }
             Err(e) => {
-                // Честно: один конфиг не прочитан — остальные всё равно применяем,
-                // но ошибку возвращаем только если не прочитался ни один.
+                // Один конфиг из нескольких не прочитан — остальные всё равно
+                // применяем; для одиночного канала ошибка остаётся честной.
                 if live.len() == 1 {
                     return Err(format!("конфиг канала не прочитан ({}): {}", path.display(), e));
                 }
             }
         }
     }
-    let modes = crate::routing::load_modes()?;
-    let art = crate::routing::compile_from_fs(&modes, true, None, &nodes, PROXY_PORT)?;
-    crate::routing::write_channel_exclude(&art.channel_exclude)
+    crate::channel_endpoints::write_channel_exclude(&nodes)
 }
 
 /// Активный канал в реестре фиксируется только на УСПЕХЕ переключения

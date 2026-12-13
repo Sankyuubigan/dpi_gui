@@ -267,8 +267,8 @@ fn reserve_path() -> PathBuf {
     config::get_app_dir().join("proxy").join("reserve_profile.yaml")
 }
 
-/// Путь регенерированного конфига запасного канала (публичная обёртка для
-/// refresh_channel_exclude / routing_set_mode — Этап A, 19.11.26).
+/// Путь регенерированного конфига запасного канала; используется и для
+/// обновления защитных исключений адресов прокси-нод.
 pub fn reserve_profile_path() -> PathBuf {
     reserve_path()
 }
@@ -484,30 +484,10 @@ pub fn generate_reserve_config() -> Result<PathBuf, String> {
         out = lines.join("\n") + "\n";
     }
 
-    // Правила маршрутизации от компилятора групп (Этап A, 19.11.26):
-    // selective → channel-домены → PROTON-WG + MATCH,DIRECT (остальное
-    // напрямую), fullport → MATCH,PROTON-WG (весь трафик через канал).
-    // Шаблонный хвост rules заменяется — применились режимы юзера из
-    // routing.json, а не зашитые в шаблоне. Домены нод сюда не нужны
-    // (mihomo-правила их не используют) — их добавит apply_channel_exclude
-    // в channel_set, когда конфиг уже сгенерирован.
-    {
-        let modes = crate::routing::load_modes()?;
-        let art = crate::routing::compile_from_fs(
-            &modes,
-            true,
-            Some("PROTON-WG"),
-            &[],
-            crate::proxy_core::PROXY_PORT,
-        )?;
-        let mut lines: Vec<String> = out.lines().map(|l| l.to_string()).collect();
-        let Some(ri) = lines.iter().position(|l| l.trim() == "rules:") else {
-            return Err(String::from("Шаблон запасного: не найдена секция rules"));
-        };
-        lines.truncate(ri);
-        lines.push(String::from("rules:"));
-        lines.extend(art.mihomo_rules);
-        out = lines.join("\n") + "\n";
+    // Конфиг встроенного канала замыкает входящий трафик только на свой WG.
+    // Старые групповые режимы больше не заменяют этот шаблонный хвост.
+    if !out.lines().any(|line| line.trim() == "- MATCH,PROTON-WG") {
+        return Err(String::from("Шаблон запасного: ожидался MATCH,PROTON-WG в rules"));
     }
 
     const PLACEHOLDERS: [&str; 10] = [
@@ -616,6 +596,13 @@ PersistentKeepalive = 25";
         assert_eq!(c.address, "10.2.0.2"); // первый из списка, без /32
         assert_eq!(c.server, "2001:db8::1"); // скобки срезаны
         assert_eq!(c.port, 443);
+    }
+
+    #[test]
+    fn bundled_reserve_template_keeps_its_own_wg_target() {
+        let tpl = include_str!("../defaults/reserve_template.yaml");
+        assert!(tpl.contains("  - MATCH,PROTON-WG"));
+        assert!(!tpl.contains("  - MATCH,DIRECT"));
     }
 
     #[test]

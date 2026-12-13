@@ -280,23 +280,11 @@ fn resolve_args_with_mode(
     let lists_dir = app_dir.join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
 
-    // Этап A (группы маршрутизации): dpi-режим из routing.json. Ошибка чтения
-    // не блокирует старт обхода — честный лог, поведение прежнее (dpi на winws).
-    let dpi_bypass = match crate::routing::load_modes() {
-        Ok(m) => m.dpi_mode == crate::routing::DpiMode::Winws,
-        Err(e) => {
-            if !quiet {
-                let _ = app.emit(
-                    "log",
-                    format!("[ROUTING] routing.json не прочитан, dpi-группа остаётся на обходе: {}", e),
-                );
-            }
-            true
-        }
-    };
-
+    // Настройки hostlist/placeholders принадлежат выбранному DPI-профилю.
+    // channel-exclude по-прежнему добавляется в resolve_args_core_mode только
+    // для защиты адресов самих прокси-узлов, не для выборки сайтов в канал.
     let (final_args, skipped_args) =
-        resolve_args_core_mode(raw_args_template, game_filter, &lists_dir, &bin_dir, dpi_bypass, mode)?;
+        resolve_args_core_mode(raw_args_template, game_filter, &lists_dir, &bin_dir, true, mode)?;
 
     if !quiet {
         for arg in &skipped_args {
