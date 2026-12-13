@@ -170,7 +170,7 @@ fn clean_failed_start(state: &mut DpiRuntime, prepared: Option<Arc<DpiSocksServe
 /// При другом порте новый bind проверяется ДО остановки текущего runtime.
 pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
     let profile = selected_profile()?;
-    start_with_port_and_profile(app, crate::channels::port_for_mode(DPI_CHANNEL_ID), &profile)
+    start_with_port_and_profile(app, crate::channels::port_for_mode(DPI_CHANNEL_ID), &profile, "start")
 }
 
 /// Legacy-команда передаёт уже выбранный профиль, но DPI сохраняет единый owner.
@@ -179,16 +179,16 @@ pub fn start_with_profile(app: &tauri::AppHandle, profile: &str) -> Result<(), S
     if profile.is_empty() {
         return Err("Выбери DPI-профиль в настройках, затем включай канал DPI".into());
     }
-    start_with_port_and_profile(app, crate::channels::port_for_mode(DPI_CHANNEL_ID), profile)
+    start_with_port_and_profile(app, crate::channels::port_for_mode(DPI_CHANNEL_ID), profile, "start")
 }
 
 fn start_with_port(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
     let profile = selected_profile()?;
-    start_with_port_and_profile(app, port, &profile)
+    start_with_port_and_profile(app, port, &profile, "set_port")
 }
 
 fn start_with_port_and_profile(
-    app: &tauri::AppHandle, port: u16, profile: &str,
+    app: &tauri::AppHandle, port: u16, profile: &str, caller: &str,
 ) -> Result<(), String> {
     crate::channels::validate_port(crate::channels::DPI, port)?;
     let mut state = runtime()?;
@@ -198,21 +198,56 @@ fn start_with_port_and_profile(
     state.last_error = None;
     state.bound_port = None;
     state.socks_address = None;
-    let mut prepared = if reuse { None } else {
-        let new_server = DohResolver::new().map(Arc::new)
-            .and_then(|resolver| DpiSocksServer::bind(port, resolver));
-        match new_server {
-            Ok(server) => Some(server),
-            Err(error) => {
-                let scoped_process_live = crate::process::winws_scope() == crate::process::WinwsScope::BoundedDirectPorts
-                    && crate::process::is_winws_for_apps_running();
-                if restore_previous_running_after_bind_error(
-                    &mut state, previous, error.clone(), scoped_process_live,
-                ) {
-                    return Err(error);
-                }
-                return Err(remember_error(&mut state, error));
+    if !reuse {
+        let owns_same_port = state.server.as_ref().is_some_and(|s| s.bound_port() == port)
+            || state.pending_cleanup.iter().any(|s| s.bound_port() == port);
+        if owns_same_port {
+            // Собственный stale/pending listener ОБЯЗАТЕЛЬНО до stop + join до bind:
+            // bind-first на том же порту конфликтовал бы с самим собой (10048).
+            let errors = stop_local_resources(&mut state, false, false);
+            if !errors.is_empty() {
+                return Err(remember_error(&mut state,
+                    format!("прежний DPI listener на то же порт {} не освобождён: {}", port, errors.join("; "))));
             }
+        }
+    }
+    let mut prepared = if reuse { None } else {
+        let resolver = match DohResolver::new().map(Arc::new) {
+            Ok(resolver) => resolver,
+            Err(error) => return Err(remember_error(&mut state, error)),
+        };
+        let mut bind_error = None;
+        let mut new_server = None;
+        for attempt in 0..4 {
+            match DpiSocksServer::bind(port, resolver.clone()) {
+                Ok(server) => { new_server = Some(server); break; }
+                Err(error) => {
+                    let addr_in_use = error.contains("os error 10048");
+                    bind_error = Some(error);
+                    if !addr_in_use || attempt == 3 { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if let Some(server) = new_server {
+            Some(server)
+        } else {
+            let error = bind_error.unwrap_or_else(|| "DPI SOCKS5 bind не выполнен".to_string());
+            let error = if error.contains("os error 10048") {
+                let owner = crate::process_owner::find_tcp_listen_owner(port)
+                    .map(|(pid, name)| format!("owner_pid={} owner_exe={}", pid, name))
+                    .unwrap_or_else(|| "owner не найден в TCP LISTEN-таблице".to_string());
+                format!("{}; caller={} phase=Starting can_reuse={} {}", error, caller, reuse, owner)
+            } else { error };
+            let scoped_process_live = crate::process::winws_scope()
+                == crate::process::WinwsScope::BoundedDirectPorts
+                && crate::process::is_winws_for_apps_running();
+            if restore_previous_running_after_bind_error(
+                &mut state, previous, error.clone(), scoped_process_live,
+            ) {
+                return Err(error);
+            }
+            return Err(remember_error(&mut state, error));
         }
     };
     let resource_errors = stop_local_resources(&mut state, false, reuse);
@@ -437,6 +472,43 @@ mod tests {
         assert_eq!(state.phase, DpiPhase::Disabled);
         assert!(state.bound_port.is_none());
         assert!(state.socks_address.is_none());
+    }
+
+    #[test]
+    fn stopped_listener_releases_socket_for_immediate_port_rebind() {
+        let resolver: Arc<dyn DomainResolver> = Arc::new(TestResolver);
+        let server = DpiSocksServer::start_test(resolver).expect("loopback server");
+        let port = server.bound_port();
+        server.stop().expect("clean stop");
+        let rebound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .expect("accept-loop отпустил единственный listener; Arc ещё жив");
+        drop(rebound);
+
+        let replacement = DpiSocksServer::bind_at(
+            (Ipv4Addr::LOCALHOST, port).into(), Arc::new(TestResolver), false,
+        ).expect("DPI так же биндит освобождённый порт");
+        replacement.stop().expect("prepared listener cleanup");
+        let mut runtime = DpiRuntime { server: Some(server), ..DpiRuntime::default() };
+        assert!(stop_local_resources(&mut runtime, false, false).is_empty());
+        assert!(runtime.server.is_none());
+        crate::dpi_direct::release_source_port_pool().expect("replacement pool released");
+    }
+
+    #[test]
+    fn foreign_listener_occupies_port_until_closed_without_kills() {
+        let foreign = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("foreign loopback fixture");
+        let port = foreign.local_addr().expect("foreign port").port();
+        let conflict = DpiSocksServer::bind_at(
+            (Ipv4Addr::LOCALHOST, port).into(), Arc::new(TestResolver), false,
+        );
+        assert!(conflict.err().is_some_and(|error| error.contains("os error 10048")),
+            "чужой listener должен оставаться AddrInUse, без подмены порта");
+        let (pid, name) = crate::process_owner::find_tcp_listen_owner(port)
+            .expect("PID+exe чужого listener в диагностике");
+        assert_eq!(pid, std::process::id());
+        assert!(!name.is_empty());
+        drop(foreign);
     }
 
     #[test]

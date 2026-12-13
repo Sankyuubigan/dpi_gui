@@ -1,5 +1,6 @@
-//! UDP-часть локального NAT-релея. Один (client_ip, client_port) = одна сессия;
-//! исходный destination берётся из flow-записи capture-диспетчера.
+//! UDP-часть streamdump-релея. Локальный destination из IP_PKTINFO плюс
+//! peer=(remote_ip,client_port) образуют точный оригинальный flow. Вне прокси
+//! подключённый UDP-сокет НИКОГДА не создаётся: send_to сохраняет multi-remote.
 
 use std::collections::HashMap;
 use std::io;
@@ -10,38 +11,176 @@ use std::time::{Duration, Instant};
 
 use crate::app_capture::{CaptureState, FLOW_IDLE_SECS};
 use crate::app_socks::{self, UdpAssociate};
-use crate::dpi_direct;
 
-/// Обёртка не меняет transparent flow identity: исправлены только lease/owner/stop.
+type ClientKey = ([u8; 4], u16);
+
+#[cfg(windows)]
+mod reflected {
+    use super::*;
+    use std::mem::{align_of, size_of};
+    use std::os::windows::io::AsRawSocket;
+    use std::ptr;
+    use std::sync::LazyLock;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Networking::WinSock::{
+        self as wsa, WSAIoctl, LPFN_WSARECVMSG,
+    };
+
+    // Используем фактическую сигнатуру через LPFN ниже, не самодельный alias.
+    static RECVMSG_ADDRESS: LazyLock<Result<usize, String>> = LazyLock::new(|| unsafe {
+        let socket = wsa::socket(wsa::AF_INET as i32, wsa::SOCK_DGRAM as i32, wsa::IPPROTO_UDP as i32);
+        if socket == wsa::INVALID_SOCKET { return Err(io::Error::last_os_error().to_string()); }
+        let guid = GUID {
+            data1: 0xf689d7c8, data2: 0x6f1f, data3: 0x436b,
+            data4: [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
+        };
+        let mut function = 0usize;
+        let mut bytes = 0u32;
+        let rc = WSAIoctl(
+            socket, wsa::SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&guid as *const GUID).cast(), size_of::<GUID>() as u32,
+            (&mut function as *mut usize).cast(), size_of::<usize>() as u32,
+            &mut bytes, ptr::null_mut(), None,
+        );
+        wsa::closesocket(socket);
+        if rc == wsa::SOCKET_ERROR {
+            return Err(format!("WSARecvMsg extension: {}", io::Error::last_os_error()));
+        }
+        if bytes as usize != size_of::<usize>() || function == 0 {
+            return Err(format!("WSARecvMsg: неверный указатель ({} байт)", bytes));
+        }
+        Ok(function)
+    });
+
+    /// Подготовить reflected listener. Без pktinfo маршрутизация запрещена,
+    /// потому что угадывание (client_ip,cp) смешивает чужие UDP-флоу.
+    pub fn prepare(socket: &UdpSocket) -> io::Result<()> {
+        let raw = socket.as_raw_socket() as wsa::SOCKET;
+        unsafe {
+            let enabled = 1u32;
+            if wsa::setsockopt(
+                raw, wsa::IPPROTO_IP, wsa::IP_PKTINFO,
+                (&enabled as *const u32).cast(), size_of::<u32>() as i32,
+            ) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let disabled = 0u32;
+            let mut returned = 0u32;
+            if WSAIoctl(
+                raw, 0x9800_000C, // SIO_UDP_CONNRESET
+                (&disabled as *const u32).cast(), size_of::<u32>() as u32,
+                ptr::null_mut(), 0, &mut returned, ptr::null_mut(), None,
+            ) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[repr(align(8))]
+    struct Aligned([u8; 256]);
+
+    /// Возвращает payload, peer=(remote_ip,client_port), local destination.
+    pub fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddrV4Ref, Ipv4Addr)> {
+        let address = RECVMSG_ADDRESS.as_ref().map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e.clone()))?;
+        let recvmsg: LPFN_WSARECVMSG = Some(unsafe { std::mem::transmute(*address) });
+        let recvmsg = recvmsg.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "WSARecvMsg недоступен"))?;
+        let mut source: wsa::SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+        let mut data = wsa::WSABUF { len: buf.len() as u32, buf: buf.as_mut_ptr() };
+        let mut control = Aligned([0; 256]);
+        let mut message = wsa::WSAMSG {
+            name: (&mut source as *mut wsa::SOCKADDR_STORAGE).cast(),
+            namelen: size_of::<wsa::SOCKADDR_STORAGE>() as i32,
+            lpBuffers: &mut data,
+            dwBufferCount: 1,
+            Control: wsa::WSABUF { len: control.0.len() as u32, buf: control.0.as_mut_ptr() },
+            dwFlags: 0,
+        };
+        let mut received = 0u32;
+        if unsafe { recvmsg(
+            socket.as_raw_socket() as wsa::SOCKET, &mut message, &mut received,
+            ptr::null_mut(), None,
+        ) } == wsa::SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        if message.namelen < size_of::<wsa::SOCKADDR_IN>() as i32
+            || source.ss_family != wsa::AF_INET {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP reflected peer не IPv4"));
+        }
+        let source = unsafe { &*((&source as *const wsa::SOCKADDR_STORAGE).cast::<wsa::SOCKADDR_IN>()) };
+        let peer = SocketAddrV4Ref {
+            ip: Ipv4Addr::from(u32::from_be(unsafe { source.sin_addr.S_un.S_addr })),
+            port: u16::from_be(source.sin_port),
+        };
+        let mut destination = None;
+        let header_len = size_of::<wsa::CMSGHDR>();
+        let data_offset = align_up(header_len, align_of::<usize>());
+        let end = message.Control.len as usize;
+        let mut offset = 0usize;
+        while offset + header_len <= end {
+            let header = unsafe { ptr::read_unaligned(control.0.as_ptr().add(offset).cast::<wsa::CMSGHDR>()) };
+            if header.cmsg_len < header_len || offset + header.cmsg_len > end { break; }
+            if header.cmsg_level == wsa::IPPROTO_IP
+                && header.cmsg_type == wsa::IP_PKTINFO
+                && data_offset + size_of::<wsa::IN_PKTINFO>() <= header.cmsg_len {
+                let info = unsafe { ptr::read_unaligned(
+                    control.0.as_ptr().add(offset + data_offset).cast::<wsa::IN_PKTINFO>(),
+                ) };
+                destination = Some(Ipv4Addr::from(u32::from_be(unsafe { info.ipi_addr.S_un.S_addr })));
+            }
+            let next = offset + align_up(header.cmsg_len, align_of::<wsa::CMSGHDR>());
+            if next <= offset { break; }
+            offset = next;
+        }
+        let destination = destination.ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidData, "IP_PKTINFO отсутствует: client_ip не угадывается",
+        ))?;
+        Ok((received as usize, peer, destination))
+    }
+
+    fn align_up(value: usize, alignment: usize) -> usize {
+        (value + alignment - 1) & !(alignment - 1)
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct SocketAddrV4Ref { pub ip: Ipv4Addr, pub port: u16 }
+}
+
+#[cfg(not(windows))]
+mod reflected {
+    use super::*;
+    pub struct SocketAddrV4Ref { pub ip: Ipv4Addr, pub port: u16 }
+    pub fn prepare(_: &UdpSocket) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "перехват доступен только на Windows"))
+    }
+    pub fn recv(_: &UdpSocket, _: &mut [u8]) -> io::Result<(usize, SocketAddrV4Ref, Ipv4Addr)> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "перехват доступен только на Windows"))
+    }
+}
+
 enum Outbound {
-    Direct(dpi_direct::DpiUdpSocket),
+    Direct(crate::dpi_direct::DpiUdpSocket),
     Socks(UdpAssociate),
 }
 
 impl Outbound {
-    fn open(client: SocketAddr, state: &CaptureState) -> Result<Self, String> {
-        let flow = state.find_udp_by_client_port(client.port()).ok_or_else(|| {
-            format!("UDP {}: нет исходного destination — пакет не отправлен", client)
-        })?;
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(flow.remote_ip)), flow.remote_port);
-        if flow.channel == crate::channels::DPI {
-            let socket = dpi_direct::bind_udp()?;
-            // Не посылаем нулевую датаграмму ради connect: первым наружу уйдёт
-            // только реальный payload программы. connect ограничивает peer reader-а.
-            socket.connect(target)
-                .map_err(|e| format!("DPI UDP connect {}: {}", target, e))?;
-            return Ok(Self::Direct(socket));
+    fn open(channel: &str) -> Result<Self, String> {
+        if channel == crate::channels::DPI {
+            // bind_udp() сам отключает SIO_UDP_CONNRESET и держит source-port lease.
+            Ok(Self::Direct(crate::dpi_direct::bind_udp()?))
+        } else {
+            let port = crate::proxy_core::port_for_channel_id(channel);
+            Ok(Self::Socks(UdpAssociate::open_with_port(
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), port,
+            )?))
         }
-        let port = crate::proxy_core::port_for_channel_id(&flow.channel);
-        Ok(Self::Socks(UdpAssociate::open_with_port(client, port)?))
     }
 
     fn send(&self, payload: &[u8], target: SocketAddr) -> Result<(), String> {
         match self {
             Self::Direct(socket) => {
-                socket.connect(target).map_err(|e| format!("DPI UDP {}: {}", target, e))?;
-                let sent = socket.send(payload)
-                    .map_err(|e| format!("DPI UDP {}: {}", target, e))?;
+                let sent = socket.send_to(payload, target)
+                    .map_err(|e| format!("DPI UDP send_to: {}", e))?;
                 if sent != payload.len() {
                     return Err(format!("DPI UDP отправлено {} из {} байт", sent, payload.len()));
                 }
@@ -58,17 +197,18 @@ impl Outbound {
         }
     }
 
-    fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
         match self {
-            Self::Direct(socket) => socket.recv(buf).map(|n| Some(buf[..n].to_vec())),
+            Self::Direct(socket) => socket.recv_from(buf)
+                .map(|(n, from)| Some((buf[..n].to_vec(), from))),
             Self::Socks(associate) => associate.recv_payload(buf),
         }
     }
-
 }
 
 struct UdpSession {
-    client: SocketAddr,
+    client: ClientKey,
+    channel: String,
     outbound: Option<Outbound>,
     stop: Arc<AtomicBool>,
     last_seen: Arc<Mutex<Instant>>,
@@ -77,112 +217,138 @@ struct UdpSession {
 
 impl UdpSession {
     fn open(
-        client: SocketAddr,
-        listener: &UdpSocket,
-        state: Arc<CaptureState>,
+        client: ClientKey, flow: &crate::app_capture::RelayFlow,
+        listener: &UdpSocket, state: Arc<CaptureState>,
     ) -> Result<Self, String> {
-        let outbound = Outbound::open(client, &state)?;
-        let reader_socket = outbound.try_clone()
-            .map_err(|e| format!("UDP clone: {}", e))?;
+        let channel = flow.channel.clone();
+        // Последующий target НЕ выбирает канал — сессия привязана к первому flow.
+        let outbound = Outbound::open(&channel)?;
+        let reader_socket = outbound.try_clone().map_err(|e| format!("UDP clone: {}", e))?;
         let sender = listener.try_clone().map_err(|e| format!("UDP relay clone: {}", e))?;
         let stop = Arc::new(AtomicBool::new(false));
         let last_seen = Arc::new(Mutex::new(Instant::now()));
         let reader_stop = Arc::clone(&stop);
         let reader_seen = Arc::clone(&last_seen);
+        let reader_state = Arc::clone(&state);
+        let reader_channel = channel.clone();
         let reader = std::thread::Builder::new()
             .name("dpi-app-udp-read".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 65535];
                 while !reader_stop.load(Ordering::Relaxed) {
                     match reader_socket.recv(&mut buf) {
-                        Ok(Some(payload)) if !payload.is_empty() => {
-                            if let Err(e) = sender.send_to(&payload, client) {
-                                log::warn!("[AppRouting] UDP ответ клиенту {}: {}", client, e);
+                        Ok(Some((payload, actual_from))) if !payload.is_empty() => {
+                            let IpAddr::V4(actual_ip) = actual_from.ip() else { continue; };
+                            if reader_state.find_exact_flow(
+                                17, client.0, client.1, actual_ip.octets(),
+                            ).is_none() {
+                                reader_state.bump_stat(|s| s.relay_unknown = s.relay_unknown.saturating_add(1));
+                                continue;
                             }
-                            if let Ok(mut seen) = reader_seen.lock() {
-                                *seen = Instant::now();
+                            reader_state.remember_udp_reply(
+                                client.0, client.1, actual_from, reader_channel.clone(),
+                            );
+                            reader_state.bump_stat(|s| s.relay_reply_udp = s.relay_reply_udp.saturating_add(1));
+                            // Реальный remote_ip открывает exact restore; relay-порт и local-port
+                            // берём из listener, а из captured flow — исходный remote_port.
+                            let reply_via = SocketAddr::new(actual_from.ip(), client.1);
+                            if let Err(e) = sender.send_to(&payload, reply_via) {
+                                if reader_stop.load(Ordering::Relaxed) { break; }
+                                log::debug!("[AppRouting] UDP ответ клиенту: {}", e);
                             }
+                            if let Ok(mut seen) = reader_seen.lock() { *seen = Instant::now(); }
                         }
                         Ok(_) => {}
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
                         Err(e) => {
-                            log::warn!("[AppRouting] UDP upstream recv {}: {}", client, e);
+                            if !reader_stop.load(Ordering::Relaxed) {
+                                log::debug!("[AppRouting] UDP upstream recv: {}", e);
+                            }
                             break;
                         }
                     }
                 }
             })
             .map_err(|e| format!("UDP reader thread: {}", e))?;
-        Ok(Self { client, outbound: Some(outbound), stop, last_seen, reader: Some(reader) })
+        Ok(Self { client, channel, outbound: Some(outbound), stop, last_seen, reader: Some(reader) })
     }
 
-    fn send_current(&self, state: &CaptureState, payload: &[u8]) -> Result<(), String> {
-        let flow = state.find_udp_by_client_port(self.client.port())
-            .ok_or_else(|| format!("UDP-flow истёк для {}", self.client))?;
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(flow.remote_ip)), flow.remote_port);
-        let outbound = self.outbound.as_ref().ok_or_else(|| "UDP-сессия уже закрыта".to_string())?;
-        outbound.send(payload, target)?;
-        if let Ok(mut seen) = self.last_seen.lock() {
-            *seen = Instant::now();
+    fn send_current(
+        &self, local_ip: [u8; 4], peer: reflected::SocketAddrV4Ref,
+        state: &CaptureState, payload: &[u8],
+    ) -> Result<(), String> {
+        if local_ip != self.client.0 || peer.port != self.client.1 {
+            return Err("UDP session: точный ключ клиента не совпал".into());
         }
+        let flow = state.find_exact_flow(17, local_ip, peer.port, peer.ip.octets())
+            .ok_or_else(|| "UDP-flow истёк: destination не угадывается".to_string())?;
+        if flow.channel != self.channel {
+            return Err("UDP session: destination требует другой канал".into());
+        }
+        let target = SocketAddr::new(IpAddr::V4(peer.ip), flow.remote_port);
+        self.outbound.as_ref().ok_or_else(|| "UDP-сессия уже закрыта".to_string())?
+            .send(payload, target)?;
+        if let Ok(mut seen) = self.last_seen.lock() { *seen = Instant::now(); }
         Ok(())
     }
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.outbound.take(); // закрыть control/leases до ожидания reader
         if let Some(reader) = self.reader.take() {
-            if reader.join().is_err() {
-                log::warn!("[AppRouting] UDP reader завершился с паникой");
-            }
+            if reader.join().is_err() { log::warn!("[AppRouting] UDP reader завершился с паникой"); }
         }
-        // reader уже завершён и отпустил клон; Drop последнего owner
-        // сам вернёт lease в pool того же generation.
-        self.outbound.take();
     }
 }
 
 pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
-    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, state.relay_port));
+    let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
     let listener = UdpSocket::bind(bind).map_err(|e| format!("UDP-релей {}: {}", bind, e))?;
+    reflected::prepare(&listener).map_err(|e| format!("UDP IP_PKTINFO/CONNRESET: {}", e))?;
     listener.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| format!("UDP-релей timeout: {}", e))?;
-    log::info!("[AppRouting] UDP-релей слушает {}", bind);
-    let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+    log::info!("[AppRouting] UDP streamdump-релей слушает {}", bind);
+    let mut sessions: HashMap<ClientKey, UdpSession> = HashMap::new();
     let mut buf = vec![0u8; 65535];
     while !state.stop.load(Ordering::Relaxed) {
-        match listener.recv_from(&mut buf) {
-            Ok((n, peer)) => {
-                if !sessions.contains_key(&peer) {
-                    match UdpSession::open(peer, &listener, Arc::clone(&state)) {
-                        Ok(session) => { sessions.insert(peer, session); }
+        match reflected::recv(&listener, &mut buf) {
+            Ok((n, peer, local_ip)) if n > 0 => {
+                let key = (local_ip.octets(), peer.port);
+                let Some(flow) = state.find_exact_flow(17, key.0, key.1, peer.ip.octets()) else {
+                    state.bump_stat(|s| s.relay_unknown = s.relay_unknown.saturating_add(1));
+                    continue;
+                };
+                if !sessions.contains_key(&key) {
+                    match UdpSession::open(key, &flow, &listener, Arc::clone(&state)) {
+                        Ok(session) => { sessions.insert(key, session); }
                         Err(e) => {
-                            log::warn!("[AppRouting] {}", e);
+                            log::debug!("[AppRouting] UDP session: {}", e);
                             state.bump_stat(|s| s.errors += 1);
                             continue;
                         }
                     }
                 }
-                if let Some(session) = sessions.get(&peer) {
-                    if let Err(e) = session.send_current(&state, &buf[..n]) {
-                        log::warn!("[AppRouting] UDP {}: {}", peer, e);
+                if let Some(session) = sessions.get(&key) {
+                    if let Err(e) = session.send_current(key.0, peer, &state, &buf[..n]) {
+                        log::debug!("[AppRouting] UDP exact send: {}", e);
                         state.bump_stat(|s| s.errors += 1);
                     }
                 }
             }
+            Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
             Err(e) => {
                 log::warn!("[AppRouting] UDP accept: {}", e);
                 state.bump_stat(|s| s.errors += 1);
             }
         }
-        let expired: Vec<SocketAddr> = sessions.iter().filter_map(|(peer, session)| {
+        let expired: Vec<ClientKey> = sessions.iter().filter_map(|(key, session)| {
             let idle = session.last_seen.lock().map(|t| t.elapsed() > Duration::from_secs(FLOW_IDLE_SECS))
                 .unwrap_or(true);
-            idle.then_some(*peer)
+            idle.then_some(*key)
         }).collect();
-        for peer in expired {
-            if let Some(mut session) = sessions.remove(&peer) { session.stop(); }
+        for key in expired {
+            if let Some(mut session) = sessions.remove(&key) { session.stop(); }
         }
     }
     for (_, mut session) in sessions { session.stop(); }
@@ -197,44 +363,69 @@ mod tests {
     fn udp_and_tcp_relays_can_share_a_port() {
         let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP");
         let port = tcp.local_addr().expect("адрес").port();
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("UDP с тем же номером");
+        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("UDP с тем же номером");
         assert_eq!(udp.local_addr().expect("адрес").port(), port);
     }
 
-    #[test]
-    fn direct_udp_echo_preserves_payload_and_destination() {
-        let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("echo");
-        let target = echo.local_addr().expect("target");
-        let sender = std::thread::spawn(move || {
-            let mut buf = [0u8; 128];
-            let (n, from) = echo.recv_from(&mut buf).expect("echo request");
-            echo.send_to(&buf[..n], from).expect("echo reply");
-        });
-        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client");
-        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
-        client.send_to(b"synthetic-udp", target).expect("request");
-        let mut buf = [0u8; 128];
-        let (n, from) = client.recv_from(&mut buf).expect("response");
-        assert_eq!(&buf[..n], b"synthetic-udp");
-        assert_eq!(from, target);
-        sender.join().expect("echo завершён");
+    fn ipv4_octets(addr: SocketAddr) -> [u8; 4] {
+        match addr.ip() {
+            IpAddr::V4(ip) => ip.octets(),
+            IpAddr::V6(_) => panic!("тестовый destination не IPv4"),
+        }
     }
 
     #[test]
-    fn direct_recv_returns_payload_not_byte_count() {
-        dpi_direct::ensure_source_port_pool().expect("bounded source pool");
-        let direct = dpi_direct::bind_udp().expect("DPI UDP");
-        let target = direct.local_addr().expect("reserved address");
-        let outbound = Outbound::Direct(direct);
-        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
-        sender.send_to(b"discord-voice", (Ipv4Addr::LOCALHOST, target.port())).expect("request");
-        let mut buf = [0; 128];
-        let payload = outbound.recv(&mut buf).expect("receive")
-            .expect("received datagram");
-        assert_eq!(payload, b"discord-voice");
-        assert_ne!(payload.len(), buf.len());
+    fn multi_remote_dpi_session_forwards_both_destinations() {
+        crate::dpi_direct::ensure_source_port_pool().expect("bounded source pool");
+        let state = CaptureState::new_with_port(u16::MAX - 7);
+        let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("first echo");
+        let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("second echo");
+        let destination1 = first.local_addr().expect("target1");
+        let destination2 = second.local_addr().expect("target2");
+        let client_port = 53555;
+        state.remember_flow_ch(
+            (17, [192, 168, 1, 5], client_port, ipv4_octets(destination1), destination1.port()),
+            state.relay_port, (destination1.ip(), destination1.port()), crate::channels::DPI.into(),
+        );
+        let outbound = Outbound::Direct(crate::dpi_direct::bind_udp().expect("DPI UDP"));
+        for (payload, destination, socket) in [
+            (&b"stun"[..], destination1, &first),
+            (&b"voice"[..], destination2, &second),
+        ] {
+            state.remember_udp_reply(
+                [192, 168, 1, 5], client_port, destination, crate::channels::DPI.into(),
+            );
+            outbound.send(payload, destination).expect("destination send");
+            let mut buf = [0u8; 128];
+            let (n, from) = socket.recv_from(&mut buf).expect("echo request");
+            assert_eq!(&buf[..n], payload);
+            socket.send_to(payload, from).expect("echo reply");
+            let (received, actual) = outbound.recv(&mut buf).expect("receive").expect("payload");
+            assert_eq!(received, payload);
+            assert_eq!(actual, destination);
+            assert!(state.find_exact_flow(
+                17, [192, 168, 1, 5], client_port, ipv4_octets(destination),
+            ).is_some());
+        }
         drop(outbound);
-        dpi_direct::release_source_port_pool().expect("lease released");
+        crate::dpi_direct::release_source_port_pool().expect("lease released");
+    }
+
+    #[test]
+    fn pktinfo_returns_exact_local_destination_and_peer() {
+        let listener = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("listener");
+        reflected::prepare(&listener).expect("IP_PKTINFO");
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listener.local_addr().expect("addr").port());
+        for payload in [&b"first"[..], &b"second"[..]] {
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client");
+            client.send_to(payload, target).expect("datagram");
+            let mut buf = [0u8; 128];
+            let (n, peer, local) = reflected::recv(&listener, &mut buf).expect("reflected packet");
+            assert_eq!(&buf[..n], payload);
+            assert_eq!(local, Ipv4Addr::LOCALHOST);
+            assert_eq!(peer.port, client.local_addr().expect("client addr").port());
+            assert_eq!(peer.ip, Ipv4Addr::LOCALHOST);
+        }
     }
 
     #[test]

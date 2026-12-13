@@ -679,38 +679,12 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
 
   return (
     <div className="flex flex-col gap-4">
-      {/* ШАПКА: общий статус ядра, PAC «для браузеров», релей, тест, починка. */}
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+      {/* Тонкий статус: Pac находится ниже списка каналов, тест здесь не нужен. */}
+      <div className="bg-white px-4 py-2.5 rounded-xl border border-gray-100">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
             <Globe size={18} className="text-sky-500" />
             <h3 className="font-bold text-gray-800">Интернет-каналы</h3>
-            <span className="px-2 py-0.5 rounded text-xs font-bold bg-gray-100 text-gray-500">
-              набор типов фиксирован · можно несколько одновременно
-            </span>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-sm text-gray-600">Браузеры (PAC):</span>
-            <select
-              value={chState?.pac_channel || ""}
-              onChange={(e) => selectPac(e.target.value)}
-              title="Браузеры без расширения получают выбранный живой канал через proxy.pac, без фильтрации по доменам. Это не VPN: остальные программы выбираются правилами перехвата."
-              className="border rounded-md px-2 py-1 bg-white text-gray-800 text-sm"
-            >
-              <option value="">выключен</option>
-              {cards.filter((c) => c.supports_pac).map((c) => (
-                <option key={c.id} value={c.id}>{c.title}</option>
-              ))}
-            </select>
-            <button
-              onClick={runChannelTest}
-              disabled={testRunning}
-              title="Каждый канал поднимается живьём и проверяется реальными HTTP-пробами"
-              className="flex items-center gap-2 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 text-white px-4 py-2 rounded-md font-bold text-sm transition-colors"
-            >
-              {testRunning ? <Loader2 size={14} className="animate-spin" /> : <FlaskConical size={14} />}
-              Тест каналов
-            </button>
           </div>
         </div>
 
@@ -746,20 +720,9 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
           )}
         </div>
 
-        {/* Перехват per-channel: чекбокс у карточки канала; здесь только сводка. */}
-        <div className="mt-2 text-sm flex items-center gap-2 flex-wrap">
-          <span className="text-gray-600">Перехват программ:</span>
-          {(() => {
-            const act = (relay?.channels ?? []).filter((x: any) => x.running);
-            return act.length > 0 ? (
-              <span className="text-green-700 font-semibold">
-                ● активен у {act.length} канал(ов) · редирект {relay.redirected} · ошибок {relay.errors}
-              </span>
-            ) : (
-              <span className="text-gray-500">○ у включённых каналов выключен (чекбокс в карточке канала)</span>
-            );
-          })()}
-          {relay?.running && (
+        {/* Перехват per-channel: чекбокс у карточки канала; здесь только кнопка остановки релеев. */}
+        {relay?.running && (
+          <div className="mt-2 text-sm flex items-center gap-2 flex-wrap">
             <button
               onClick={stopRelay}
               disabled={relayBusy}
@@ -767,8 +730,8 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
             >
               Выключить все релеи
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {chState?.pac_channel && (
           <p className="mt-1 text-xs text-gray-500">
@@ -834,13 +797,13 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
         </div>
       ) : (
         <div className="flex gap-4 items-start">
-          {/* СЛЕВА: список-индикаторы. Зелёная точка = канал включён и жив, жёлтая = процесс мёртв, серая = выключен. */}
+          {/* СЛЕВА: зелёная = канал жив, жёлтая = процесс мёртв, красная = выключен. */}
           <div className="w-64 shrink-0 flex flex-col gap-1.5">
             {cards.map((c) => {
               const p = cardCtx(c);
               const sel = selectedCard?.id === c.id;
               const tr = testCache.results[testKeyFor(c.id)];
-              const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-gray-300";
+              const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-red-500";
               return (
                 <button
                   key={c.id}
@@ -896,6 +859,41 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
           </div>
         </div>
       )}
+
+      <div className="bg-white px-4 py-3 rounded-xl border border-gray-100">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-sm text-gray-600">Браузеры (PAC):</span>
+          <select
+            value={chState?.pac_channel || ""}
+            onChange={(e) => selectPac(e.target.value)}
+            title="Браузеры без расширения получают выбранный живой канал через proxy.pac, без фильтрации по доменам. Это не VPN: остальные программы выбираются правилами перехвата."
+            className="border rounded-md px-2 py-1 bg-white text-gray-800 text-sm"
+          >
+            <option value="">выключен</option>
+            {cards.filter((c) => c.supports_pac).map((c) => (
+              <option key={c.id} value={c.id}>{c.title}</option>
+            ))}
+          </select>
+        </div>
+        <p className="mt-1 text-xs text-gray-500">
+          PAC влияет только на браузеры и не включает канал сам. Это не VPN и не гарантия UDP/геоблока.
+          {chState?.pac_channel
+            ? ` Пока канал «${titleFor(chState.pac_channel)}» не включён, браузеры через PAC не пойдут.`
+            : ""}
+        </p>
+      </div>
+
+      <div className="flex justify-end">
+        <button
+          onClick={runChannelTest}
+          disabled={testRunning}
+          title="Каждый канал поднимается живьём и проверяется реальными HTTP-пробами"
+          className="flex items-center gap-2 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 text-white px-4 py-2 rounded-md font-bold text-sm transition-colors"
+        >
+          {testRunning ? <Loader2 size={14} className="animate-spin" /> : <FlaskConical size={14} />}
+          Тест каналов
+        </button>
+      </div>
     </div>
   );
 }

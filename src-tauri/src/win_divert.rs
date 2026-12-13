@@ -121,6 +121,20 @@ impl WinDivertAddress {
     pub fn is_ipv6(&self) -> bool {
         self.bitfields & (1 << 20) != 0
     }
+    /// Streamdump redirect локальному релею и обратно приходит как входящий
+    /// пакет: иначе Windows отбросит отражённый SYN/UDP. Checksum-флаги важны
+    /// после hardware offload, который мог оставить нулевую сумму в пакете.
+    pub fn mark_streamdump_inbound(&mut self, protocol: u8) {
+        self.bitfields &= !(1 << 17);
+        self.bitfields &= !((1 << 21) | (1 << 22) | (1 << 23));
+        self.bitfields |= 1 << 21;
+        self.bitfields |= match protocol {
+            6 => 1 << 22,
+            17 => 1 << 23,
+            _ => 0,
+        };
+    }
+
     /// Impostor (бит 19): пакет был заинжекчен через WinDivertSend другим
     /// хендлом/процессом (наша инжекция RST видна снифферу с этим битом).
     pub fn is_impostor(&self) -> bool {
@@ -600,6 +614,24 @@ mod tests {
         // Impostor: пакет, заинжекченный чужим WinDivertSend (наш RST).
         a.bitfields |= 1 << 19;
         assert!(a.is_impostor());
+    }
+
+    #[test]
+    fn streamdump_inbound_clears_outbound_and_requests_protocol_checksum() {
+        for (protocol, checksum_bit) in [(6u8, 1 << 22), (17u8, 1 << 23)] {
+            let mut a = WinDivertAddress {
+                timestamp: 1,
+                bitfields: (1 << 16) | (1 << 17) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 19),
+                reserved2: 0,
+                union_data: [0u8; 64],
+            };
+            a.mark_streamdump_inbound(protocol);
+            assert!(!a.is_outbound());
+            assert_eq!(a.bitfields & (1 << 21), 1 << 21);
+            assert_eq!(a.bitfields & checksum_bit, checksum_bit);
+            assert_eq!(a.bitfields & (if protocol == 6 { 1 << 23 } else { 1 << 22 }), 0);
+            assert_eq!(a.bitfields & (1 << 19), 1 << 19, "прочие биты не меняются");
+        }
     }
 
     #[test]

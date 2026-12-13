@@ -623,11 +623,37 @@ fn channel_set_intercept(id: String, on: bool) -> Result<serde_json::Value, Stri
     channels::set_intercept(&id, on)
 }
 
+/// Один GUI — один владелец PAC/DPI портов. Mutex остаётся открытым до выхода
+/// процесса; второй экземпляр не поднимает пустой DpiRuntime и не занимает 7896/7903.
+#[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = std::ffi::OsStr::new(r"Local\DPI_GUI_SingleInstance")
+        .encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle == 0 {
+        log::error!("[Старт] single-instance mutex не создан: {}", std::io::Error::last_os_error());
+        return false;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle); }
+        log::warn!("[Старт] второй экземпляр DPI_GUI отклонён: приложение уже запущено");
+        return false;
+    }
+    // Не CloseHandle и не Drop: Windows освободит именованный mutex при смерти
+    // процесса (включая аварийное завершение), а не при потере переменной в main.
+    std::mem::forget(handle);
+    true
+}
+
 fn main() {
     // Единый конвейер логов (08.11.26): краш-лог с первой миллисекунды,
     // до старта Tauri. SSOT подключения — docs/README.md плагина logs.
     plugin_log_collector::early_init("dpi_gui.log");
     plugin_log_collector::early_log("INFO", "запуск DPI_GUI…");
+    if !acquire_single_instance() { return; }
     // Лог уровня INFO (плагин ставит DEBUG): DEBUG-шум tao («NewEvents emitted…»
     // на каждый redraw) захламлял вкладку «Логи». Наши строки — INFO и выше.
     log::set_max_level(log::LevelFilter::Info);

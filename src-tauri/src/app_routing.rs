@@ -8,8 +8,31 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, RwLock};
 
 const FILE_NAME: &str = "app_routes.json";
+
+// Чтение с диска остаётся в load(); packet path берёт только snapshot Arc.
+// Мутации сначала пишут файл атомарно, затем ПОЛНОСТЬЮ инвалидируют snapshot.
+static ROUTE_CACHE: LazyLock<RwLock<Option<Arc<AppRouteConfig>>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+fn cached_config() -> Result<Arc<AppRouteConfig>, String> {
+    if let Ok(cache) = ROUTE_CACHE.read() {
+        if let Some(config) = cache.as_ref() { return Ok(Arc::clone(config)); }
+    }
+    // Загрузка выполняется под write-lock: параллельные candidate-flows не
+    // начинают шторм одинаковых disk reads и не получают устаревшую конфигурацию.
+    let mut cache = ROUTE_CACHE.write().map_err(|_| "кэш app_routes повреждён".to_string())?;
+    if let Some(config) = cache.as_ref() { return Ok(Arc::clone(config)); }
+    let config = Arc::new(load()?);
+    *cache = Some(Arc::clone(&config));
+    Ok(config)
+}
+
+fn invalidate_cache() {
+    if let Ok(mut cache) = ROUTE_CACHE.write() { *cache = None; }
+}
 
 /// Куда направлять трафик совпавшего процесса (Путь А).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +76,12 @@ pub struct AppRouteConfig {
 /// НЕ используем `canonicalize()` при чтении: он добавляет `\\?\` и требует,
 /// чтобы файл существовал (удалённый exe уронил бы весь конфиг).
 pub fn normalize_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('/', "\\");
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let mut s = unquoted.replace('/', "\\");
     if s.starts_with("\\\\?\\") {
         s = s[4..].to_string();
     }
@@ -150,6 +178,7 @@ pub fn save(config: &AppRouteConfig) -> Result<(), String> {
     std::fs::write(&tmp, text).map_err(|e| format!("запись {} не удалась: {}", tmp.display(), e))?;
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("переименование {} не удалось: {}", tmp.display(), e))?;
+    invalidate_cache();
     Ok(())
 }
 
@@ -215,7 +244,7 @@ pub fn set_enabled(index: usize, enabled: bool) -> Result<AppRouteConfig, String
 /// Сопоставление пути exe с правилом. Самый длинный префикс каталога побеждает,
 /// при равной длине — первый по порядку. Возвращает копию правила и индекс.
 pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
-    let config = match load() {
+    let config = match cached_config() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[AppRouting] match_route: конфиг не прочитан: {}", e);
@@ -231,7 +260,7 @@ pub fn match_route(exe_path: &str) -> Option<(usize, AppRoute)> {
     // иначе процесс ушёл бы в мёртвый порт. Движок выключен — фильтр не
     // нужен: релей сам не трогает пакеты (проверка в app_capture_loop).
     let live_ids = crate::proxy_core::live_instance_ids();
-    let dpi_active = crate::process::is_winws_for_apps_running();
+    let dpi_active = crate::process::winws_for_apps_scope_active();
     let mut best: Option<(usize, AppRoute, usize)> = None;
     for (i, route) in config.rules.iter().enumerate() {
         if !route.enabled {
@@ -305,6 +334,10 @@ mod tests {
     fn normalize_strips_extended_prefix_and_case() {
         assert_eq!(normalize_path("\\\\?\\C:\\Users\\User\\App/./Data\\..\\Bin\\Test.exe"), "c:\\users\\user\\app\\bin\\test.exe");
         assert_eq!(normalize_path("C:/Games/Foo/Bar.exe"), "c:\\games\\foo\\bar.exe");
+        assert_eq!(normalize_path(r#""C:\Games\Vesktop.exe""#), normalize_path(r"C:\Games\Vesktop.exe"));
+        assert_eq!(normalize_path(r#""\\?\C:\Games\Vesktop.exe""#), normalize_path(r"C:\Games\Vesktop.exe"));
+        assert_ne!(normalize_path(r#""C:\Games\Vesktop.exe"#), normalize_path(r"C:\Games\Vesktop.exe"));
+        assert_ne!(normalize_path(r#"""C:\Games\Vesktop.exe""#), normalize_path(r"C:\Games\Vesktop.exe"));
     }
 
     #[test]
@@ -321,6 +354,8 @@ mod tests {
         assert_eq!(norm, "c:\\games\\vesktop.exe");
         let rv = normalize_path(&config.rules[0].value);
         assert_eq!(norm, rv);
+        let quoted = rt(RouteKind::Exe, r#""C:\Games\Vesktop.exe""#);
+        assert_eq!(norm, normalize_path(&quoted.value));
     }
 
     #[test]

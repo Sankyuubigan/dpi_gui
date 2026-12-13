@@ -210,3 +210,30 @@ test("группового роутера нет, а PAC и перехват п�
   assert.ok(!fs.existsSync(path.join(__dirname, "../src-tauri/src/routing.rs")));
   assert.ok(!fs.existsSync(path.join(__dirname, "../src-tauri/defaults/geo-list.txt")));
 });
+
+test("legacy платный профиль без type не выпадает из селектора", () => {
+  const panels = readSource("src/components/channels/Panels.tsx");
+  assert.ok(panels.includes('e.type === "yaml"'), "явный yaml остаётся");
+  assert.ok(panels.includes('!e.file.startsWith("__")'), "встроенные __id__ не считаются платными");
+  assert.ok(panels.includes("ya?ml$/i.test(e.file)") && panels.includes("!e.file.startsWith"), "legacy .yaml/.yml без type распознаётся по имени файла");
+  const proxy = readSource("src-tauri/src/proxy_core.rs");
+  assert.ok(proxy.includes('p["type"] = json!("yaml")'), "бэкенд дописывает type legacy-записям");
+});
+
+test("Каналы имеют тонкий статус, нижний PAC и красный выключенный индикатор", () => {
+  const source_ = readSource("src/components/ChannelTab.tsx");
+  assert.match(source_, /bg-white px-4 py-2\.5 rounded-xl border border-gray-100/);
+  assert.ok(!source_.includes("bg-white p-6 rounded-xl shadow-sm border border-gray-100\">\n        <div"), "крупная старая плашка не должна возвращаться");
+  assert.ok(source_.includes(': "bg-red-500"'), "off-dot красный");
+  assert.ok(!source_.includes(': "bg-gray-300"'), "off-dot больше не серый");
+  assert.ok(source_.includes('const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500"'), "dead/live индикаторы не меняются");
+  const detailAt = source_.indexOf("{selectedCard && <ChannelCard");
+  const detailClose = source_.indexOf("      )}", detailAt);
+  const pacBlockAt = source_.indexOf("Браузеры (PAC):", detailClose);
+  const selectAt = source_.indexOf("onChange={(e) => selectPac(e.target.value)}", detailClose);
+  assert.ok(detailAt >= 0 && detailClose > detailAt);
+  assert.ok(pacBlockAt > detailClose && selectAt > detailClose, "PAC должен быть ниже master-detail всегда, включая пустой список каналов");
+  const nextSelect = source_.indexOf("onChange={(e) => selectPac(e.target.value)}", selectAt + 40);
+  assert.equal(nextSelect, -1, "один обработчик/блок PAC, не дублирование в шапке");
+  assert.ok(selectAt > pacBlockAt && source_.indexOf("Починить систему") > 0 && source_.indexOf("Тест каналов") > 0);
+});

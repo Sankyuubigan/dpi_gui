@@ -104,56 +104,50 @@ fn fix_transport_checksum(pkt: &mut [u8], info: Ipv4Info, pseudo_src: [u8; 4], p
     write_u16be(&mut pkt[checksum_offset..checksum_offset + 2], sum);
 }
 
-/// Подменить IP-адрес назначения и порт TCP. Меняет `pkt` на месте.
-pub fn rewrite_tcp_dst(pkt: &mut [u8], info: Ipv4Info, new_dst: [u8; 4], new_port: u16) -> Option<()> {
-    if info.protocol != IPPROTO_TCP || pkt.len() < info.ihl + 20 {
-        return None;
-    }
-    pkt[16..20].copy_from_slice(&new_dst);
-    let port_off = info.ihl + 2;
-    write_u16be(&mut pkt[port_off..port_off + 2], new_port);
-    fix_ip_checksum(pkt, info.ihl);
-    fix_transport_checksum(pkt, info, info.src, new_dst);
-    Some(())
-}
-
-/// Подменить IP-адрес источника и порт TCP (обратный путь от релея).
-pub fn rewrite_tcp_src(pkt: &mut [u8], info: Ipv4Info, new_src: [u8; 4], new_port: u16) -> Option<()> {
-    if info.protocol != IPPROTO_TCP || pkt.len() < info.ihl + 20 {
+/// Заменить весь IPv4 TCP/UDP tuple одной операцией. Псевдозаголовок checksum
+/// вычисляется уже из НОВЫХ адресов; менять tuple двумя write_src/write_dst нельзя.
+pub fn rewrite_tuple_and_checksums(
+    pkt: &mut [u8], info: Ipv4Info,
+    new_src: [u8; 4], new_src_port: u16,
+    new_dst: [u8; 4], new_dst_port: u16,
+) -> Option<()> {
+    let transport_len = match info.protocol {
+        IPPROTO_TCP => 20,
+        IPPROTO_UDP => 8,
+        _ => return None,
+    };
+    if pkt.len() < info.total_len || info.total_len < info.ihl + transport_len {
         return None;
     }
     pkt[12..16].copy_from_slice(&new_src);
-    let port_off = info.ihl;
-    write_u16be(&mut pkt[port_off..port_off + 2], new_port);
-    fix_ip_checksum(pkt, info.ihl);
-    fix_transport_checksum(pkt, info, new_src, info.dst);
-    Some(())
-}
-
-/// Подменить destination для UDP.
-pub fn rewrite_udp_dst(pkt: &mut [u8], info: Ipv4Info, new_dst: [u8; 4], new_port: u16) -> Option<()> {
-    if info.protocol != IPPROTO_UDP || pkt.len() < info.ihl + 8 {
-        return None;
-    }
     pkt[16..20].copy_from_slice(&new_dst);
-    let port_off = info.ihl + 2;
-    write_u16be(&mut pkt[port_off..port_off + 2], new_port);
+    write_u16be(&mut pkt[info.ihl..info.ihl + 2], new_src_port);
+    write_u16be(&mut pkt[info.ihl + 2..info.ihl + 4], new_dst_port);
     fix_ip_checksum(pkt, info.ihl);
-    fix_transport_checksum(pkt, info, info.src, new_dst);
+    fix_transport_checksum(pkt, info, new_src, new_dst);
     Some(())
 }
 
-/// Подменить source для UDP (обратный путь от релея).
-pub fn rewrite_udp_src(pkt: &mut [u8], info: Ipv4Info, new_src: [u8; 4], new_port: u16) -> Option<()> {
-    if info.protocol != IPPROTO_UDP || pkt.len() < info.ihl + 8 {
-        return None;
-    }
-    pkt[12..16].copy_from_slice(&new_src);
-    let port_off = info.ihl;
-    write_u16be(&mut pkt[port_off..port_off + 2], new_port);
-    fix_ip_checksum(pkt, info.ihl);
-    fix_transport_checksum(pkt, info, new_src, info.dst);
-    Some(())
+/// Приложение C:cport → R:rport отражается к локальному relay как
+/// R:cport → C:relay_port. Направление устанавливает WinDivertAddress-владелец.
+pub fn redirect_tuple_to_relay(
+    pkt: &mut [u8], info: Ipv4Info, remote_ip: [u8; 4], relay_port: u16,
+) -> Option<()> {
+    let client_ip = info.src;
+    let client_port = read_u16be(&pkt[info.ihl..info.ihl + 2]);
+    rewrite_tuple_and_checksums(
+        pkt, info, remote_ip, client_port, client_ip, relay_port,
+    )
+}
+
+/// Ответ relay C:relay_port → R:cport возвращается приложению как
+/// R:rport → C:cport. Flow lookup выполняется ДО этого преобразования.
+pub fn restore_tuple_from_relay(
+    pkt: &mut [u8], info: Ipv4Info, remote_port: u16, client_port: u16,
+) -> Option<()> {
+    rewrite_tuple_and_checksums(
+        pkt, info, info.dst, remote_port, info.src, client_port,
+    )
 }
 
 /// Приватный/loopback/link-local адрес — не трогаем (референс ProxiFyre LAN bypass).
@@ -191,33 +185,63 @@ mod tests {
     }
 
     #[test]
-    fn parse_and_rewrite_tcp_dst() {
-        let mut p = sample_tcp();
-        let info = parse_ipv4(&p).unwrap();
-        assert_eq!(info.protocol, IPPROTO_TCP);
-        assert_eq!(tcp_ports(&p, info), Some((51000, 443)));
-        rewrite_tcp_dst(&mut p, info, [127, 0, 0, 1], 58001).unwrap();
-        let info2 = parse_ipv4(&p).unwrap();
-        assert_eq!(info2.dst, [127, 0, 0, 1]);
-        assert_eq!(tcp_ports(&p, info2), Some((51000, 58001)));
-        assert_eq!(checksum(&p[..20]), 0); // валидный IP-checksum summing даёт 0
+    fn streamdump_redirect_and_full_reverse_restore_preserve_checksums() {
+        let mut first = sample_tcp();
+        let info = parse_ipv4(&first).unwrap();
+        redirect_tuple_to_relay(&mut first, info, [8, 8, 8, 8], 58001).unwrap();
+        let reflected = parse_ipv4(&first).unwrap();
+        assert_eq!((reflected.src, reflected.dst), ([8, 8, 8, 8], [192, 168, 1, 5]));
+        assert_eq!(tcp_ports(&first, reflected), Some((51000, 58001)));
+        assert_eq!(checksum(&first[..20]), 0);
+
+        // Каждый следующий кадр идёт тем же путём, включая повтор SYN/ACK/TLS.
+        let mut second = sample_tcp();
+        second[32] = 0x10;
+        let second_info = parse_ipv4(&second).unwrap();
+        redirect_tuple_to_relay(&mut second, second_info, [8, 8, 8, 8], 58001).unwrap();
+        assert_eq!(parse_ipv4(&second).unwrap().dst, [192, 168, 1, 5]);
+        assert_eq!(tcp_ports(&second, parse_ipv4(&second).unwrap()), Some((51000, 58001)));
+        assert_eq!(checksum(&second[..20]), 0);
+
+        let mut back = first;
+        rewrite_tuple_and_checksums(
+            &mut back, reflected, [192, 168, 1, 5], 58001, [8, 8, 8, 8], 51000,
+        ).unwrap();
+        let back_info = parse_ipv4(&back).unwrap();
+        restore_tuple_from_relay(&mut back, back_info, 443, 51000).unwrap();
+        assert_eq!((back[12..16].to_vec(), back[16..20].to_vec()),
+            (vec![8, 8, 8, 8], vec![192, 168, 1, 5]));
+        assert_eq!(tcp_ports(&back, parse_ipv4(&back).unwrap()), Some((443, 51000)));
+        assert_eq!(checksum(&back[..20]), 0);
+        assert_eq!((back[20..22].to_vec(), back[22..24].to_vec()),
+            ((443u16.to_be_bytes().to_vec()), (51000u16.to_be_bytes().to_vec())));
     }
 
     #[test]
-    fn rewrite_tcp_src_restores_remote() {
+    fn streamdump_udp_uses_remote_identity_not_temporary_local_port() {
         let mut p = sample_tcp();
+        p[9] = IPPROTO_UDP;
+        p.truncate(28);
+        write_u16be(&mut p[2..4], 28);
+        write_u16be(&mut p[26..28], 8);
+        write_u16be(&mut p[20..22], 51000);
+        write_u16be(&mut p[22..24], 3478);
         let info = parse_ipv4(&p).unwrap();
-        rewrite_tcp_dst(&mut p, info, [127, 0, 0, 1], 58001).unwrap();
-        // Симулируем пакет от релея: src=127.0.0.1:58001 → app 192.168.1.5:51000
-        let mut back = p.clone();
-        back[12..16].copy_from_slice(&[127, 0, 0, 1]);
-        back[20..22].copy_from_slice(&58001u16.to_be_bytes());
-        back[16..20].copy_from_slice(&[192, 168, 1, 5]);
-        back[22..24].copy_from_slice(&51000u16.to_be_bytes());
-        let info = parse_ipv4(&back).unwrap();
-        rewrite_tcp_src(&mut back, info, [8, 8, 8, 8], 443).unwrap();
-        assert_eq!(tcp_ports(&back, parse_ipv4(&back).unwrap()), Some((443, 51000)));
-        assert_eq!(parse_ipv4(&back).unwrap().src, [8, 8, 8, 8]);
+        fix_ip_checksum(&mut p, info.ihl);
+        fix_transport_checksum(&mut p, info, info.src, info.dst);
+        let original = p.clone();
+        redirect_tuple_to_relay(&mut p, info, [8, 8, 8, 8], 58001).unwrap();
+        assert_eq!(udp_ports(&p, parse_ipv4(&p).unwrap()), Some((51000, 58001)));
+        assert_eq!(parse_ipv4(&p).unwrap().src, [8, 8, 8, 8]);
+        let info = parse_ipv4(&p).unwrap();
+        rewrite_tuple_and_checksums(&mut p, info, info.dst, 58001, info.src, 51000).unwrap();
+        let restored_info = parse_ipv4(&p).unwrap();
+        restore_tuple_from_relay(&mut p, restored_info, 3478, 51000).unwrap();
+        let restored = parse_ipv4(&p).unwrap();
+        assert_eq!(udp_ports(&p, restored), Some((3478, 51000)), "UDP reply tuple восстановлен");
+        assert_eq!((restored.src, restored.dst), ([8, 8, 8, 8], [192, 168, 1, 5]));
+        assert_eq!(checksum(&p[..20]), 0);
+        let _ = original;
     }
 
     #[test]

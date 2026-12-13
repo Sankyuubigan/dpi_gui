@@ -9,18 +9,23 @@
 //! UDP-сокеты (QUIC-ветка детектора) — только по локальному порту: у UDP нет
 //! удалённой пары, и до 27.10.26 QUIC-события честно писали «процесс не определён».
 //!
-//! Состояние на 21.10.26: ONLY IPv4 — детектор v1 пропускает IPv6/loopback,
-//! поэтому v6-таблица не сканируется. Имя процесса — через уже имеющуюся
+//! IPv4-first; при отсутствии строки ищет IPv4-mapped/dual-stack сокеты в
+//! AF_INET6-таблицах (Chromium/WebRTC). Имя процесса — через уже имеющуюся
 //! зависимость `sysinfo` (без новых крейтов).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPTABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+    MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL, TCP_TABLE_OWNER_PID_LISTENER,
+    UDP_TABLE_OWNER_PID,
 };
-use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -87,9 +92,51 @@ pub fn find_pid(local_port: u16, remote_ip: IpAddr, remote_port: u16) -> Option<
             }
         }
     }
+    find_pid_v6_fallback(local_port, remote_v4, remote_port)
+}
+
+/// IPv4-mapped сокеты Chromium/WebRTC часто видны только в AF_INET6-таблице.
+/// Для dual-stack слушателей допускаем [::]/::ffff:a.b.c.d по локальному порту.
+fn find_pid_v6_fallback(local_port: u16, remote: Ipv4Addr, remote_port: u16) -> Option<u32> {
+    unsafe {
+        let mut size: u32 = 0;
+        if GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+            != ERROR_INSUFFICIENT_BUFFER || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table = buf.as_mut_ptr() as *mut MIB_TCP6TABLE_OWNER_PID;
+        if GetExtendedTcpTable(table as *mut _, &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0) != 0 {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).table.as_ptr(), (*table).dwNumEntries as usize);
+        for row in rows {
+            let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+            let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+            if lport != local_port || rport != remote_port || row.dwOwningPid == 0 {
+                continue;
+            }
+            if ipv4_mapped_or_unspecified(&row.ucRemoteAddr).is_some_and(|ip| ip == remote)
+                && ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some()
+            {
+                return Some(row.dwOwningPid);
+            }
+        }
+    }
     None
 }
 
+/// [::] для dual-stack и ::ffff:a.b.c.d; обычный IPv6 не IPv4-маршрутизируется.
+fn ipv4_mapped_or_unspecified(addr: &[u8; 16]) -> Option<Ipv4Addr> {
+    if addr.iter().all(|b| *b == 0) {
+        return Some(Ipv4Addr::UNSPECIFIED);
+    }
+    if addr[..10].iter().all(|b| *b == 0) && addr[10] == 0xff && addr[11] == 0xff {
+        return Some(Ipv4Addr::from([addr[12], addr[13], addr[14], addr[15]]));
+    }
+    None
+}
 /// PID владельца UDP-сокета по локальному порту или None (нет данных / не найдено).
 /// У UDP-сокета нет удалённой пары — совпадение только по порту. При нескольких
 /// владельцах одного порта (SO_REUSEADDR) берётся первый: для эфемерного
@@ -138,7 +185,68 @@ pub fn find_udp_pid(local_port: u16) -> Option<u32> {
             }
         }
     }
-    None
+    find_udp_pid_v6_fallback(local_port)
+}
+
+fn find_udp_pid_v6_fallback(local_port: u16) -> Option<u32> {
+    unsafe {
+        let mut size: u32 = 0;
+        if GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
+            != ERROR_INSUFFICIENT_BUFFER || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table = buf.as_mut_ptr() as *mut MIB_UDP6TABLE_OWNER_PID;
+        if GetExtendedUdpTable(table as *mut _, &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0) != 0 {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).table.as_ptr(), (*table).dwNumEntries as usize);
+        rows.iter().find(|row| {
+            row.dwOwningPid != 0
+                && u16::from_be((row.dwLocalPort & 0xFFFF) as u16) == local_port
+                && ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some()
+        }).map(|row| row.dwOwningPid)
+    }
+}
+
+/// PID и имя процесса-владельца LISTEN-сокета (диагностика 10048, без kill).
+pub fn find_tcp_listen_owner(port: u16) -> Option<(u32, String)> {
+    unsafe {
+        let mut size: u32 = 0;
+        if GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            == ERROR_INSUFFICIENT_BUFFER && size != 0
+        {
+            let mut buf = vec![0u8; size as usize];
+            let table = buf.as_mut_ptr() as *mut MIB_TCPTABLE_OWNER_PID;
+            if GetExtendedTcpTable(table as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) == 0 {
+                let rows = std::slice::from_raw_parts((*table).table.as_ptr(), (*table).dwNumEntries as usize);
+                if let Some(row) = rows.iter().find(|row| {
+                    row.dwState == MIB_TCP_STATE_LISTEN as u32
+                        && u16::from_be((row.dwLocalPort & 0xFFFF) as u16) == port && row.dwOwningPid != 0
+                }) {
+                    return pid_name_and_exe(row.dwOwningPid)
+                        .map(|(name, _)| (row.dwOwningPid, name));
+                }
+            }
+        }
+        let mut size: u32 = 0;
+        if GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            != ERROR_INSUFFICIENT_BUFFER || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table = buf.as_mut_ptr() as *mut MIB_TCP6TABLE_OWNER_PID;
+        if GetExtendedTcpTable(table as *mut _, &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*table).table.as_ptr(), (*table).dwNumEntries as usize);
+        rows.iter().find(|row| {
+            row.dwState == MIB_TCP_STATE_LISTEN as u32
+                && u16::from_be((row.dwLocalPort & 0xFFFF) as u16) == port && row.dwOwningPid != 0
+        }).and_then(|row| pid_name_and_exe(row.dwOwningPid).map(|(name, _)| (row.dwOwningPid, name)))
+    }
 }
 
 /// Полный путь exe по PID (для вкладки «Программы»). Пустой путь — None:
@@ -147,8 +255,20 @@ pub fn exe_path_by_pid(pid: u32) -> Option<String> {
     pid_name_and_exe(pid).and_then(|(_, exe)| if exe.is_empty() { None } else { Some(exe) })
 }
 
+static PID_EXE_CACHE: LazyLock<Mutex<HashMap<u32, (Instant, (String, String))>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Имя (executable) и полный путь exe по PID; None = процесс не найден / имя пустое.
+/// PID-таблица раз в 8 секунд, а не на каждый сетевой flow. Неудачные/пустые
+/// ответы ОС не кэшируются — первый пакет может опередить регистрацию процесса.
 fn pid_name_and_exe(pid: u32) -> Option<(String, String)> {
+    if let Ok(cache) = PID_EXE_CACHE.lock() {
+        if let Some((read_at, value)) = cache.get(&pid) {
+            if read_at.elapsed() < Duration::from_secs(8) {
+                return Some(value.clone());
+            }
+        }
+    }
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
@@ -161,7 +281,11 @@ fn pid_name_and_exe(pid: u32) -> Option<(String, String)> {
         .exe()
         .map(|p| p.to_string_lossy().trim().to_string())
         .unwrap_or_default();
-    Some((name, exe))
+    let value = (name, exe);
+    if let Ok(mut cache) = PID_EXE_CACHE.lock() {
+        cache.insert(pid.as_u32(), (Instant::now(), value.clone()));
+    }
+    Some(value)
 }
 
 /// Имя процесса (executable), владеющего TCP-соединением; пустое имя/не найдено → None.
@@ -229,6 +353,33 @@ mod tests {
 
         drop(stream);
         accept_thread.join().expect("keepalive поток");
+    }
+
+    #[test]
+    fn ipv4_mapped_and_unspecified_lookup_addresses_are_supported() {
+        let mut mapped = [0_u8; 16];
+        mapped[10..12].fill(0xff);
+        mapped[12..16].copy_from_slice(&[142, 250, 75, 14]);
+        assert_eq!(ipv4_mapped_or_unspecified(&mapped), Some(Ipv4Addr::new(142, 250, 75, 14)));
+        assert_eq!(ipv4_mapped_or_unspecified(&[0; 16]), Some(Ipv4Addr::UNSPECIFIED));
+        mapped[0] = 1;
+        assert_eq!(ipv4_mapped_or_unspecified(&mapped), None);
+    }
+
+    #[test]
+    fn listener_owner_and_dual_stack_udp_fallback_find_self() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener fixture");
+        let port = listener.local_addr().expect("listener port").port();
+        let (pid, name) = find_tcp_listen_owner(port).expect("self listener");
+        assert_eq!(pid, std::process::id());
+        assert!(!name.is_empty());
+        drop(listener);
+
+        let sock = std::net::UdpSocket::bind("[::]:0").expect("dual-stack UDP fixture");
+        let port = sock.local_addr().expect("UDP port").port();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(find_udp_pid(port), Some(std::process::id()), "AF_INET6 UDP row");
+        drop(sock);
     }
 
     #[test]

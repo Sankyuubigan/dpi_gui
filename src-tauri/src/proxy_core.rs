@@ -192,6 +192,36 @@ fn sanitize_profile_file(stem: &str) -> String {
 /// переименование руками убрано): «Платная подписка», дубль → «Платная
 /// подписка 2» по порядку реестра. Идемпотентно, вызывается из ensure —
 /// юзерские имена не переживают запуск.
+/// Единственный yaml-профиль реестра — кандидат на автовыбор платного канала
+/// (редизайн 08.12.26 завёл channels.json с пустым paid_profile и не засеял
+/// его из старого реестра: профиль есть, а карточка «Платный» пуста).
+fn single_paid_yaml(reg: &Value) -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
+    if let Some(profiles) = reg["profiles"].as_array() {
+        for p in profiles {
+            if let Some(f) = p["file"].as_str() {
+                if !f.starts_with("__") && (f.ends_with(".yaml") || f.ends_with(".yml")) {
+                    found.push(f.to_string());
+                }
+            }
+        }
+    }
+    if found.len() == 1 { found.into_iter().next() } else { None }
+}
+
+/// Если выбор платного профиля пуст, а yaml в реестре ровно один — засеять
+/// channels.json paid_profile этим файлом. Существующий выбор не трогаем.
+fn paid_profile_seed_single_selection() {
+    let mut st = crate::channels::load_state();
+    if !st["paid_profile"].as_str().unwrap_or("").trim().is_empty() {
+        return;
+    }
+    if let Some(file) = single_paid_yaml(&read_registry()) {
+        st["paid_profile"] = json!(file);
+        let _ = crate::channels::save_state(&st);
+    }
+}
+
 pub fn paid_names_canonicalize(app: &AppHandle) {
     let mut reg = read_registry();
     let mut n = 0u32;
@@ -205,6 +235,12 @@ pub fn paid_names_canonicalize(app: &AppHandle) {
                 .map(|f| !f.starts_with("__") && (f.ends_with(".yaml") || f.ends_with(".yml")))
                 .unwrap_or(false);
             if is_paid {
+                // Legacy-миграции могли не записать type (paid_source без type
+                // молча выпадал из UI-фильтра e.type === "yaml").
+                if p.get("type").and_then(|v| v.as_str()) != Some("yaml") {
+                    p["type"] = json!("yaml");
+                    changed = true;
+                }
                 n += 1;
                 let canon = if n == 1 {
                     String::from("Платная подписка")
@@ -662,6 +698,7 @@ pub fn ensure_proxy_files(app: &AppHandle) -> Result<(), String> {
     reconcile_builtin_channels(app);
     // Канонические имена платных (21.11.26: имя = метод, юзерские не выживают).
     paid_names_canonicalize(app);
+    paid_profile_seed_single_selection();
     Ok(())
 }
 

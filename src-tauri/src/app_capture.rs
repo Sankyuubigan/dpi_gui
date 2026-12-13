@@ -8,9 +8,9 @@
 //! реинжектится как есть. `Direct` — просто reinject.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Порт релея. Диапазон 58000–58999 зарезервирован под per-process редирект;
@@ -22,48 +22,33 @@ pub const FLOW_IDLE_SECS: u64 = 120;
 /// Ключ TCP/UDP-потока: proto, src_ip, src_port, dst_ip, dst_port.
 pub type FlowKey = (u8, [u8; 4], u16, [u8; 4], u16);
 
-/// Запись о перенаправленном флоу. Обратный путь: пакеты от релея
-/// (src=127.0.0.1:local_port → исходный источник) подменяются на
-/// (remote_ip:remote_port → исходный источник) и инжектируются как inbound.
+/// Оригинальный клиент обязателен в записи: NAT отражает пакеты на адрес
+/// сетевого адаптера, а не на универсальный 127.0.0.1.
 #[derive(Debug, Clone)]
 pub struct RelayFlow {
+    pub client_ipv4: [u8; 4],
     pub local_port: u16,
     pub remote_ip: [u8; 4],
     pub remote_port: u16,
-    /// Канал правила, породившего флоу (мульти-инстанс): релею нужен ЕГО порт.
     pub channel: String,
     pub last_seen: Instant,
 }
 
-/// Разрешённый результат сопоставления пакета с правилом.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteDecision {
-    /// Пакет не подпадает под активные правила — reinject без изменений.
-    Passthrough,
-    /// Правило `Direct` — честно reinject без изменений.
-    Direct,
-    /// Правило `ActiveChannel` — редирект в SOCKS5-релей.
-    Proxy,
-}
-
-/// Разделяемое состояние перехватчика (один экземпляр на процесс).
 #[derive(Debug)]
 pub struct CaptureState {
-    /// Держать ли NETWORK-хендл (есть активные правила и канал active).
     pub running: AtomicBool,
-    /// Сигнал stop для recv-цикла.
     pub stop: AtomicBool,
-    /// PIDы, которые никогда не редиректим.
     pub own_pid: u32,
     pub mihomo_pid: AtomicU32,
-    /// Все PID процессов mihomo.exe (мульти-инстанс: по процессу на канал).
     pub mihomo_pids: Mutex<Vec<u32>>,
-    /// Порт слушателя нашего TCP-релея.
     pub relay_port: u16,
-    /// SYN-флоу, уже отправленные в релей: ключ → запись.
     pub flows: Mutex<HashMap<FlowKey, RelayFlow>>,
-    /// Сколько пакетов реинжектировано / редиректнуто / дропнуто (для UI).
     pub stats: Mutex<CaptureStats>,
+    pub relay_connections: Mutex<HashMap<u64, (TcpStream, std::thread::JoinHandle<()>)>>,
+    next_relay_id: AtomicU64,
+    pending_flow_events: AtomicU32,
+    summary_started: Mutex<Instant>,
+    matched_example: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,85 +58,68 @@ pub struct CaptureStats {
     pub reinjected: u64,
     pub direct: u64,
     pub errors: u64,
+    pub redirected_tcp: u64,
+    pub redirected_udp: u64,
+    pub relay_reply_tcp: u64,
+    pub relay_reply_udp: u64,
+    pub relay_unknown: u64,
+    pub owner_pid_missing: u64,
+    pub process_path_unavailable: u64,
+    pub no_matching_route: u64,
+    pub matched_route_tcp: u64,
+    pub matched_route_udp: u64,
+    pub ipv6_passthrough: u64,
+    pub parse_failure: u64,
 }
 
 impl CaptureState {
-    pub fn new() -> Self {
-        Self::new_with_port(RELAY_PORT)
-    }
+    pub fn new() -> Self { Self::new_with_port(RELAY_PORT) }
 
     pub fn new_with_port(relay_port: u16) -> Self {
         Self {
-            running: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            own_pid: std::process::id(),
-            mihomo_pid: AtomicU32::new(0),
-            mihomo_pids: Mutex::new(Vec::new()),
-            relay_port,
-            flows: Mutex::new(HashMap::new()),
-            stats: Mutex::new(CaptureStats::default()),
+            running: AtomicBool::new(false), stop: AtomicBool::new(false),
+            own_pid: std::process::id(), mihomo_pid: AtomicU32::new(0),
+            mihomo_pids: Mutex::new(Vec::new()), relay_port,
+            flows: Mutex::new(HashMap::new()), stats: Mutex::new(CaptureStats::default()),
+            relay_connections: Mutex::new(HashMap::new()), next_relay_id: AtomicU64::new(1),
+            pending_flow_events: AtomicU32::new(0), summary_started: Mutex::new(Instant::now()),
+            matched_example: Mutex::new(None),
         }
     }
 
-    /// Найти mihomo PID по имени процесса (грубый, но честный способ исключить
-    /// его трафик без привязки к конкретному config-файлу).
     pub fn refresh_mihomo_pid(&self) {
         use sysinfo::{ProcessesToUpdate, System};
         let mut sys = System::new();
         sys.refresh_processes(ProcessesToUpdate::All, false);
-        // Мульти-инстанс: mihomo-процессов может быть НЕСКОЛЬКО (по одному на
-        // канал) — исключаем из захвата все. mihomo_pid (статус JSON) = первый.
-        let mut pids: Vec<u32> = sys
-            .processes()
-            .iter()
+        let mut pids: Vec<u32> = sys.processes().iter()
             .filter(|(_, p)| p.name().eq_ignore_ascii_case(crate::proxy_core::MIHOMO_EXE))
-            .map(|(pid, _)| pid.as_u32())
-            .collect();
+            .map(|(pid, _)| pid.as_u32()).collect();
         pids.sort_unstable();
         self.mihomo_pid.store(pids.first().copied().unwrap_or(0), Ordering::Relaxed);
-        if let Ok(mut set) = self.mihomo_pids.lock() {
-            *set = pids;
-        }
+        if let Ok(mut set) = self.mihomo_pids.lock() { *set = pids; }
     }
 
-    /// Наш ли это PID (или mihomo) — первая проверка в обработчике; иначе
-    /// получим бесконечную петлю recv→send.
     pub fn is_own_process(&self, pid: u32) -> bool {
-        if pid == self.own_pid {
-            return true;
-        }
-        if pid != 0 && pid == self.mihomo_pid.load(Ordering::Relaxed) {
-            return true;
-        }
-        self.mihomo_pids
-            .lock()
-            .map(|s| s.contains(&pid))
-            .unwrap_or(false)
+        pid == self.own_pid
+            || (pid != 0 && pid == self.mihomo_pid.load(Ordering::Relaxed))
+            || self.mihomo_pids.lock().map(|s| s.contains(&pid)).unwrap_or(false)
     }
 
-    /// Запомнить/обновить redirect-флоу; старые (>120 с) вычищаем, чтобы не
-    /// выжечь память и порты на QUIC.
     pub fn remember_flow(&self, key: FlowKey, local_port: u16, remote: (IpAddr, u16)) -> RelayFlow {
         self.remember_flow_ch(key, local_port, remote, String::new())
     }
 
     pub fn remember_flow_ch(
-        &self,
-        key: FlowKey,
-        local_port: u16,
-        remote: (IpAddr, u16),
-        channel: String,
+        &self, key: FlowKey, local_port: u16, remote: (IpAddr, u16), channel: String,
     ) -> RelayFlow {
-        let remote_ip = match remote.0 {
-            IpAddr::V4(v4) => v4.octets(),
-            IpAddr::V6(_) => [0; 4], // v1: IPv6 не маршрутизируется
-        };
+        let remote_port = remote.1;
+        let IpAddr::V4(remote) = remote.0 else { return RelayFlow {
+            client_ipv4: key.1, local_port, remote_ip: [0; 4], remote_port,
+            channel, last_seen: Instant::now(),
+        }; };
         let flow = RelayFlow {
-            local_port,
-            remote_ip,
-            remote_port: remote.1,
-            channel,
-            last_seen: Instant::now(),
+            client_ipv4: key.1, local_port, remote_ip: remote.octets(), remote_port,
+            channel, last_seen: Instant::now(),
         };
         if let Ok(mut map) = self.flows.lock() {
             let cutoff = Instant::now() - Duration::from_secs(FLOW_IDLE_SECS);
@@ -161,11 +129,25 @@ impl CaptureState {
         flow
     }
 
-    pub fn find_udp_by_client_port(&self, client_port: u16) -> Option<RelayFlow> {
+    /// Точное соответствие TCP/UDP identity + remote endpoint. Особенно важно
+    /// для одного Chromium UDP-сокета с STUN, QUIC и voice одновременно.
+    pub fn find_exact_flow(
+        &self, proto: u8, client_ip: [u8; 4], client_port: u16, remote_ip: [u8; 4],
+    ) -> Option<RelayFlow> {
         self.flows.lock().ok()?.iter()
-            .filter(|(key, _)| key.0 == 17 && key.2 == client_port)
-            .max_by_key(|(_, flow)| flow.last_seen)
-            .map(|(_, flow)| flow.clone())
+            .filter(|(key, _)| key.0 == proto && key.1 == client_ip
+                && key.2 == client_port && key.3 == remote_ip)
+            .max_by_key(|(_, flow)| flow.last_seen).map(|(_, flow)| flow.clone())
+    }
+
+    pub fn find_relay_reply(&self, proto: u8, client_ip: [u8; 4], client_port: u16, remote_ip: [u8; 4]) -> Option<RelayFlow> {
+        self.find_exact_flow(proto, client_ip, client_port, remote_ip)
+    }
+
+    pub fn find_by_client(&self, proto: u8, client_ip: [u8; 4], client_port: u16) -> Option<RelayFlow> {
+        self.flows.lock().ok()?.iter()
+            .filter(|(key, _)| key.0 == proto && key.1 == client_ip && key.2 == client_port)
+            .max_by_key(|(_, flow)| flow.last_seen).map(|(_, flow)| flow.clone())
     }
 
     pub fn touch_flow(&self, key: &FlowKey) -> Option<RelayFlow> {
@@ -175,48 +157,132 @@ impl CaptureState {
         Some(flow.clone())
     }
 
-    /// Найти redirect-флоу по локальному порту релея (обратный путь).
-    pub fn find_by_local_port(&self, local_port: u16) -> Option<(FlowKey, RelayFlow)> {
-        let map = self.flows.lock().ok()?;
-        map.iter().find(|(_, v)| v.local_port == local_port)
-            .map(|(k, v)| (*k, v.clone()))
-    }
-
-    /// Найти redirect-флоу по конечной точке клиента (обратный inbound-путь).
-    /// Все флоу используют один relay-порт, поэтому одного local_port мало —
-    /// обязательно сверяем IP и порт исходного клиента.
-    pub fn find_by_client(&self, proto: u8, client_ip: [u8; 4], client_port: u16) -> Option<RelayFlow> {
-        let map = self.flows.lock().ok()?;
-        map.iter()
-            .filter(|(k, _)| k.0 == proto && k.1 == client_ip && k.2 == client_port)
-            .max_by_key(|(_, flow)| flow.last_seen)
-            .map(|(_, v)| v.clone())
-    }
-    /// Найти конкретный флоу без обновления last_seen (диагностика/тесты).
-    pub fn find_by_flow_key(&self, key: &FlowKey) -> Option<RelayFlow> {
-        let map = self.flows.lock().ok()?;
-        map.get(key).cloned()
+    /// Для UDP ответ с реального source создаёт exact reverse mapping; не
+    /// подменяется условным primary destination одной клиентской identity.
+    pub fn remember_udp_reply(&self, client: [u8; 4], client_port: u16, from: std::net::SocketAddr, channel: String) {
+        if let IpAddr::V4(ip) = from.ip() {
+            self.remember_flow_ch(
+                (17, client, client_port, ip.octets(), from.port()),
+                self.relay_port, (IpAddr::V4(ip), from.port()), channel,
+            );
+        }
     }
 
     pub fn bump_stat<F: FnOnce(&mut CaptureStats)>(&self, f: F) {
-        if let Ok(mut s) = self.stats.lock() {
-            f(&mut s);
+        if let Ok(mut s) = self.stats.lock() { f(&mut s); }
+    }
+
+    /// Вызывается только на новых candidate/relay flows, не на каждом пакете.
+    /// Один summary за 30 секунд или каждые 32 новых flow — без packet storm.
+    pub fn note_flow(&self, reason: &str) { self.note_flow_with_route(reason, None, None); }
+
+    pub fn note_flow_with_route(&self, reason: &str, exe: Option<&str>, channel: Option<&str>) {
+        if let (Some(exe), Some(channel)) = (exe, channel) {
+            let basename = exe.replace('/', "\\").rsplit('\\').next().unwrap_or(exe).to_string();
+            if let Ok(mut slot) = self.matched_example.lock() { *slot = Some((basename, channel.to_string())); }
         }
+        self.bump_stat(|s| match reason {
+            "owner_pid_missing" => s.owner_pid_missing = s.owner_pid_missing.saturating_add(1),
+            "process_path_unavailable" => s.process_path_unavailable = s.process_path_unavailable.saturating_add(1),
+            "no_matching_route" => s.no_matching_route = s.no_matching_route.saturating_add(1),
+            "matched_route_tcp" => s.matched_route_tcp = s.matched_route_tcp.saturating_add(1),
+            "matched_route_udp" => s.matched_route_udp = s.matched_route_udp.saturating_add(1),
+            "ipv6_passthrough" => s.ipv6_passthrough = s.ipv6_passthrough.saturating_add(1),
+            "parse_failure" => s.parse_failure = s.parse_failure.saturating_add(1),
+            "relay_unknown" => s.relay_unknown = s.relay_unknown.saturating_add(1),
+            _ => {}
+        });
+        let count = self.pending_flow_events.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed = self.summary_started.lock().map(|at| at.elapsed()).unwrap_or(Duration::from_secs(30));
+        if count < 32 && elapsed < Duration::from_secs(30) { return; }
+        let remaining = self.pending_flow_events.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |_| Some(0)).unwrap_or(count);
+        if let Ok(mut at) = self.summary_started.lock() { *at = Instant::now(); }
+        let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let example = self.matched_example.lock().ok().and_then(|e| e.clone())
+            .map(|(exe, channel)| format!(" example={} channel={}", exe, channel)).unwrap_or_default();
+        log::info!(
+            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={}{}",
+            remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
+            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
+            s.relay_unknown, example,
+        );
     }
 
     pub fn stats_json(&self) -> serde_json::Value {
         let s = self.stats.lock().map(|g| g.clone()).unwrap_or_default();
         let flows = self.flows.lock().map(|g| g.len()).unwrap_or(0);
         serde_json::json!({
-            "running": self.running.load(Ordering::Relaxed),
-            "relay_port": self.relay_port,
-            "flows": flows,
-            "passthrough": s.passthrough,
-            "redirected": s.redirected,
-            "reinjected": s.reinjected,
-            "direct": s.direct,
-            "errors": s.errors,
+            "running": self.running.load(Ordering::Relaxed), "relay_port": self.relay_port,
+            "flows": flows, "passthrough": s.passthrough, "redirected": s.redirected,
+            "reinjected": s.reinjected, "direct": s.direct, "errors": s.errors,
+            "redirected_tcp": s.redirected_tcp, "redirected_udp": s.redirected_udp,
+            "relay_reply_tcp": s.relay_reply_tcp, "relay_reply_udp": s.relay_reply_udp,
+            "relay_unknown": s.relay_unknown, "owner_pid_missing": s.owner_pid_missing,
+            "process_path_unavailable": s.process_path_unavailable,
+            "no_matching_route": s.no_matching_route, "matched_route_tcp": s.matched_route_tcp,
+            "matched_route_udp": s.matched_route_udp, "ipv6_passthrough": s.ipv6_passthrough,
+            "parse_failure": s.parse_failure,
         })
+    }
+
+    pub fn allocate_relay_id(&self) -> u64 { self.next_relay_id.fetch_add(1, Ordering::Relaxed) }
+
+    pub fn finish_failed_relay_spawn(&self, id: u64) {
+        let control = self.relay_connections.lock().ok()
+            .and_then(|mut jobs| jobs.remove(&id).map(|(control, _)| control));
+        if let Some(control) = control { let _ = control.shutdown(std::net::Shutdown::Both); }
+    }
+
+    pub fn stop_relay_connections(&self) {
+        let jobs = self.relay_connections.lock().map(|mut jobs| {
+            let jobs: Vec<_> = jobs.drain().map(|(id, (stream, job))| (id, stream, job)).collect();
+            for (_, stream, _) in &jobs { let _ = stream.shutdown(std::net::Shutdown::Both); }
+            jobs
+        }).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while jobs.iter().any(|(_, _, job)| !job.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Ok(mut pending) = self.relay_connections.lock() {
+            for (id, control, job) in jobs {
+                if job.is_finished() {
+                    if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+                } else { pending.insert(id, (control, job)); }
+            }
+        }
+    }
+}
+
+/// Одно отражённое TCP-соединение. Stop закрывает реальный socket, а не просто
+/// ждёт idle timeout. Handle никогда не join-ится из своего рабочего потока.
+pub struct RelayConnectionGuard {
+    state: Weak<CaptureState>, id: u64, control: TcpStream,
+}
+
+impl RelayConnectionGuard {
+    pub fn new(state: Arc<CaptureState>, id: u64, control: TcpStream) -> Self {
+        Self { state: Arc::downgrade(&state), id, control }
+    }
+    pub fn state_for_worker(&self) -> Option<Arc<CaptureState>> {
+        self.state.upgrade()
+    }
+    pub fn close_stream(&self) {
+        let _ = self.control.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Drop for RelayConnectionGuard {
+    fn drop(&mut self) {
+        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        let Some(state) = self.state.upgrade() else { return; };
+        let finished = state.relay_connections.lock().ok().and_then(|mut jobs| {
+            let job = jobs.get(&self.id)?;
+            if !job.1.is_finished() { return None; }
+            jobs.remove(&self.id).map(|(_, job)| job)
+        });
+        if let Some(job) = finished {
+            if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+        }
     }
 }
 
@@ -265,6 +331,48 @@ pub fn active_states() -> Vec<(String, Arc<CaptureState>)> {
         .unwrap_or_default()
 }
 
+fn relay_firewall_args(relay_port: u16) -> Result<Vec<(&'static str, Vec<String>)>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("текущий exe: {}", e))?;
+    let program = exe.to_string_lossy().into_owned();
+    let mut groups = Vec::new();
+    for protocol in ["TCP", "UDP"] {
+        let name = format!("DPI GUI per-app relay[{}] {}", relay_port, protocol);
+        groups.push((protocol, vec![
+            "advfirewall".into(), "firewall".into(), "add".into(), "rule".into(),
+            format!("name={name}"), "dir=in".into(), "action=allow".into(),
+            format!("protocol={protocol}"), format!("program={program}"),
+            format!("localport={relay_port}"), "profile=any".into(), "enable=yes".into(),
+        ]));
+    }
+    Ok(groups)
+}
+
+/// Firewall scoped только на отражённые relay-пакеты; query-then-add делает его
+/// идемпотентным между перезапусками GUI. Сбой фиксируется честно в логе,
+/// но не маскирует реальную работу relay локально.
+fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for (protocol, args) in relay_firewall_args(relay_port)? {
+            let suffix = format!("{} {}", relay_port, protocol);
+            let name = format!("DPI GUI per-app relay[{}]", suffix);
+            let query = std::process::Command::new("netsh.exe")
+                .args(["advfirewall", "firewall", "show", "rule", &format!("name={name}")])
+                .creation_flags(0x08000000).output().map_err(|e| e.to_string())?;
+            if query.status.success() { continue; }
+            let add = std::process::Command::new("netsh.exe").args(&args)
+                .creation_flags(0x08000000).output()
+                .map_err(|e| format!("netsh add {} rule: {}", protocol, e))?;
+            if !add.status.success() {
+                return Err(format!("netsh добавил {} правило: {}", protocol,
+                    String::from_utf8_lossy(&add.stderr).trim()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Запустить перехват КАНАЛА: свой релей (свой порт) + общий диспетчер, если
 /// ещё не жив. Идемпотентно: повторный вызов при running — честный Ok(false).
 /// Гейты: у канала есть включённые правила и его proxy-инстанс поднят —
@@ -294,6 +402,10 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
     state.running.store(true, Ordering::Relaxed);
     state.stop.store(false, Ordering::Relaxed);
     state.refresh_mihomo_pid();
+
+    if let Err(error) = ensure_relay_firewall_rule(state.relay_port) {
+        log::warn!("[AppRouting] firewall правило relay {} не установлено: {}", state.relay_port, error);
+    }
 
     // Релей канала ДО диспетчера: иначе SYN придёт в никуда.
     let relay_state = Arc::clone(&state);
@@ -383,6 +495,7 @@ pub fn stop_channel(channel: &str) {
     if let Some(st) = state {
         st.stop.store(true, Ordering::Relaxed);
         st.running.store(false, Ordering::Relaxed);
+        st.stop_relay_connections();
     }
     if let Ok(mut m) = RELAY_THREADS.lock() {
         if let Some(t) = m.remove(channel) {
@@ -540,9 +653,10 @@ pub fn is_lan_target(ip: [u8; 4]) -> bool {
     crate::app_packet::is_lan_or_special(ip)
 }
 
-/// IPv4-адрес релея (всегда loopback в v1).
+/// Биндинг на всех локальных IPv4: WinDivert возвращает отражённый пакет
+/// на ИСХОДНЫЙ адрес клиента, Windows не отправит fake 127.0.0.1 наружу.
 pub fn relay_ip() -> [u8; 4] {
-    Ipv4Addr::LOCALHOST.octets()
+    Ipv4Addr::UNSPECIFIED.octets()
 }
 
 #[cfg(test)]
@@ -586,11 +700,26 @@ mod tests {
     }
 
     #[test]
+    fn firewall_args_are_scoped_to_relay_and_current_exe() {
+        let args = relay_firewall_args(58001).expect("args");
+        assert_eq!(args.len(), 2);
+        let exe = std::env::current_exe().expect("exe").to_string_lossy().into_owned();
+        for (protocol, values) in args {
+            let text = values.join(" ");
+            assert!(text.contains(&format!("name=DPI GUI per-app relay[58001] {}", protocol)));
+            assert!(text.contains(&format!("program={}", exe)));
+            assert!(text.contains("localport=58001"));
+            assert!(text.contains("dir=in action=allow"));
+            assert!(!text.contains("remoteport="));
+        }
+    }
+
+    #[test]
     fn remember_and_find_flow_by_local_port() {
         let s = CaptureState::new();
         let key: FlowKey = (6, [192, 168, 1, 5], 51000, [8, 8, 8, 8], 443);
         s.remember_flow(key, 58001, (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443));
-        let (found_key, flow) = s.find_by_local_port(58001).unwrap();
+        let (found_key, flow) = (key, s.find_exact_flow(6, key.1, key.2, key.3).unwrap());
         assert_eq!(found_key, key);
         assert_eq!(flow.remote_port, 443);
     }

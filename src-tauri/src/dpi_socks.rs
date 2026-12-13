@@ -28,7 +28,9 @@ pub struct SessionStats {
 /// Listener создаётся до accept-loop: preflight может проверить bind без запуска
 /// непроверенного egress. DpiRuntime подтверждает запуск только после start_accept.
 pub struct DpiSocksServer {
-    listener: TcpListener,
+    // Единственный OS-дескриптор забирает accept-loop. Даже сохранённый Arc в
+    // pending_cleanup не держит порт: listener закрывается вместе с accept-loop.
+    listener: Mutex<Option<TcpListener>>,
     bound: SocketAddr,
     resolver: Arc<dyn DomainResolver>,
     stopping: Arc<AtomicBool>,
@@ -90,7 +92,7 @@ impl DpiSocksServer {
         let bound = listener.local_addr()
             .map_err(|e| format!("DPI SOCKS5 actual bind address: {}", e))?;
         Ok(Arc::new(Self {
-            listener,
+            listener: Mutex::new(Some(listener)),
             bound,
             resolver,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -109,12 +111,10 @@ impl DpiSocksServer {
         if job.is_some() || self.stopping.load(Ordering::SeqCst) {
             return Err("DPI SOCKS5 listener уже запущен или останавливается".into());
         }
-        let listener = self.listener.try_clone()
-            .map_err(|e| format!("DPI SOCKS5 accept socket clone: {}", e))?;
-        // Флаг нужен именно handle, который уходит в accept-loop: на Windows
-        // duplicated SOCKET не наследует nonblocking mode исходного listener.
-        listener.set_nonblocking(true)
-            .map_err(|e| format!("DPI SOCKS5 accept clone nonblocking: {}", e))?;
+        let listener = lock(&self.listener, "listener")?
+            .take().ok_or_else(|| "DPI SOCKS5 listener уже передан accept-loop".to_string())?;
+        // Listener не клонируем: accept-loop владеет единственным SOCKET.
+        // Nonblocking уже выставлен bind_at на этом самом дескрипторе.
         let weak = Arc::downgrade(self);
         let stopping = self.stopping.clone();
         let worker = thread::Builder::new().name("dpi-socks-accept".into())

@@ -692,6 +692,14 @@ pub fn owned_winws_is_running() -> bool {
     })
 }
 
+/// Быстрый per-flow readiness без перечисления процессов Windows.
+/// Scope/owner PID устанавливаются spawn и снимаются стопом; строгая проверка
+/// живости остаётся в is_winws_for_apps_running() для статуса и lifecycle.
+pub fn winws_for_apps_scope_active() -> bool {
+    winws_scope() == WinwsScope::BoundedDirectPorts
+        && WINWS_CHILD_PID.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 pub fn is_winws_for_apps_running() -> bool {
     winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws_is_running()
 }

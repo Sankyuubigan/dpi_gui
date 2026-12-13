@@ -232,11 +232,11 @@ impl UdpAssociate {
         Ok(())
     }
 
-    pub fn recv_payload(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+    pub fn recv_payload(&self, buf: &mut [u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
         let (n, _) = self.socket.recv_from(buf)?;
-        let (payload, _) = Self::unwrap(&buf[..n])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok(Some(payload))
+        Self::unwrap(&buf[..n])
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     /// Инкапсулировать датаграмму в SOCKS5 UDP Request header.

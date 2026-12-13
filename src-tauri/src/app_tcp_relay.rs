@@ -17,7 +17,7 @@ use crate::app_socks;
 /// Поднять слушатель релея и блокирующе принимать соединения, пока
 /// `state.stop` не выставлен. Каждое соединение обрабатывается в своём треде.
 pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
-    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, state.relay_port));
+    let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
     let listener = TcpListener::bind(bind)
         .map_err(|e| format!("TCP-релей {}: {}", bind, e))?;
     let udp_state = Arc::clone(&state);
@@ -35,11 +35,35 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, peer)) => {
-                let st = Arc::clone(&state);
-                std::thread::Builder::new()
+                let Ok(local_addr) = stream.local_addr() else { continue; };
+                let SocketAddr::V4(local_addr) = local_addr else { continue; };
+                if local_addr.port() != state.relay_port { continue; }
+                let id = state.allocate_relay_id();
+                let Ok(control) = stream.try_clone() else { continue; };
+                let Ok(entry_control) = stream.try_clone() else { continue; };
+                let handle_state = Arc::clone(&state);
+                let job = std::thread::Builder::new()
                     .name("dpi-app-relay".into())
-                    .spawn(move || handle_connection(stream, peer, st))
-                    .ok();
+                    .spawn(move || {
+                        let guard = crate::app_capture::RelayConnectionGuard::new(
+                            handle_state, id, control,
+                        );
+                        let Some(worker_state) = guard.state_for_worker() else { return; };
+                        handle_connection(stream, peer, worker_state, guard);
+                    });
+                match job {
+                    Ok(job) => {
+                        if let Ok(mut jobs) = state.relay_connections.lock() {
+                            jobs.insert(id, (entry_control, job));
+                        } else {
+                            let _ = job.join();
+                        }
+                    }
+                    Err(e) => {
+                        state.finish_failed_relay_spawn(id);
+                        log::debug!("[AppRouting] TCP relay spawn: {}", e);
+                    }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -92,40 +116,40 @@ impl crate::app_socks::RelayStream for RelayUpstream {
 }
 
 
+/// Отражённый SYN имеет peer=(remote_ip,client_port), а local=(client_ip,relay).
+fn find_exact_stream_flow(
+    state: &CaptureState, peer: SocketAddr, local_addr: SocketAddr,
+) -> Option<crate::app_capture::RelayFlow> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (peer, local_addr) else { return None; };
+    if local.port() != state.relay_port { return None; }
+    state.find_exact_flow(6, local.ip().octets(), peer.port(), peer.ip().octets())
+}
+
 /// Обработать одно соединение от перехваченного процесса.
-fn handle_connection(local: TcpStream, peer: SocketAddr, state: Arc<CaptureState>) {
-    let client = match peer {
-        SocketAddr::V4(client) => client,
-        SocketAddr::V6(_) => {
-            log::warn!("[AppRouting] IPv6-клиент не поддерживается: {}", peer);
-            return;
-        }
+fn handle_connection(
+    local: TcpStream, peer: SocketAddr, state: Arc<CaptureState>,
+    guard: crate::app_capture::RelayConnectionGuard,
+) {
+    let local_addr = match local.local_addr() {
+        Ok(v) => v,
+        Err(_) => { guard.close_stream(); return; }
     };
-    // peer сохранил адрес/порт исходного процесса; local_addr() здесь —
-    // общий relay-listener и не различает одновременные соединения.
-    let remote = wait_for_remote(&state, client);
-    let flow = match remote {
+    let flow = match find_exact_stream_flow(&state, peer, local_addr) {
         Some(v) => v,
         None => {
-            log::warn!(
-                "[AppRouting] релей клиента {}: нет записи о назначении — соединение закрыто (честно, без утечки в обход)",
-                client
-            );
+            state.bump_stat(|s| s.relay_unknown = s.relay_unknown.saturating_add(1));
+            guard.close_stream();
             return;
         }
     };
-    let target = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::from(flow.remote_ip)),
-        flow.remote_port,
-    );
-    // DPI идёт напрямую через выделенный source-port. Нельзя сделать DIRECT
-    // через :0: такой socket не совпадёт с wf-raw и не попадёт в DPI-профиль.
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(flow.remote_ip)), flow.remote_port);
     let upstream = if flow.channel == crate::channels::DPI {
         match crate::dpi_direct::connect_tcp(target) {
             Ok(s) => RelayUpstream::Dpi(s),
             Err(e) => {
                 log::warn!("[AppRouting] DPI direct CONNECT {}: {}", target, e);
                 state.bump_stat(|s| s.errors += 1);
+                guard.close_stream();
                 return;
             }
         }
@@ -136,26 +160,14 @@ fn handle_connection(local: TcpStream, peer: SocketAddr, state: Arc<CaptureState
             Err(e) => {
                 log::warn!("[AppRouting] SOCKS5 CONNECT {}: {}", target, e);
                 state.bump_stat(|s| s.errors += 1);
+                guard.close_stream();
                 return;
             }
         }
     };
     state.bump_stat(|s| s.redirected += 1);
     app_socks::pump(local, upstream);
-}
-
-/// Дождаться появления записи об исходном назначении в таблице флоу.
-fn wait_for_remote(
-    state: &CaptureState,
-    client: std::net::SocketAddrV4,
-) -> Option<crate::app_capture::RelayFlow> {
-    for _ in 0..40 {
-        if let Some(flow) = state.find_by_client(6, client.ip().octets(), client.port()) {
-            return Some(flow);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    None
+    guard.close_stream();
 }
 
 #[cfg(test)]
@@ -181,8 +193,16 @@ mod tests {
                 crate::channels::DPI.into(),
             );
         }
-        let first = wait_for_remote(&state, "192.168.1.5:51000".parse().expect("client 1"));
-        let second = wait_for_remote(&state, "192.168.1.5:51001".parse().expect("client 2"));
+        let first = find_exact_stream_flow(
+            &state,
+            "8.8.8.8:51000".parse().expect("peer 1"),
+            "192.168.1.5:58001".parse().expect("local 1"),
+        );
+        let second = find_exact_stream_flow(
+            &state,
+            "1.1.1.1:51001".parse().expect("peer 2"),
+            "192.168.1.5:58001".parse().expect("local 2"),
+        );
         assert_eq!(first.expect("first flow").remote_ip, [8, 8, 8, 8]);
         assert_eq!(second.expect("second flow").remote_ip, [1, 1, 1, 1]);
     }

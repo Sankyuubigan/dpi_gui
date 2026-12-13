@@ -24,7 +24,12 @@ function PaidPanel({ p }: { p: any }) {
     chState, registry, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
     paidCountriesSorted, onPaidProfile, onAddYaml, onDeleteEntry, onPaidCountry, onPaidHealth,
   } = p;
-  const yaml = ((registry?.profiles || []) as any[]).filter((e) => e.type === "yaml");
+  // Legacy-записи платного реестра (миграция paid_source) могут не иметь type:
+  // платность определяется именем файла, как в paid_names_canonicalize.
+  const yaml = ((registry?.profiles || []) as any[]).filter(
+    (e) => e.type === "yaml"
+      || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
+  );
   const selected = yaml.find((e) => e.file === (chState?.paid_profile || ""));
   return (
     <div className="mt-3 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm">
