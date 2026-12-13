@@ -4,7 +4,7 @@ import { open, confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
 import { Globe, FlaskConical, Loader2, RotateCcw } from "lucide-react";
 import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
-import { channelLiveNote } from "./channels/channelNote";
+import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
 
 /** Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
  *  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -648,7 +648,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
       interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
       onInterceptToggle: toggleChannelIntercept, relayBusy,
       testResult: testCache.results[testKeyFor(c.id)], testRunning: testCache.running,
-      portDraft, livePort: c.kind === "dpi" ? c.dpi?.bound_port ?? null : ch?.proxy_port,
+      portDraft, livePort: c.kind === "dpi" ? c.dpi?.bound_port ?? null : channelRuntimePort(ch, c.id),
       dpiProbe, dpiProbeBusy, dpiProbeTarget, onProbeDpi: probeDpi,
       onDpiProbeTarget: (field: "host" | "port", value: string) =>
         setDpiProbeTarget((target) => ({ ...target, [field]: value })),

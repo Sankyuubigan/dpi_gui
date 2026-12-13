@@ -1,5 +1,22 @@
 // Краткая строка живого туннеля. ch=null — нормальное временное состояние
 // между независимыми опросами channel_status и channels_state, не исключение.
+function isValidPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/** Порт именно этой карточки, а не primary или настроенный порт до рестарта. */
+export function channelRuntimePort(ch: any, channelId: string): number | null {
+  const instances = Array.isArray(ch?.instances) ? ch.instances : [];
+  const instance = instances.find((candidate: any) =>
+    candidate?.id === channelId && candidate?.running === true
+  );
+  return isValidPort(instance?.port) ? instance.port : null;
+}
+
+export function localSocksAddress(port: number | null): string | null {
+  return isValidPort(port) ? `socks5://127.0.0.1:${port}` : null;
+}
+
 export function channelLiveNote(id: string, ch: any): string | null {
   if (!ch) return null;
   if (id === "dpi") return ch.dpi_note || "DPI-обход на уровне пакетов";

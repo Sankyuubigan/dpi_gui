@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
+import { localSocksAddress } from "./channelNote";
 
 export type Card = {
   id: string;
@@ -50,10 +51,13 @@ export default function ChannelCard({ p }: { p: any }) {
   const retryDpi = c.kind === "dpi" && c.enabled && !isLive;
   const enableAction = retryDpi || !isLive;
   const socksAddress = c.dpi?.socks_address || `socks5://127.0.0.1:${c.port}`;
+  const liveSocksAddress = isLive && c.kind !== "dpi" && c.has_socks_port
+    ? localSocksAddress(p.livePort ?? null)
+    : null;
 
-  async function copyDpiAddress() {
+  async function copyAddress(address: string) {
     try {
-      await navigator.clipboard.writeText(socksAddress);
+      await navigator.clipboard.writeText(address);
       setCopyResult("Адрес скопирован.");
     } catch {
       setCopyResult("Не удалось скопировать адрес; выдели его вручную.");
@@ -176,12 +180,30 @@ export default function ChannelCard({ p }: { p: any }) {
         </div>
       )}
 
+      {liveSocksAddress && (
+        <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-gray-600">Адрес для подключения:</span>
+            <code className="text-gray-900 select-all">127.0.0.1:{p.livePort}</code>
+            <button
+              onClick={() => copyAddress(liveSocksAddress)}
+              title="Скопировать SOCKS5-адрес этого живого канала"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-white text-xs"
+            >
+              <Copy size={12} /> Копировать
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-gray-600">SOCKS5 · фактический mixed listener этого канала.</p>
+          {copyResult && <p className="mt-1 text-xs text-gray-500">{copyResult}</p>}
+        </div>
+      )}
+
       {c.kind === "dpi" && (
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm">
           <div className="flex items-center gap-2 flex-wrap">
             <code className="text-gray-900 select-all">{socksAddress}</code>
             <button
-              onClick={copyDpiAddress}
+              onClick={() => copyAddress(socksAddress)}
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-gray-300 text-gray-600 hover:bg-white text-xs"
             >
               <Copy size={12} /> Копировать

@@ -15,7 +15,7 @@ const compiled = ts.transpileModule(source, {
 assert.equal(compiled.diagnostics?.length || 0, 0, "channelNote.ts должен компилироваться");
 const loaded = { exports: {} };
 new Function("module", "exports", compiled.outputText)(loaded, loaded.exports);
-const { channelLiveNote } = loaded.exports;
+const { channelLiveNote, channelRuntimePort, localSocksAddress } = loaded.exports;
 
 test("недоступный статус ch=null безопасен для всех каналов", () => {
   for (const id of ["paid", "dpi", "wg", "warp", "awg", "pawg", "psiphon", "unknown"]) {
@@ -78,6 +78,108 @@ test("«Починка сайтов» содержит все операции �
     assert.ok(appSource.includes(listener), `App должен сохранять listener ${listener}`);
   }
   assert.ok(!appSource.includes("sendToSiteFix"), "выбор домена не должен переключать уже открытую вкладку");
+});
+
+// Адрес живого listener: primary и сохранённый порт не являются SSOT карточки.
+const instanceStatus = {
+  proxy_port: 7897,
+  instances: [
+    { id: "paid", port: 7897, running: true },
+    { id: "warp", port: 39123, running: true },
+  ],
+};
+for (const [id, value] of Object.entries({ channelRuntimePort, localSocksAddress })) {
+  assert.equal(typeof value, "function", `экспорт ${id} должен существовать`);
+}
+
+test("при двух живых каналах адрес берётся у своего instance, не primary", () => {
+  assert.equal(channelRuntimePort(instanceStatus, "paid"), 7897);
+  assert.equal(channelRuntimePort(instanceStatus, "warp"), 39123);
+});
+
+test("остановленный, отсутствующий или невалидный instance не даёт адрес", () => {
+  for (const status of [
+    null, {}, { instances: null }, { instances: {} }, { proxy_port: 7897 },
+    { instances: [{ id: "warp", port: 39123, running: false }] },
+    { instances: [{ id: "paid", port: 39123, running: true }] },
+    { instances: [{ id: "warp", port: 39123 }] },
+    { instances: [{ id: "warp", running: true }] },
+  ]) {
+    assert.equal(channelRuntimePort(status, "warp"), null, JSON.stringify(status));
+  }
+  for (const port of [0, -1, 65536, 1.5, "39123", null, true]) {
+    assert.equal(channelRuntimePort({ instances: [{ id: "warp", port, running: true }] }, "warp"), null);
+    assert.equal(localSocksAddress(port), null);
+  }
+});
+
+test("formatter не подменяет фактический runtime-порт", () => {
+  assert.equal(localSocksAddress(39123), "socks5://127.0.0.1:39123");
+  assert.equal(localSocksAddress(null), null);
+});
+
+// Рендер самой карточки, не текстовое совпадение в JSX: backend/GUI не запускаются.
+const React = require("react");
+const ReactDOMServer = require("react-dom/server");
+const cardSource = readSource("src/components/channels/ChannelCard.tsx");
+assert.ok(readSource("src/components/ChannelTab.tsx").includes("channelRuntimePort(ch, c.id)"));
+const cardCompiled = ts.transpileModule(cardSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2020,
+    jsx: ts.JsxEmit.ReactJSX,
+    esModuleInterop: true,
+  },
+  reportDiagnostics: true,
+});
+assert.equal(cardCompiled.diagnostics?.length || 0, 0, "ChannelCard.tsx должен транспилироваться");
+const cardModule = { exports: {} };
+const cardRequire = (id) => {
+  if (id === "./Panels") return { __esModule: true, default: () => null, InterceptBlock: () => null };
+  if (id === "./TestIcons") return { TestStatusIcons: () => null };
+  if (id === "./channelNote") return loaded.exports;
+  return require(id);
+};
+new Function("require", "module", "exports", cardCompiled.outputText)(cardRequire, cardModule, cardModule.exports);
+const ChannelCard = cardModule.exports.default;
+const baseCard = {
+  id: "warp", title: "Тестовый канал", kind: "warp",
+  has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: false,
+  needs: "", port: 7898, api_port: 9098, enabled: true, running: true,
+};
+function renderCard(overrides = {}) {
+  const props = {
+    card: baseCard, isLive: true, isDead: false, channelBusy: false,
+    missing: "", testResult: null, testRunning: false, liveNote: null,
+    portDraft: {}, livePort: channelRuntimePort(instanceStatus, "warp"),
+    dpiProbe: null, dpiProbeBusy: false, dpiProbeTarget: { host: "example.com", port: "80" },
+    onEnable() {}, onRetest() {}, onPortDraft() {}, onSavePort() {},
+    onProbeDpi() {}, onDpiProbeTarget() {},
+    ...overrides,
+  };
+  return ReactDOMServer.renderToStaticMarkup(React.createElement(ChannelCard, { p: props }));
+}
+
+test("карточка рисует адрес живого канала, а DPI и отсутствие runtime порта обработаны", () => {
+  const live = renderCard();
+  assert.ok(live.includes("Адрес для подключения:"), live);
+  assert.ok(live.includes("127.0.0.1:39123"), live);
+  assert.ok(live.includes("Копировать"), live);
+  const unknown = renderCard({ livePort: channelRuntimePort({ instances: [] }, "warp") });
+  assert.ok(!unknown.includes("Адрес для подключения:"), unknown);
+  const dpi = renderCard({
+    card: {
+      ...baseCard, id: "dpi", kind: "dpi", has_mihomo_api: false,
+      supports_pac: false, api_port: 0, port: 7903,
+      dpi: {
+        phase: "ready", configured_port: 7903, bound_port: 39125,
+        socks_address: "socks5://127.0.0.1:39125", resolver: "direct", last_error: null,
+      },
+    },
+    livePort: 39125,
+  });
+  assert.ok(dpi.includes("socks5://127.0.0.1:39125"), dpi);
+  assert.ok(dpi.includes("TCP probe"), dpi);
 });
 
 // Доменные RoutingModes удалены, но браузерный PAC — самостоятельная функция.
