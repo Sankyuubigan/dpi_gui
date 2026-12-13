@@ -1,7 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import ControlTab from "./components/ControlTab";
 import ChannelTab from "./components/ChannelTab";
 import SettingsTab from "./components/SettingsTab";
 import SiteFixTab from "./components/SiteFixTab";
@@ -75,8 +74,7 @@ export interface AnalysisStatus {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState("control");
-  const [isRunning, setIsRunning] = useState(false);
+  const [activeTab, setActiveTab] = useState("channel");
   const [profiles, setProfiles] = useState<any[]>([]);
   const [config, setConfig] = useState<any>({ selected_profile: "", game_filter: false });
   const [testingUrl, setTestingUrl] = useState("youtube.com");
@@ -96,7 +94,7 @@ export default function App() {
   const [analysisResult, setAnalysisResult] = useState<{ domain: string; report: string } | null>(null);
   const [dnsPick, setDnsPick] = useState<DnsPickResult | null>(null);
 
-  // Лог и список подозрений живут ЗДЕСЬ, в App, а НЕ в ControlTab:
+  // Лог и список подозрений живут ЗДЕСЬ, в App, а НЕ в NetworkErrors:
   // App никогда не размонтируется при смене вкладок, поэтому лог сохраняется
   // на всё время работы приложения (PRP §7.1, баг «лог чистится при смене вкладки»).
   const [logs, setLogs] = useState<string[]>([]);
@@ -227,9 +225,6 @@ export default function App() {
           `[Старт] Профили загружены: ${loadedProfiles.length} шт.; выбранный профиль: «${loadedConfig?.selected_profile || "—"}»`,
         );
 
-        // Проверяем, запущен ли процесс
-        const status: boolean = await invoke("check_status");
-        setIsRunning(status);
       } catch (e) {
         logMsg(`[Старт] ОШИБКА инициализации: ${e} — конфиг и профили не загружены.`);
         console.error("Initialization error:", e);
@@ -237,26 +232,7 @@ export default function App() {
     }
     init();
 
-    // Периодическая проверка статуса
-    const interval = setInterval(async () => {
-      const status: boolean = await invoke("check_status");
-      setIsRunning(status);
-    }, 2000);
-    return () => clearInterval(interval);
   }, []);
-
-  const saveConfig = async (newConfig: any) => {
-    setConfig(newConfig);
-    await invoke("save_config", { config: newConfig });
-  };
-
-  // Перенос домена из списка ошибок сети на вкладку «Починка сайтов»:
-  // подставляем его в поле анализа (testingUrl — SSOT, живёт здесь) и
-  // переключаем вкладку. SiteFixTab смонтируется с уже заполненным полем.
-  const sendToSiteFix = (domain: string) => {
-    setTestingUrl(domain);
-    setActiveTab("sitefix");
-  };
 
   return (
     <div
@@ -266,7 +242,7 @@ export default function App() {
       // 1) поля ввода (input/textarea/contenteditable) — событие НЕ гасим, чтобы
       //    WebView2 показал своё нативное меню («Вставить/Копировать/Выделить
       //    всё»): вставку из буфера выполняет сам WebView2, без JS-чтения буфера;
-      // 2) строки «Ошибок сети» в ControlTab — их onContextMenu делает
+      // 2) строки «Ошибок сети» в NetworkErrors — их onContextMenu делает
       //    stopPropagation, так что этот обработчик для них не срабатывает и
       //    открывается наше ПКМ-меню.
       onContextMenu={(e) => {
@@ -278,16 +254,10 @@ export default function App() {
       {/* Навигация */}
       <div className="flex border-b bg-white shadow-sm">
         <button
-          className={`px-4 py-3 font-semibold ${activeTab === "control" ? "text-blue-600 border-b-2 border-blue-600" : "text-gray-500 hover:text-gray-700"}`}
-          onClick={() => setActiveTab("control")}
-        >
-          Управление
-        </button>
-        <button
           className={`px-4 py-3 font-semibold ${activeTab === "channel" ? "text-blue-600 border-b-2 border-blue-600" : "text-gray-500 hover:text-gray-700"}`}
           onClick={() => setActiveTab("channel")}
         >
-          Канал
+          Каналы
         </button>
         <button
           className={`px-4 py-3 font-semibold ${activeTab === "sitefix" ? "text-blue-600 border-b-2 border-blue-600" : "text-gray-500 hover:text-gray-700"}`}
@@ -311,19 +281,6 @@ export default function App() {
 
       {/* Содержимое вкладок */}
       <div className="flex-1 overflow-auto p-4">
-        {activeTab === "control" && (
-          <ControlTab
-            isRunning={isRunning}
-            profiles={profiles}
-            config={config}
-            saveConfig={saveConfig}
-            suspicions={suspicions}
-            setSuspicions={setSuspicions}
-            analysisMap={analysisMap}
-            logMsg={logMsg}
-            onFixDomain={sendToSiteFix}
-          />
-        )}
         {activeTab === "channel" && (
           <ChannelTab logMsg={logMsg} />
         )}
@@ -341,6 +298,10 @@ export default function App() {
             setAnalysisResult={setAnalysisResult}
             dnsPick={dnsPick}
             setDnsPick={setDnsPick}
+            suspicions={suspicions}
+            setSuspicions={setSuspicions}
+            analysisMap={analysisMap}
+            logMsg={logMsg}
           />
         )}
         {activeTab === "settings" && (

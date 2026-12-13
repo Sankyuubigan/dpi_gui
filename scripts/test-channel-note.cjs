@@ -40,3 +40,42 @@ test("живой AWG выводит состояние туннеля", () => {
     "туннель жив (AWG поверх WARP, выход RU)",
   );
 });
+
+// Регресс 12.12.26: «Управление» удалена, список ошибок со всеми действиями
+// должен жить на общей вкладке «Починка сайтов», а не в старом ControlTab.
+const readSource = (relative) => fs.readFileSync(path.join(__dirname, "..", relative), "utf8");
+const appSource = readSource("src/App.tsx");
+const siteFixSource = readSource("src/components/SiteFixTab.tsx");
+const errorsSource = readSource("src/components/NetworkErrors.tsx");
+
+test("первой вкладкой являются «Каналы», а старого «Управления» нет", () => {
+  assert.match(appSource, /\[activeTab, setActiveTab\] = useState\("channel"\)/);
+  assert.match(appSource, />\s*Каналы\s*<\/button>/);
+  assert.ok(!appSource.includes('activeTab === "control"'));
+  assert.ok(!appSource.includes("./components/ControlTab"), "старый ControlTab не должен подключаться");
+  assert.ok(!fs.existsSync(path.join(__dirname, "../src/components/ControlTab.tsx")), "ControlTab не должен оставаться мёртвым файлом");
+  for (const command of ["start_bypass", "stop_bypass", "check_status"]) {
+    assert.ok(!appSource.includes(command), `UI без «Управления» не должен вызывать ${command}`);
+  }
+});
+
+test("«Починка сайтов» содержит все операции над ошибками сети", () => {
+  assert.ok(siteFixSource.includes('NetworkErrors from "./NetworkErrors"'));
+  assert.ok(siteFixSource.includes("<NetworkErrors"));
+  for (const prop of ["suspicions={suspicions}", "setSuspicions={setSuspicions}", "analysisMap={analysisMap}", "logMsg={logMsg}", "onFixDomain={setUrl}", "hostsRevision={hostsRevision}"]) {
+    assert.ok(siteFixSource.includes(prop), `SiteFixTab должен передать ${prop}`);
+  }
+  for (const command of ["run_mass_analysis", "apply_solution", "apply_solutions_batch", "hosts_entries_for_domains"]) {
+    assert.ok(errorsSource.includes(`"${command}"`), `потеряна команда ${command}`);
+  }
+  for (const action of ["Массовый анализ", "Починить все", "Копировать все", "Очистить", "openContextMenu", "e.stopPropagation()"]) {
+    assert.ok(errorsSource.includes(action), `потеряно действие ${action}`);
+  }
+  for (const legacy of ["start_bypass", "stop_bypass", "Настройки запуска"]) {
+    assert.ok(!errorsSource.includes(legacy), `в компоненте ошибок осталась старая панель: ${legacy}`);
+  }
+  for (const listener of ['"domain_discovery"', '"analysis_progress"']) {
+    assert.ok(appSource.includes(listener), `App должен сохранять listener ${listener}`);
+  }
+  assert.ok(!appSource.includes("sendToSiteFix"), "выбор домена не должен переключать уже открытую вкладку");
+});

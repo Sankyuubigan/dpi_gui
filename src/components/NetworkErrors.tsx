@@ -1,35 +1,30 @@
 import { useState, useEffect, type Dispatch, type SetStateAction, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Play, Square, Eye, Terminal, Trash2, Search, Copy,
+  Eye, Terminal, Trash2, Search, Copy,
   Loader2, CheckCircle2, XCircle, Clock3, Wrench,
 } from "lucide-react";
 import { reasonToHuman } from "./reasonText";
 import type { Suspicion, AnalysisStatus } from "../App";
 
-export default function ControlTab({
-  isRunning,
-  profiles,
-  config,
-  saveConfig,
+export default function NetworkErrors({
   suspicions,
   setSuspicions,
   analysisMap,
   logMsg,
   onFixDomain,
+  hostsRevision,
 }: {
-  isRunning: boolean;
-  profiles: any[];
-  config: any;
-  saveConfig: (c: any) => void;
   suspicions: Suspicion[];
   setSuspicions: Dispatch<SetStateAction<Suspicion[]>>;
   /// Статусы анализа по доменам (события analysis_progress): бейдж в строке
   /// и данные для кнопки «Починить».
   analysisMap: Record<string, AnalysisStatus>;
   logMsg: (msg: string) => void;
-  /// Перенести домен на вкладку «Починка сайтов» (подстановка в поле анализа).
+  /// Подставить домен в поле анализа на той же вкладке «Починка сайтов».
   onFixDomain: (domain: string) => void;
+  /// Меняется только после успешной записи/удаления hosts на этой же вкладке.
+  hostsRevision: number;
 }) {
   // Выбранная позиция в списке ошибок (домен). null = ничего не выбрано.
   const [selectedDomain, setSelectedDomain] = useState<string | null>(null);
@@ -55,9 +50,9 @@ export default function ControlTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [ctxMenu]);
 
-  // Записи hosts для доменов списка: перечитываются с дебаунсом при изменении
-  // списка и при каждом заходе на вкладку (компонент монтируется заново),
-  // иначе чип соврал бы после ручных правок hosts на другой вкладке.
+  // При изменении списка, повторном входе и успешной правке hosts на этой же
+  // вкладке: подтверждённый backend-ответ меняет hostsRevision в SiteFixTab.
+  // Без revision чип оставался бы со старым hosts-статусом.
   useEffect(() => {
     if (suspicions.length === 0) {
       setHostsMap({});
@@ -72,7 +67,7 @@ export default function ControlTab({
     }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [suspicions]);
+  }, [suspicions, hostsRevision]);
 
   // Очистка ТОЛЬКО выбранной позиции: удаляем её из списка ошибок, остальные
   // остаются. Если с того же домена снова придут ошибки — детектор добавит
@@ -85,12 +80,12 @@ export default function ControlTab({
     setSelectedDomain(null);
   };
 
-  // «Анализ»: отправить выбранный домен на вкладку «Починка сайтов» —
-  // он подставится в поле анализа, юзер запускает «Анализ сайта / IP» сам.
+  // «Анализ»: подставить выбранный домен в поле этой же вкладки.
+  // Пользователь сам запускает «Анализ сайта / IP» — автоанализа нет.
   const sendDomainToFix = () => {
     if (!selectedDomain) return;
     const domain = selectedDomain;
-    logMsg(`Ошибки сети: домен ${domain} отправлен на вкладку «Починка сайтов»`);
+    logMsg(`Ошибки сети: домен ${domain} подставлен в поле анализа`);
     onFixDomain(domain);
   };
 
@@ -249,91 +244,8 @@ export default function ControlTab({
       : "Ошибки сети: не удалось скопировать список в буфер обмена");
   };
 
-  const handleStart = async () => {
-    if (!config.selected_profile) {
-      logMsg("ОШИБКА: Выберите профиль обхода!");
-      return;
-    }
-    try {
-      logMsg("Запуск службы...");
-      const result: string = await invoke("start_bypass", {
-        profileName: config.selected_profile,
-        gameFilter: config.game_filter
-      });
-      logMsg(result);
-    } catch (e: any) {
-      logMsg(`Ошибка запуска: ${e}`);
-    }
-  };
-
-  const handleStop = async () => {
-    try {
-      logMsg("Остановка процессов...");
-      const result: string = await invoke("stop_bypass");
-      logMsg(result);
-      logMsg("Статус: ОСТАНОВЛЕНО");
-    } catch (e: any) {
-      logMsg(`Ошибка остановки: ${e}`);
-    }
-  };
-
   return (
     <div className="flex flex-col h-full gap-4">
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
-        <div>
-          <h2 className="text-xl font-bold text-gray-800">Статус работы</h2>
-          <div className="flex items-center gap-2 mt-2">
-            <div className={`w-3 h-3 rounded-full ${isRunning ? 'bg-green-500' : 'bg-red-500'}`}></div>
-            <span className={`font-semibold ${isRunning ? 'text-green-600' : 'text-red-600'}`}>
-              {isRunning ? 'ПРОЦЕСС АКТИВЕН' : 'ОСТАНОВЛЕНО'}
-            </span>
-          </div>
-        </div>
-        <div className="flex gap-3">
-          <button
-            onClick={handleStart}
-            disabled={isRunning}
-            className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white px-6 py-3 rounded-lg font-bold transition-colors"
-          >
-            <Play size={20} /> ЗАПУСТИТЬ
-          </button>
-          <button
-            onClick={handleStop}
-            className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-6 py-3 rounded-lg font-bold transition-colors"
-          >
-            <Square size={20} /> ОСТАНОВИТЬ
-          </button>
-        </div>
-      </div>
-
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-        <h3 className="font-bold mb-4">Настройки запуска</h3>
-        <div className="flex flex-col gap-4">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Единый профиль обхода (для всех списков)</label>
-            <select
-              value={config.selected_profile || ""}
-              onChange={(e) => saveConfig({...config, selected_profile: e.target.value})}
-              className="w-full border-gray-300 rounded-md shadow-sm p-2 border focus:border-blue-500 focus:ring-blue-500"
-            >
-              <option value="" disabled>-- Выберите профиль --</option>
-              {profiles.map((p: any) => (
-                <option key={p.name} value={p.name}>{p.name}</option>
-              ))}
-            </select>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              id="gameFilter"
-              checked={config.game_filter || false}
-              onChange={(e) => saveConfig({...config, game_filter: e.target.checked})}
-              className="w-4 h-4 text-blue-600 rounded border-gray-300"
-            />
-            <label htmlFor="gameFilter" className="text-gray-700">Включить игровой фильтр портов (1024-65535)</label>
-          </div>
-        </div>
-      </div>
 
       {/* СПИСОК ОШИБОК СЕТИ: строка на домен, дедуп по домену, повтор
           обновляет счётчик/время строке. Клик по строке — выбор позиции;
@@ -569,7 +481,7 @@ export default function ControlTab({
             <button
               onClick={sendDomainToFix}
               className="w-full flex items-center gap-2 px-3 py-2 text-sm text-gray-700 hover:bg-purple-50 hover:text-purple-700 transition-colors"
-              title="Перенести домен на вкладку «Починка сайтов» — там запустится «Анализ сайта / IP»"
+              title="Подставить домен в поле «Анализ сайта / IP»; запуск анализа — отдельной кнопкой"
             >
               <Search size={14} /> Анализ
             </button>

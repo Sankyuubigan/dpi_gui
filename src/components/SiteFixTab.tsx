@@ -4,8 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import { Search, Globe, FileEdit, Trash2, Wrench, Square, Cookie, FolderOpen } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useTestingLog } from "./useTestingLog";
+import NetworkErrors from "./NetworkErrors";
 import { OP_DNS_PICK, OP_SITE_ANALYSIS, runOp } from "../ops";
-import type { DnsPickResult, SiteSolution } from "../App";
+import type { DnsPickResult, SiteSolution, Suspicion, AnalysisStatus } from "../App";
 
 /// Формирование строки результата «Подбора DNS» — SSOT для лога (runDnsPick)
 /// и области результатов: текст и цвет везде одинаковые. Тексты пометок
@@ -45,7 +46,7 @@ const LEVEL_TEXT_CLS: Record<string, string> = {
 /// Вкладка «Починка сайтов»: анализ одного домена (с опциональным
 /// принудительным подбором DNS-адреса) и точечная правка hosts. Тесты
 /// профилей и диагностика живут в разделе «Настройки» (ProfilesSection).
-export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solution, setSolution, activeOp, setActiveOp, analysisResult, setAnalysisResult, dnsPick, setDnsPick }: {
+export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solution, setSolution, activeOp, setActiveOp, analysisResult, setAnalysisResult, dnsPick, setDnsPick, suspicions, setSuspicions, analysisMap, logMsg }: {
   url: string;
   setUrl: Dispatch<SetStateAction<string>>;
   isTesting: boolean;
@@ -66,7 +67,12 @@ export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solut
   /// запущен заново. Живёт в App — переживает смену вкладок.
   dnsPick: DnsPickResult | null;
   setDnsPick: Dispatch<SetStateAction<DnsPickResult | null>>;
+  suspicions: Suspicion[];
+  setSuspicions: Dispatch<SetStateAction<Suspicion[]>>;
+  analysisMap: Record<string, AnalysisStatus>;
+  logMsg: (msg: string) => void;
 }) {
+  const [hostsRevision, setHostsRevision] = useState(0);
   const [hostsIp, setHostsIp] = useState("");
 
   // Кукисы из браузера (PRP 08.11.26): rookie читает выбранную юзером
@@ -274,6 +280,7 @@ export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solut
         domain,
       });
       appendEntry(msg, "ok");
+      setHostsRevision((revision) => revision + 1);
 
       appendEntry(`[hosts] Проверка HTTPS: открывается ли ${domain} через ${hostsIp.trim()}...`, "info");
       try {
@@ -310,6 +317,7 @@ export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solut
     try {
       const msg: string = await invoke("remove_hosts_entry", { domain });
       appendEntry(msg, "info");
+      setHostsRevision((revision) => revision + 1);
     } catch (e: any) {
       appendEntry(`[hosts] Ошибка удаления: ${e}`, "fail");
     } finally {
@@ -319,11 +327,20 @@ export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solut
 
   return (
     <div className="flex flex-col h-full gap-4">
+      <NetworkErrors
+        suspicions={suspicions}
+        setSuspicions={setSuspicions}
+        analysisMap={analysisMap}
+        logMsg={logMsg}
+        onFixDomain={setUrl}
+        hostsRevision={hostsRevision}
+      />
       <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
         <h2 className="text-xl font-bold text-gray-800 mb-4">Починка сайтов</h2>
         <p className="text-gray-500 mb-4 text-sm">
-          Диагностика одного домена: анализ соединения, подбор рабочего
-          DNS-сервера и точечная правка hosts.
+          Общая диагностика сети и домена: анализ соединения, подбор рабочего
+          DNS-сервера и точечная правка hosts. Решения не одинаковы для всех
+          каналов: списки относятся к DPI/winws, DNS и hosts — к маршрутизации клиента.
         </p>
 
         <div className="flex gap-2 mb-4">
