@@ -27,6 +27,9 @@ export type Card = {
     socks_address: string | null;
     resolver: string;
     last_error: string | null;
+    stop_error?: string | null;
+    active_leases?: { tcp: number; udp: number };
+    pending_workers?: number;
   };
 };
 
@@ -48,8 +51,14 @@ export default function ChannelCard({ p }: { p: any }) {
   const c: Card = card;
   const [copyResult, setCopyResult] = useState("");
   const experimental = c.kind !== "paid";
-  const retryDpi = c.kind === "dpi" && c.enabled && !isLive;
-  const enableAction = retryDpi || !isLive;
+  const dpiStopError = c.kind === "dpi" && !isLive && Boolean(c.dpi?.stop_error);
+  const retryDpi = c.kind === "dpi" && c.enabled && !isLive && !dpiStopError;
+  // Одна кнопка-тоггл (14.12.26): live или незавершённый stop → on=false,
+  // иначе on=true. Второй кнопки «Отключить» больше нет.
+  const enableAction = isLive || dpiStopError ? false : true;
+  const dpiCounters = c.kind === "dpi" && c.dpi
+    ? `workers=${c.dpi.pending_workers ?? 0}, lease TCP/UDP ${c.dpi.active_leases?.tcp ?? 0}/${c.dpi.active_leases?.udp ?? 0}`
+    : "";
   const socksAddress = c.dpi?.socks_address || `socks5://127.0.0.1:${c.port}`;
   const liveSocksAddress = isLive && c.kind !== "dpi" && c.has_socks_port
     ? localSocksAddress(p.livePort ?? null)
@@ -81,7 +90,15 @@ export default function ChannelCard({ p }: { p: any }) {
             }
           >
             {isLive && <CheckCircle2 size={12} />}
-            {isLive ? "ВКЛЮЧЁН" : isDead ? "ОШИБКА ЗАПУСКА" : retryDpi ? "НЕ ЗАПУЩЕН" : "ВЫКЛЮЧЕН"}
+            {isLive
+              ? "ВКЛЮЧЁН"
+              : dpiStopError
+                ? "ОШИБКА ВЫКЛЮЧЕНИЯ"
+                : isDead
+                  ? "ОШИБКА ЗАПУСКА"
+                  : retryDpi
+                    ? "НЕ ЗАПУЩЕН"
+                    : "ВЫКЛЮЧЕН"}
           </span>
           {experimental && (
             <span
@@ -103,26 +120,19 @@ export default function ChannelCard({ p }: { p: any }) {
               <RotateCcw size={12} /> тест
             </button>
           )}
-          {retryDpi && (
-            <button
-              onClick={() => onEnable(c.id, false)}
-              disabled={channelBusy}
-              className="px-3 py-2 rounded-md border border-gray-300 text-gray-600 text-xs font-semibold"
-            >
-              Отключить
-            </button>
-          )}
           <button
             onClick={() => onEnable(c.id, enableAction)}
-            disabled={channelBusy || (!isLive && Boolean(missing))}
+            disabled={channelBusy || (!isLive && !dpiStopError && Boolean(missing))}
             title={
               isLive
                 ? "Выключить канал"
-                : retryDpi
-                  ? "Повторить запуск DPI listener и scoped winws"
-                  : missing
-                    ? `Канал не готов: ${missing}`
-                    : "Включить канал"
+                : dpiStopError
+                  ? `Повторить остановку и освобождение занятых ресурсов (${dpiCounters})`
+                  : retryDpi
+                    ? "Повторить запуск DPI listener и scoped winws"
+                    : missing
+                      ? `Канал не готов: ${missing}`
+                      : "Включить канал"
             }
             className={
               "inline-flex items-center gap-2 px-4 py-2 rounded-md font-bold text-sm transition-colors " +
@@ -134,7 +144,7 @@ export default function ChannelCard({ p }: { p: any }) {
             }
           >
             {channelBusy ? <Loader2 size={14} className="animate-spin" /> : null}
-            {isLive ? "Выключить" : retryDpi ? "Повторить" : "Включить"}
+            {isLive ? "Выключить" : dpiStopError ? "Повторить выключение" : "Включить"}
           </button>
         </div>
       </div>
@@ -252,7 +262,8 @@ export default function ChannelCard({ p }: { p: any }) {
           {p.dpiProbe?.error && <p className="mt-1 text-xs text-red-700">TCP probe: {p.dpiProbe.error}</p>}
           {c.dpi?.last_error && (
             <p className="mt-2 text-xs text-red-700">
-              {isLive ? "Последняя ошибка конфигурации: " : "Ошибка DPI: "}{c.dpi.last_error}
+              {dpiStopError ? "Ошибка выключения DPI (обход не запущен, часть ресурсов ещё занята): "
+                : isLive ? "Последняя ошибка конфигурации: " : "Ошибка DPI: "}{c.dpi.last_error}
             </p>
           )}
         </div>

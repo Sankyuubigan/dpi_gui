@@ -182,6 +182,61 @@ test("карточка рисует адрес живого канала, а DPI
   assert.ok(dpi.includes("TCP probe"), dpi);
 });
 
+test("dpi отличает ошибку выключения от ошибки запуска", () => {
+  const dpiBase = {
+    ...baseCard, id: "dpi", kind: "dpi", has_mihomo_api: false,
+    supports_pac: false, api_port: 0, port: 7903,
+    enabled: true, running: false,
+  };
+  const stoppedWithError = renderCard({
+    card: {
+      ...dpiBase,
+      dpi: {
+        phase: "error", configured_port: 7903, bound_port: null,
+        socks_address: null, resolver: "", last_error: "ещё активно TCP/UDP lease 1/0",
+        stop_error: "ещё активно TCP/UDP lease 1/0",
+      },
+    },
+    isLive: false, isDead: true,
+  });
+  assert.ok(stoppedWithError.includes("ОШИБКА ВЫКЛЮЧЕНИЯ"), stoppedWithError);
+  assert.ok(stoppedWithError.includes("Повторить выключение"), stoppedWithError);
+  assert.ok(stoppedWithError.includes("обход не запущен, часть ресурсов ещё занята"), stoppedWithError);
+  assert.ok(!stoppedWithError.includes("ОШИБКА ЗАПУСКА"), stoppedWithError);
+  // Одна кнопка (14.12.26): отдельной второй кнопки «Отключить» нет ни в
+  // stop_failed, ни в обычном off-состоянии; главная кнопка — единственный тоггл.
+  assert.ok(!stoppedWithError.includes("Отключить"), stoppedWithError);
+  const offCard = renderCard({
+    card: { ...dpiBase, enabled: false, dpi: { ...dpiBase.dpi, phase: "disabled", last_error: null, stop_error: null } },
+    isLive: false, isDead: false,
+  });
+  assert.ok(offCard.includes("Включить"), offCard);
+  assert.ok(!offCard.includes("Отключить"), offCard);
+  const liveDpi = renderCard({
+    card: { ...dpiBase, running: true, dpi: { phase: "running", configured_port: 7903, bound_port: 7903, socks_address: "socks5://127.0.0.1:7903", resolver: "direct", last_error: null, stop_error: null } },
+    isLive: true, isDead: false,
+  });
+  assert.ok(liveDpi.includes("Выключить"), liveDpi);
+  assert.ok(!liveDpi.includes("Отключить"), liveDpi);
+  assert.ok(!cardSource.includes(">Отключить<") && !cardSource.includes(">\n              Отключить"), "в разметке карточки не должно быть второй кнопки");
+
+  const startError = renderCard({
+    card: {
+      ...dpiBase,
+      dpi: {
+        phase: "error", configured_port: 7903, bound_port: null,
+        socks_address: null, resolver: "", last_error: "bind failed", stop_error: null,
+      },
+    },
+    isLive: false, isDead: true,
+  });
+  assert.ok(startError.includes("ОШИБКА ЗАПУСКА"), startError);
+  assert.ok(!startError.includes("ОШИБКА ВЫКЛЮЧЕНИЯ"), startError);
+  const channelTab = readSource("src/components/ChannelTab.tsx");
+  assert.ok(channelTab.includes("Канал: выключение не удалось"));
+  assert.ok(!channelTab.includes("Канал: переключение не удалось"));
+});
+
 // Доменные RoutingModes удалены, но браузерный PAC — самостоятельная функция.
 test("группового роутера нет, а PAC и перехват программ сохранены", () => {
   const settings = readSource("src/components/SettingsTab.tsx");

@@ -16,6 +16,26 @@ fn fixture_server() -> Arc<DpiSocksServer> {
     DpiSocksServer::start_test(Arc::new(FixtureResolver)).expect("loopback fixture")
 }
 
+/// Одна кнопка «Выключить» (14.12.26): stop, который с первого раза упирается
+/// в гонку завершения (лог 10:46: accept-join 250 мс + живой UDP lease),
+/// дожимается bounded-циклом ВНУТРИ одного вызова — без второго клика.
+/// Чистая остановка с первой попытки не должна стоить лишних попыток.
+#[test]
+fn stop_bounded_retries_transient_failure_within_one_call() {
+    let mut attempts = 0u32;
+    let result = stop_bounded_with(&mut || {
+        attempts += 1;
+        if attempts < 3 { Err(format!("гонка завершения, попытка {}", attempts)) } else { Ok(()) }
+    });
+    assert!(result.is_ok(), "транзиентная гонка обязана дожиматься одним вызовом: {:?}", result);
+    assert_eq!(attempts, 3);
+
+    let mut attempts = 0u32;
+    let result = stop_bounded_with(&mut || { attempts += 1; Ok(()) });
+    assert!(result.is_ok());
+    assert_eq!(attempts, 1, "чистый stop с первого раза — без лишних попыток");
+}
+
 #[test]
 fn failed_new_bind_restores_original_running_metadata_without_process_mutation() {
     let original = fixture_server();
@@ -58,4 +78,43 @@ fn failed_cleanup_retains_both_original_and_prepared_owners_for_retry() {
     assert!(state.pending_cleanup.iter().any(|server| Arc::ptr_eq(server, &prepared)));
     assert!(matches!(state.phase, DpiPhase::Stopping), "ошибка не выдаёт Disabled");
     for server in [original, prepared] { server.stop().expect("fixture workers joined"); }
+}
+
+/// 12-ответ гейт шага 4 (pinned lease): внешний DpiTcpStream жив при stop —
+/// release пула обязан отказать с честной причиной и счётчиками, фаза —
+/// StopFailed; после drop stream повторный stop_local_resources освобождает пул.
+#[test]
+fn pinned_external_lease_blocks_pool_release_until_drop() {
+    use std::io::Read as _;
+    crate::dpi_direct::ensure_source_port_pool().expect("test DPI pool");
+    assert_eq!(crate::dpi_direct::active_leases(), (0, 0));
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("pin server");
+    let addr = listener.local_addr().expect("pin addr");
+    let server_job = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("pin accept");
+        let mut buf = [0u8; 8];
+        let _ = conn.read(&mut buf);
+    });
+    let pinned = crate::dpi_direct::connect_tcp(addr).expect("pinned upstream");
+    assert_eq!(crate::dpi_direct::active_leases(), (1, 0));
+
+    let mut state = DpiRuntime::default();
+    let errors = stop_local_resources(&mut state, true, false);
+    assert_eq!(errors.len(), 1, "один честный отказ release: {:?}", errors);
+    assert!(
+        errors[0].contains("TCP/UDP lease 1/0"),
+        "причина обязана нести счётчики lease: {}", errors[0],
+    );
+    assert!(
+        crate::dpi_direct::source_port_pool_is_active(),
+        "pool не освобождён при живом внешнем lease",
+    );
+
+    drop(pinned);
+    assert_eq!(crate::dpi_direct::active_leases(), (0, 0));
+    let errors = stop_local_resources(&mut state, true, false);
+    assert!(errors.is_empty(), "повторный stop после drop обязан быть чистым: {:?}", errors);
+    assert!(!crate::dpi_direct::source_port_pool_is_active(), "pool освобождён чистым stop");
+    server_job.join().expect("pin server thread");
 }

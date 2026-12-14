@@ -228,6 +228,9 @@ pub fn id_of_live_mode() -> String {
 /// канала горит, только если его инстанс реально поднят (и порт жив). primary
 /// (live_id) остаётся для PAC/легаси-полей.
 pub fn state() -> Value {
+    // Reconcile незавершённого DPI stop — на командной границе и ДО всех
+    // локов конфига (12-ответ): внутри status_json это был бы self-deadlock.
+    crate::dpi_channel::reconcile_stop_failed();
     let st = load_state();
     let paid_profile = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("");
     let live = crate::proxy_core::status();
@@ -313,6 +316,10 @@ fn clear_enabled(st: &mut Value, id: &str) {
 /// Мульти-инстанс: каждый канал имеет свой enabled/intercept-флаг и listener.
 pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, String> {
     descriptor(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    // Reconcile ДО config lock (12-ответ): stop_inner внутри lifecycle берёт
+    // DPI_RUNTIME, а status() под config lock зовёт status_json — обратный
+    // порядок локов запрещён.
+    crate::dpi_channel::reconcile_stop_failed();
     let _config_tx = channel_config_tx()?;
     let before = load_state();
     let was_on = before.get("channels").and_then(|v| v.get(id))
@@ -325,7 +332,21 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
         }
     }
 
-    crate::proxy_core::channel_enable_id(app, id, on)?;
+    if !on && id == DPI {
+        // Одна кнопка «Выключить» (14.12.26): первый stop DPI часто упирается
+        // в гонку завершения (accept-join окно 250 мс + ещё живой UDP lease) —
+        // раньше это давало stop_failed и второй клик «Отключить». Дожимаем
+        // идемпотентный stop bounded-циклом ДО сброса enabled: флаг
+        // сбрасываем только после фактической очистки (как и прежде), но
+        // ожидание — внутри этого же клика, а не вторым нажатием. Финальную
+        // чистоту подтверждаем тем же путём, что и обычный off: proxy_core
+        // для DPI зовёт dpi_channel::stop; успешный bounded-stop уже оставил
+        // фазу Disabled, повторный stop по пустому состоянию идемпотентен.
+        crate::dpi_channel::stop_bounded()?;
+        crate::proxy_core::channel_enable_id(app, id, on)?;
+    } else {
+        crate::proxy_core::channel_enable_id(app, id, on)?;
+    }
     // Не сохраняем snapshot, прочитанный до долгого lifecycle: set_port мог уже
     // измениться и был бы затёрт. Следующая транзакция ждёт на том же mutex.
     let mut next = load_state();

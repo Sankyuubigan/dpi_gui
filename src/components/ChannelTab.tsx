@@ -231,7 +231,7 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
       setChState(st);
       logMsg(on ? `Канал: «${titleFor(id)}» включён.` : "Канал: выключен.");
     } catch (e: any) {
-      logMsg(`Канал: переключение не удалось — ${e}`);
+      logMsg(on ? `Канал: включение не удалось — ${e}` : `Канал: выключение не удалось — ${e}`);
     } finally {
       setChannelBusy(false);
       invoke("channel_status").then(setCh).catch(() => {});

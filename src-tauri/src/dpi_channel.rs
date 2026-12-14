@@ -82,6 +82,76 @@ fn remember_error(state: &mut DpiRuntime, error: String) -> String {
     error
 }
 
+/// Stop не завершился чисто: фаза StopFailed, bound/address скрыты, причина
+/// одновременно в last_error (общая диагностика) и stop_error (UI «Ошибка
+/// выключения»). Сервер НЕ выбрасывается — повторный stop дожмёт его handles.
+fn remember_stop_failed(state: &mut DpiRuntime, error: String) -> String {
+    state.phase = DpiPhase::StopFailed;
+    state.bound_port = None;
+    state.socks_address = None;
+    state.last_error = Some(error.clone());
+    state.stop_error = Some(error.clone());
+    error
+}
+
+/// Живые relay-воркеры DPI capture (12-ответ): pending_registration или
+/// ещё не завершённый drain. None = capture-state отсутствует (чисто).
+fn pending_dpi_workers() -> usize {
+    crate::app_capture::state_for(crate::channels::DPI)
+        .map(|state| state.pending_relay_workers())
+        .unwrap_or(0)
+}
+
+/// Автоповтор незавершённого stop на командной границе (12-ответ, отклонённая
+/// альтернатива — из status_json: self-deadlock под CHANNEL_CONFIG_TX).
+/// Зовётся из channels::state()/enable() ДО взятия config lock. Идемпотентно:
+/// при phase != StopFailed — no-op; ошибки только в лог, состояние честно
+/// остаётся StopFailed до чистой остановки.
+pub fn reconcile_stop_failed() {
+    let failed = DPI_RUNTIME.lock().map(|state| state.phase == DpiPhase::StopFailed).unwrap_or(false);
+    if !failed { return; }
+    match stop_inner(true) {
+        Ok(()) => log::info!("[DPI] reconcile: отложенный stop завершён чисто"),
+        Err(error) => log::warn!("[DPI] reconcile: stop всё ещё не завершён: {}", error),
+    }
+}
+
+/// Одна кнопка «Выключить» DPI (14.12.26): первый stop часто упирается в
+/// гонку завершения — accept-join окно 250 мс при живом трафике и ещё живой
+/// UDP lease на момент проверки пула (лог 10:46/10:47). Раньше пользователь
+/// жал второй клик «Отключить». Здесь идемпотентный stop дожимается
+/// bounded-циклом в рамках ОДНОГО вызова: только чистый результат считается
+/// успешным выключением; к дедлайну — честная последняя ошибка, фаза
+/// остаётся StopFailed (повторный клик/статус-reconcile дожму́т снова).
+pub fn stop_bounded() -> Result<(), String> {
+    stop_bounded_with(&mut || stop_inner(true))
+}
+
+/// Bounded-цикл одного клика: ВАЖНО — замыкание НЕ должно удерживать
+/// DPI_RUNTIME guard между попытками (stop_inner берёт его сам на попытку).
+fn stop_bounded_with(stop: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match stop() {
+            Ok(()) => {
+                if attempts > 1 {
+                    log::info!("[DPI] stop завершён чисто после {} попыток в рамках одного клика", attempts);
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                log::debug!("[DPI] stop попытка {} не завершена, повторяем в bounded-цикле: {}", attempts, error);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+}
+
 /// Останавливаем зарегистрированные сессии до transparent capture и пула.
 /// Незавершённые handles остаются в server: повторный stop сможет дождаться их.
 fn live_metadata(state: &DpiRuntime) -> Option<(u16, String, String)> {
