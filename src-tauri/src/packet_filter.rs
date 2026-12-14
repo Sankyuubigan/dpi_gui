@@ -7,7 +7,7 @@ pub(crate) struct PacketPredicate {
     root: Expression,
 }
 
-enum Expression {
+pub(crate) enum Expression {
     Test(String),
     All(Vec<Expression>),
     Any(Vec<Expression>),
@@ -63,6 +63,10 @@ impl Expression {
 }
 
 impl PacketPredicate {
+    pub(crate) fn from_expression(root: Expression) -> Self {
+        Self { root }
+    }
+
     pub(crate) fn render(&self) -> String {
         self.root.render(false, true)
     }
@@ -87,6 +91,14 @@ impl PacketPredicate {
 fn test(text: impl Into<String>) -> Expression {
     Expression::Test(text.into())
 }
+
+pub(crate) fn test_expr(text: impl Into<String>) -> Expression {
+    test(text)
+}
+
+pub(crate) fn all_expr(parts: Vec<Expression>) -> Expression { all(parts) }
+
+pub(crate) fn any_expr(parts: Vec<Expression>) -> Expression { any(parts) }
 
 fn all(parts: Vec<Expression>) -> Expression { Expression::All(parts) }
 fn any(parts: Vec<Expression>) -> Expression { Expression::Any(parts) }
@@ -114,6 +126,27 @@ pub(crate) fn direct_source_port_predicate(start: u16, end: u16) -> PacketPredic
         in_range("tcp.DstPort", start, end),
     ]);
     PacketPredicate { root: any(vec![outbound, inbound]) }
+}
+
+/// Протокол-группированное исключение диапазона source-портов для outbound-only
+/// capture (10-ответ Q5). `render_negated()` от `direct_source_port_predicate`
+/// НЕЛЬЗЯ использовать для исключения: поле чужого протокола под `not` в
+/// WinDivert ложно, поэтому `(not tcp.SrcPort >= S ...) and (not udp.SrcPort
+/// >= S ...)` режет ВЕСЬ outbound (живой инцидент 14.12: 39112 inbound, 0
+/// outbound). Здесь каждое сравнение живёт внутри своей протокольной группы,
+/// поэтому чужое поле никогда не оценивается.
+pub(crate) fn capture_source_port_exclusion_predicate(start: u16, end: u16) -> PacketPredicate {
+    let src_outside_range = |proto: &str| {
+        any(vec![
+            test(format!("{proto}.SrcPort < {start}")),
+            test(format!("{proto}.SrcPort > {end}")),
+        ])
+    };
+    let root = any(vec![
+        all(vec![test("tcp"), src_outside_range("tcp")]),
+        all(vec![test("udp"), src_outside_range("udp")]),
+    ]);
+    PacketPredicate { root }
 }
 
 #[cfg(test)]

@@ -422,6 +422,106 @@ pub struct DispatcherHealth {
     pub packets_seen: AtomicU64,
     /// first-packet-addr печатается один раз за сессию диспетчера (09-Q5).
     pub first_packet_logged: AtomicBool,
+    /// Fail-open предохранитель (10-ответ Q6): подряд идущие ошибки
+    /// WinDivertSend. Сброс на первой успешной отправке.
+    pub consecutive_send_errors: AtomicU32,
+    /// Подряд идущие критические коды (998/5/6): триггер fail-open раньше,
+    /// чем общий порог из 16.
+    pub critical_send_errors: AtomicU32,
+    /// Последняя ошибка инжекта человеческим текстом — видна в UI, а не
+    /// только в логе (10-ответ Q8).
+    pub last_error: Mutex<Option<String>>,
+    /// Rate-limit лога инжект-ошибок: 1-я сразу, далее ≤1/10с.
+    pub send_log: Mutex<SendLogState>,
+}
+
+/// Состояние rate-limited лога ошибок WinDivertSend (10-ответ Q6).
+#[derive(Debug, Default)]
+pub struct SendLogState {
+    pub last_logged_at: Option<Instant>,
+    pub suppressed: u32,
+}
+
+/// Порог fail-open: серия ошибок инжекта подряд.
+pub const SEND_FAIL_OPEN_THRESHOLD: u32 = 16;
+/// Критические коды доступа/невалидности: fail-open уже после 3 подряд.
+pub const SEND_CRITICAL_CODES: [u32; 3] = [998, 5, 6];
+pub const SEND_CRITICAL_FAIL_OPEN_THRESHOLD: u32 = 3;
+
+/// Записывает результат одной отправки в предохранитель диспетчера.
+/// Возвращает true, если сработал fail-open (run() обязан выйти из цикла и
+/// закрыть CaptureHandle — сеть Windows освобождается мгновенно).
+pub fn note_send_result(
+    health: &DispatcherHealth,
+    result: &Result<(), crate::win_divert::WinDivertError>,
+    context: &str,
+) -> bool {
+    match result {
+        Ok(()) => {
+            health.consecutive_send_errors.store(0, Ordering::Relaxed);
+            health.critical_send_errors.store(0, Ordering::Relaxed);
+            false
+        }
+        Err(e) => {
+            let consecutive = health
+                .consecutive_send_errors
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            let critical = if SEND_CRITICAL_CODES.contains(&e.code) {
+                health.critical_send_errors.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                health.critical_send_errors.load(Ordering::Relaxed)
+            };
+            let message = format!("{context}: {e}");
+            // Rate-limit: первая ошибка и далее не чаще раза в 10с, с числом
+            // подавленных между записями (39k одинаковых WARN — инцидент 14.12).
+            if let Ok(mut log_state) = health.send_log.lock() {
+                let now = Instant::now();
+                let due = log_state
+                    .last_logged_at
+                    .map(|t| now.duration_since(t) >= Duration::from_secs(10))
+                    .unwrap_or(true);
+                if due {
+                    let suppressed = log_state.suppressed;
+                    log_state.last_logged_at = Some(now);
+                    log_state.suppressed = 0;
+                    if suppressed > 0 {
+                        log::warn!(
+                            "[AppRouting] WinDivertSend: {message} (повторов подавлено: {suppressed})"
+                        );
+                    } else {
+                        log::warn!("[AppRouting] WinDivertSend: {message}");
+                    }
+                } else {
+                    log_state.suppressed = log_state.suppressed.saturating_add(1);
+                }
+            }
+            if let Ok(mut slot) = health.last_error.lock() {
+                *slot = Some(message);
+            }
+            let fail_open = consecutive >= SEND_FAIL_OPEN_THRESHOLD
+                || critical >= SEND_CRITICAL_FAIL_OPEN_THRESHOLD;
+            if fail_open {
+                health.stopping.store(true, Ordering::SeqCst);
+            }
+            fail_open
+        }
+    }
+}
+
+impl DispatcherHealth {
+    /// Fail-open сработал? (stopping выставлен предохранителем до выхода).
+    pub fn send_failing_out(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+            && (self.consecutive_send_errors.load(Ordering::Relaxed)
+                >= SEND_FAIL_OPEN_THRESHOLD
+                || self.critical_send_errors.load(Ordering::Relaxed)
+                    >= SEND_CRITICAL_FAIL_OPEN_THRESHOLD)
+    }
+
+    pub fn send_last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
 }
 
 impl DispatcherHealth {
@@ -432,6 +532,10 @@ impl DispatcherHealth {
             handle_open: AtomicBool::new(false),
             packets_seen: AtomicU64::new(0),
             first_packet_logged: AtomicBool::new(false),
+            consecutive_send_errors: AtomicU32::new(0),
+            critical_send_errors: AtomicU32::new(0),
+            last_error: Mutex::new(None),
+            send_log: Mutex::new(SendLogState::default()),
         }
     }
 }
@@ -828,6 +932,23 @@ pub fn status_json() -> serde_json::Value {
         channels.push(v);
     }
     let running = channels.iter().any(|v| v.get("running").and_then(|r| r.as_bool()).unwrap_or(false));
+    // Здоровье диспетчера (10-ответ Q8): живой поток ≠ флаг канала. Снимок из
+    // DISPATCH_THREAD; без потока — alive=false, generation=0.
+    let (dispatcher_alive, dispatcher_generation, packets_seen, last_error) = {
+        let guard = DISPATCH_THREAD.lock();
+        match guard {
+            Ok(ref g) => match g.as_ref() {
+                Some(d) => (
+                    dispatcher_is_alive(d),
+                    d.health.generation,
+                    d.health.packets_seen.load(Ordering::Relaxed),
+                    d.health.send_last_error(),
+                ),
+                None => (false, 0u64, 0u64, None),
+            },
+            Err(_) => (false, 0u64, 0u64, None),
+        }
+    };
     serde_json::json!({
         "running": running,
         "relay_port": RELAY_PORT,
@@ -837,6 +958,10 @@ pub fn status_json() -> serde_json::Value {
         "mihomo_pid": states.first().map(|(_, s)| s.mihomo_pid.load(Ordering::Relaxed)).unwrap_or(0),
         "rules": crate::app_routing::load().map(|c| c.rules.len()).unwrap_or(0),
         "channels": channels,
+        "dispatcher_alive": dispatcher_alive,
+        "dispatcher_generation": dispatcher_generation,
+        "packets_seen": packets_seen,
+        "last_error": last_error,
     })
 }
 
@@ -867,15 +992,34 @@ pub(crate) fn network_filter_for_pool_state(pool_active: bool) -> String {
             ports.push(p);
         }
     }
-    let mut f = String::from("(tcp or udp) and not impostor and not loopback");
+    // 10-ответ Q5: ТОЛЬКО outbound. Inbound из интернета перехватчик не
+    // обрабатывает вообще (relay-ответы тоже outbound от релея) — им незачем
+    // покидать ядро: меньше нагрузки и весь входящий поток защищён от потерь.
+    let mut f = String::from("outbound and (tcp or udp) and not impostor and not loopback");
     for p in &ports {
-        f.push_str(&format!(
-            " and tcp.DstPort != {} and udp.DstPort != {} and tcp.SrcPort != {} and udp.SrcPort != {}",
-            p, p, p, p
-        ));
+        // НЕ плоский `and tcp.X != p and udp.X != p`: WinDivert-поле чужого
+        // протокола ложно, поэтому конъюнкт tcp∧udp ложен для КАЖДОГО пакета
+        // (живой зонд 14.12: наш фильтр = 0 пакетов, `tcp` = 580). Исключаем
+        // порт внутри своей протокольной группы: packet_filter AST-рендер.
+        let exclusion = crate::packet_filter::PacketPredicate::from_expression(
+            crate::packet_filter::any_expr(vec![
+                crate::packet_filter::all_expr(vec![
+                    crate::packet_filter::test_expr("tcp"),
+                    crate::packet_filter::test_expr(format!("tcp.DstPort != {}", p)),
+                    crate::packet_filter::test_expr(format!("tcp.SrcPort != {}", p)),
+                ]),
+                crate::packet_filter::all_expr(vec![
+                    crate::packet_filter::test_expr("udp"),
+                    crate::packet_filter::test_expr(format!("udp.DstPort != {}", p)),
+                    crate::packet_filter::test_expr(format!("udp.SrcPort != {}", p)),
+                ]),
+            ]),
+        )
+        .render();
+        f.push_str(&format!(" and ({})", exclusion));
     }
     if pool_active {
-        f.push_str(&format!(" and {}", crate::dpi_direct::capture_source_port_exclusion()));
+        f.push_str(&format!(" and ({})", crate::dpi_direct::capture_source_port_exclusion()));
     }
     f
 }
@@ -909,19 +1053,25 @@ mod tests {
         let active = network_filter_for_pool_state(true);
         for port in [crate::proxy_core::PROXY_PORT, crate::proxy_core::API_PORT] {
             let exclusion = format!(
-                "tcp.DstPort != {port} and udp.DstPort != {port} and tcp.SrcPort != {port} and udp.SrcPort != {port}"
+                "((tcp and tcp.DstPort != {port} and tcp.SrcPort != {port}) or (udp and udp.DstPort != {port} and udp.SrcPort != {port}))"
             );
             assert!(inactive.contains(&exclusion), "{inactive}");
             assert!(active.contains(&exclusion), "{active}");
         }
         assert!(active.starts_with(&(inactive.clone() + " and ")), "{active}");
-        assert!(active.ends_with(&crate::dpi_direct::capture_source_port_exclusion()));
-        assert!(!inactive.contains("38100"), "{inactive}");
+        assert!(active.ends_with(&format!("({})", crate::dpi_direct::capture_source_port_exclusion())));
+        let (pool_s, pool_e) = crate::dpi_direct::test_source_port_bounds();
         assert!(!active.contains("not ("), "{active}");
         assert!(!active.contains("!("), "{active}");
-        assert!(active.contains("not tcp.SrcPort >= 38100 or not tcp.SrcPort <= 38355"), "{active}");
-        assert!(active.contains("not udp.SrcPort >= 38100 or not udp.SrcPort <= 38355"), "{active}");
-        assert!(active.contains("not tcp.Syn and not tcp.Fin and not tcp.Rst"), "{active}");
+        // 10-ответ Q5: outbound-only + протокол-группированное исключение пула
+        // (НЕ render_negated: `not tcp.SrcPort >= ...` под чужим протоколом
+        // режет весь outbound — инцидент 14.12).
+        assert!(active.starts_with("outbound and (tcp or udp) and not impostor and not loopback"), "{active}");
+        assert!(!inactive.contains(&pool_s.to_string()), "{inactive}");
+        assert!(active.contains(&format!("((tcp and (tcp.SrcPort < {pool_s} or tcp.SrcPort > {pool_e})) or (udp and (udp.SrcPort < {pool_s} or udp.SrcPort > {pool_e})))")), "{active}");
+        assert!(!active.contains("not tcp.SrcPort >="), "{active}");
+        assert!(!active.contains("not udp.SrcPort >="), "{active}");
+        assert!(!active.contains("not tcp.Syn"), "{active}");
     }
 
     #[test]

@@ -193,6 +193,16 @@ type WinDivertRecvFn = unsafe extern "C" fn(
 ) -> i32; // BOOL
 type WinDivertShutdownFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type WinDivertCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
+/// `WinDivertHelperEvalFilter` (windivert.h 2.2): BOOL(filter, packet, len, addr).
+/// Нужен только тестам: прогоняет production-фильтр по синтетическим пакетам
+/// без открытия handle (10-ответ Q9).
+#[cfg(all(test, windows))]
+type WinDivertHelperEvalFilterFn = unsafe extern "C" fn(
+    *const c_char,              // filter
+    *const u8,                  // packet
+    u32,                        // packetLen
+    *const WinDivertAddress,    // addr
+) -> i32; // BOOL
 #[cfg(all(test, windows))]
 type WinDivertHelperCompileFilterFn = unsafe extern "C" fn(
     *const c_char,          // filter
@@ -217,10 +227,14 @@ unsafe fn close_counted(handle: *mut c_void, close: WinDivertCloseFn) {
         crate::app_capture::WINDIVERT_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+/// Сигнатура WinDivert.dll 2.2: 5 аргументов. 4-й — `pSendLen`, 5-й — `pAddr`.
+/// (10-ответ Q2: прежняя 4-аргументная декларация клала `&addr` в `pSendLen`,
+/// а драйвер читал `pAddr` со стека → ERROR_NOACCESS 998 на каждом инжекте.)
 type WinDivertSendFn = unsafe extern "C" fn(
     *mut c_void,                  // handle
     *const u8,                    // pPacket
     u32,                          // packetLen
+    *mut u32,                     // pSendLen
     *const WinDivertAddress,      // pAddr
 ) -> i32; // BOOL
 
@@ -235,6 +249,8 @@ pub struct Syms {
     send: WinDivertSendFn,
     #[cfg(all(test, windows))]
     compile_filter: WinDivertHelperCompileFilterFn,
+    #[cfg(all(test, windows))]
+    eval_filter: WinDivertHelperEvalFilterFn,
 }
 
 impl Syms {
@@ -294,6 +310,8 @@ fn load_syms_from(dll_path: &Path) -> Result<Syms, String> {
         let send: WinDivertSendFn = proc!("WinDivertSend");
         #[cfg(all(test, windows))]
         let compile_filter: WinDivertHelperCompileFilterFn = proc!("WinDivertHelperCompileFilter");
+        #[cfg(all(test, windows))]
+        let eval_filter: WinDivertHelperEvalFilterFn = proc!("WinDivertHelperEvalFilter");
 
         Ok(Syms {
             open,
@@ -303,6 +321,8 @@ fn load_syms_from(dll_path: &Path) -> Result<Syms, String> {
             send,
             #[cfg(all(test, windows))]
             compile_filter,
+            #[cfg(all(test, windows))]
+            eval_filter,
         })
     }
 }
@@ -426,7 +446,16 @@ impl CaptureHandle {
         }
         let syms = get_sniff_syms()
             .map_err(|detail| WinDivertError { code: 0, detail })?;
-        let ok = unsafe { (syms.send)(self.handle, bytes.as_ptr(), bytes.len() as u32, addr) };
+        let mut sent_len: u32 = 0;
+        let ok = unsafe {
+            (syms.send)(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut sent_len,
+                addr,
+            )
+        };
         if ok != 0 {
             Ok(())
         } else {
@@ -470,7 +499,16 @@ impl SendHandle {
         }
         let syms = get_sniff_syms()
             .map_err(|detail| WinDivertError { code: 0, detail })?;
-        let ok = unsafe { (syms.send)(self.handle, bytes.as_ptr(), bytes.len() as u32, addr) };
+        let mut sent_len: u32 = 0;
+        let ok = unsafe {
+            (syms.send)(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut sent_len,
+                addr,
+            )
+        };
         if ok != 0 {
             Ok(())
         } else {

@@ -646,6 +646,15 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
       card: c, isLive, isDead, channelBusy, missing: missingFor(c.id), liveNote,
       interceptOn: Boolean((c as any).intercept),
       interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
+      // Здоровье общего NETWORK-диспетчера (10-ответ Q8): флаг канала ≠ живой
+      // перехват. При interceptOn и мёртвом диспетчере UI не рисует зелёный.
+      captureHealth: relay ? {
+        alive: Boolean(relay?.dispatcher_alive),
+        generation: relay?.dispatcher_generation ?? 0,
+        packetsSeen: relay?.packets_seen ?? 0,
+        lastError: relay?.last_error ?? null,
+      } : null,
+      captureStats: (relay?.channels ?? []).find((x: any) => x.id === c.id) ?? null,
       onInterceptToggle: toggleChannelIntercept, relayBusy,
       testResult: testCache.results[testKeyFor(c.id)], testRunning: testCache.running,
       portDraft, livePort: c.kind === "dpi" ? c.dpi?.bound_port ?? null : channelRuntimePort(ch, c.id),

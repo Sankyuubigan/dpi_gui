@@ -373,8 +373,12 @@ function PsiphonPanel({ p }: { p: any }) {
 
 /** Перехват программ у ЭТОГО канала: правила свои, остальные процессы идут напрямую. */
 export function InterceptBlock({ p }: { p: any }) {
-  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule, interceptOn, interceptRunning, onInterceptToggle, relayBusy } = p;
+  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule, interceptOn, interceptRunning, captureHealth, captureStats, onInterceptToggle, relayBusy } = p;
   const d = ruleDrafts[card.id] || { kind: "exe", value: "" };
+  // 10-ответ Q8: диспетчер мёртв при включённом перехвате — честная ошибка,
+  // а не зелёный «релей активен» (инцидент 14.12: UI врал при мёртвом пути).
+  const captureDead = Boolean(interceptOn && captureHealth && !captureHealth.alive);
+  const capErr = captureDead ? (captureHealth.lastError as string | null) : null;
   return (
     <div className="mt-3 border border-gray-200 rounded-lg p-3">
       <div className="flex items-center gap-2 flex-wrap">
@@ -391,7 +395,11 @@ export function InterceptBlock({ p }: { p: any }) {
         <span className="text-xs text-gray-500">
           {myRules.length} правил · остальные программы идут напрямую
         </span>
-        {interceptRunning ? (
+        {captureDead ? (
+          <span className="text-xs font-semibold text-red-700" title={capErr || undefined}>
+            ● перехват недоступен — диспетчер не работает
+          </span>
+        ) : interceptRunning ? (
           <span className="text-xs font-semibold text-green-700">● релей активен</span>
         ) : isLive ? (
           <span className="text-xs text-gray-500">релей выключен — включи чекбокс</span>
@@ -399,6 +407,20 @@ export function InterceptBlock({ p }: { p: any }) {
           <span className="text-xs text-gray-400">правила начнут работать, когда канал включён</span>
         )}
       </div>
+      {captureDead && (
+        <p className="mt-1 text-xs text-red-700">
+          Перехват программ не работает: общий диспетчер пакетов остановлен
+          {capErr ? ` (${capErr})` : ""}. Программы идут напрямую, минуя этот канал.
+        </p>
+      )}
+      {interceptRunning && captureStats && (
+        <p className="mt-1 text-xs text-gray-600">
+          перехват: TCP {captureStats.matched_route_tcp ?? 0} / UDP {captureStats.matched_route_udp ?? 0}
+          {" · "}ответов релея TCP {captureStats.relay_reply_tcp ?? 0} / UDP {captureStats.relay_reply_udp ?? 0}
+          {" · "}ошибок {captureStats.errors ?? 0}
+          {captureHealth ? ` · пакетов в диспетчере: ${captureHealth.packetsSeen}` : ""}
+        </p>
+      )}
       {myRules.length > 0 && (
         <ul className="mt-2 divide-y divide-gray-100">
           {myRules.map(({ r, index }: any) => (

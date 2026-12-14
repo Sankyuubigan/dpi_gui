@@ -34,15 +34,20 @@ fn exhausted_udp_pool_never_uses_os_port_zero() {
 fn scoped_filter_preserves_direction_and_private_network_exclusions() {
     let raw = windivert_raw_filter();
     let exclude = port_range_filter();
+    // Границы пула — те же, что в фильтре (в тестах env-override 42500..).
+    let (pool_s, pool_e) = test_source_port_bounds();
     for token in [
-        "!impostor", "!loopback", "tcp.SrcPort >= 38100", "tcp.SrcPort <= 38355",
-        "udp.SrcPort >= 38100", "udp.SrcPort <= 38355", "inbound and tcp",
-        "tcp.Syn or tcp.Fin or tcp.Rst", "tcp.DstPort >= 38100", "tcp.DstPort <= 38355",
-        "ip.DstAddr < 10.0.0.0", "ip.DstAddr >= 192.169.0.0",
-        "ip.SrcAddr < 10.0.0.0", "ip.SrcAddr >= 192.169.0.0",
-        "ip.DstAddr >= 172.32.0.0 and ip.DstAddr < 192.168.0.0",
+        "!impostor".to_string(), "!loopback".to_string(),
+        format!("tcp.SrcPort >= {pool_s}"), format!("tcp.SrcPort <= {pool_e}"),
+        format!("udp.SrcPort >= {pool_s}"), format!("udp.SrcPort <= {pool_e}"),
+        "inbound and tcp".to_string(),
+        "tcp.Syn or tcp.Fin or tcp.Rst".to_string(),
+        format!("tcp.DstPort >= {pool_s}"), format!("tcp.DstPort <= {pool_e}"),
+        "ip.DstAddr < 10.0.0.0".to_string(), "ip.DstAddr >= 192.169.0.0".to_string(),
+        "ip.SrcAddr < 10.0.0.0".to_string(), "ip.SrcAddr >= 192.169.0.0".to_string(),
+        "ip.DstAddr >= 172.32.0.0 and ip.DstAddr < 192.168.0.0".to_string(),
     ] {
-        assert!(raw.contains(token), "missing in raw filter: {}", token);
+        assert!(raw.contains(&token), "missing in raw filter: {}", token);
     }
     for token in ["!impostor", "!loopback", "ip.DstAddr", "ip.SrcAddr"] {
         assert!(!exclude.contains(token), "capture exclude should stay pure: {}", token);

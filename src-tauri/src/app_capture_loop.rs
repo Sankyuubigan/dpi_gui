@@ -77,6 +77,17 @@ pub fn run(
                 app_capture::active_states().iter().map(|(c, s)| (c.clone(), s.running.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>());
         }
         process_packet(&health, &handle, &buf[..n], &addr);
+        // Fail-open (10-ответ Q6): серия ошибок инжекта подряд — НЕ теряем
+        // пакеты дальше и не рвём сеть: выходим из цикла, CaptureHandle
+        // дропается при return, handle диспетчера освобождается мгновенно.
+        if health.send_failing_out() {
+            log::error!(
+                "[AppRouting] FAIL-OPEN: серия ошибок WinDivertSend (generation={}) — перехват остановлен, сеть освобождена: {}",
+                health.generation,
+                health.send_last_error().unwrap_or_default()
+            );
+            break;
+        }
     }
     health.handle_open.store(false, std::sync::atomic::Ordering::SeqCst);
     for (_, state) in app_capture::active_states() {
@@ -105,8 +116,11 @@ fn process_packet(
     let agg = agg_state.as_ref();
     macro_rules! reinj {
         () => {
-            if let Some(st) = agg { reinject(st, handle, pkt, addr); }
-            else { let _ = handle.send_packet(pkt, addr); }
+            if let Some(st) = agg { reinject(health, st, handle, pkt, addr); }
+            else {
+                let result = handle.send_packet(pkt, addr);
+                crate::app_capture::note_send_result(health, &result, "reinject");
+            }
             return;
         };
     }
@@ -162,7 +176,9 @@ fn process_packet(
             return;
         }
         restored.mark_streamdump_inbound(info.protocol);
-        match handle.send_packet(&packet, &restored) {
+        let restore_result = handle.send_packet(&packet, &restored);
+        crate::app_capture::note_send_result(health, &restore_result, "relay restore inject");
+        match restore_result {
             Ok(()) => {
                 st.bump_stat(|s| {
                     s.reinjected = s.reinjected.saturating_add(1);
@@ -179,8 +195,8 @@ fn process_packet(
                         flow.channel, if info.protocol == 6 { "tcp" } else { "udp" });
                 }
             }
-            Err(e) => {
-                log::warn!("[AppRouting] relay restore inject: {}", e);
+            Err(_e) => {
+                // Лог ошибки — rate-limited внутри note_send_result (Q6).
                 st.bump_stat(|s| s.errors = s.errors.saturating_add(1));
             }
         }
@@ -190,10 +206,10 @@ fn process_packet(
     let key: FlowKey = (info.protocol, info.src, sport, info.dst, dport);
     if let Some(st) = active.iter().find_map(|(_, st)| st.touch_flow(&key).map(|_| st)) {
         if let Some((packet, rewritten)) = redirect_relay_tuple(pkt, addr, info.dst, st.relay_port) {
-            send_redirect(st, handle, &packet, &rewritten, info.protocol);
+            send_redirect(health, st, handle, &packet, &rewritten, info.protocol);
         } else {
             st.bump_stat(|s| s.errors = s.errors.saturating_add(1));
-            reinject(st, handle, pkt, addr);
+            reinject(health, st, handle, pkt, addr);
         }
         return;
     }
@@ -238,14 +254,14 @@ fn process_packet(
     };
     if !ready {
         chan_state.note_flow("channel_not_ready");
-        reinject(&chan_state, handle, pkt, addr);
+        reinject(health, &chan_state, handle, pkt, addr);
         return;
     }
     let Some((packet, rewritten)) = redirect_relay_tuple(
         pkt, addr, info.dst, chan_state.relay_port,
     ) else {
         chan_state.bump_stat(|s| s.errors = s.errors.saturating_add(1));
-        reinject(&chan_state, handle, pkt, addr);
+        reinject(health, &chan_state, handle, pkt, addr);
         return;
     };
     // local_port в RelayFlow — РЕАЛЬНЫЙ порт приложения (sport), НЕ порт релея:
@@ -258,7 +274,7 @@ fn process_packet(
         if info.protocol == 6 { "matched_route_tcp" } else { "matched_route_udp" },
         Some(&exe), Some(&route.channel),
     );
-    send_redirect(&chan_state, handle, &packet, &rewritten, info.protocol);
+    send_redirect(health, &chan_state, handle, &packet, &rewritten, info.protocol);
 }
 
 fn redirect_relay_tuple(
@@ -283,10 +299,13 @@ fn restore_relay_tuple(
 }
 
 fn send_redirect(
+    health: &Arc<crate::app_capture::DispatcherHealth>,
     st: &Arc<CaptureState>, handle: &win_divert::CaptureHandle,
     packet: &[u8], addr: &win_divert::WinDivertAddress, proto: u8,
 ) {
-    match handle.send_packet(packet, addr) {
+    let result = handle.send_packet(packet, addr);
+    crate::app_capture::note_send_result(health, &result, "inject");
+    match result {
         Ok(()) => st.bump_stat(|s| {
             s.redirected = s.redirected.saturating_add(1);
             match proto {
@@ -294,21 +313,24 @@ fn send_redirect(
                 _ => s.redirected_udp = s.redirected_udp.saturating_add(1),
             }
         }),
-        Err(e) => {
-            log::warn!("[AppRouting] inject: {}", e);
+        // Лог ошибки — rate-limited внутри note_send_result (Q6).
+        Err(_e) => {
             st.bump_stat(|s| s.errors = s.errors.saturating_add(1));
         }
     }
 }
 
 fn reinject(
+    health: &Arc<crate::app_capture::DispatcherHealth>,
     state: &Arc<CaptureState>, handle: &win_divert::CaptureHandle,
     pkt: &[u8], addr: &win_divert::WinDivertAddress,
 ) {
-    match handle.send_packet(pkt, addr) {
+    let result = handle.send_packet(pkt, addr);
+    crate::app_capture::note_send_result(health, &result, "reinject");
+    match result {
         Ok(()) => state.bump_stat(|s| s.reinjected = s.reinjected.saturating_add(1)),
-        Err(e) => {
-            log::warn!("[AppRouting] reinject: {}", e);
+        // Лог ошибки — rate-limited внутри note_send_result (Q6).
+        Err(_e) => {
             state.bump_stat(|s| s.errors = s.errors.saturating_add(1));
         }
     }

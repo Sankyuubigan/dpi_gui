@@ -211,9 +211,16 @@ pub fn port_range_filter() -> String {
 }
 
 /// Capture не должен повторно перехватывать direct-сокеты релея.
-/// WinDivert допускает `not` только перед простым TEST, не перед составной группой.
+/// Протокол-группированное исключение: `render_negated()` режет весь outbound
+/// (поле чужого протокола под `not` ложно) — см. `capture_source_port_exclusion_predicate`.
+// Границы — те же, что резервирует/фильтрует пул: в тестах env-override
+// (иначе фильтр исключает production-пул, а тесты едут с чужим диапазоном).
 pub(crate) fn capture_source_port_exclusion() -> String {
-    crate::packet_filter::direct_source_port_predicate(SRC_PORT_START, SRC_PORT_END).render_negated()
+    #[cfg(not(test))]
+    let bounds = (SRC_PORT_START, SRC_PORT_END);
+    #[cfg(test)]
+    let bounds = test_source_port_bounds();
+    crate::packet_filter::capture_source_port_exclusion_predicate(bounds.0, bounds.1).render()
 }
 
 /// Совместимое имя для capture-exclude; это НЕ полный --wf-raw.
@@ -233,7 +240,10 @@ fn public_address(field: &str) -> String {
 
 /// Полный фильтр winws: destination-фильтры СЕКЦИЙ профиля при этом сохраняются.
 pub fn windivert_raw_filter() -> String {
+    #[cfg(not(test))]
     let (s, e) = (SRC_PORT_START, SRC_PORT_END);
+    #[cfg(test)]
+    let (s, e) = test_source_port_bounds();
     let outbound = format!(
         "(outbound and ((tcp.SrcPort >= {s} and tcp.SrcPort <= {e}) or (udp.SrcPort >= {s} and udp.SrcPort <= {e})))"
     );
