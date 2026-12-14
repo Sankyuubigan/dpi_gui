@@ -24,6 +24,9 @@ enum DpiPhase {
     Error,
 }
 
+// Обходной импорт Emitter для restore_on_startup (лог в фронт при фейле).
+use tauri::Emitter as _DpiEmitterTrait;
+
 #[derive(Default)]
 struct DpiRuntime {
     server: Option<Arc<DpiSocksServer>>,
@@ -153,6 +156,7 @@ fn restore_previous_running_after_bind_error(
     true
 }
 
+#[allow(dead_code)]
 fn clean_failed_start(state: &mut DpiRuntime, prepared: Option<Arc<DpiSocksServer>>, error: String) -> String {
     let mut errors = vec![error];
     // Один вход для всех cleanup: новый prepared не вытесняет старый owner.
@@ -164,6 +168,16 @@ fn clean_failed_start(state: &mut DpiRuntime, prepared: Option<Arc<DpiSocksServe
     }
     crate::app_capture::start_persisted_except(crate::channels::DPI);
     remember_error(state, errors.join("; "))
+}
+
+/// Запись профиля DPI в live_state (09): усыновление scoped-winws сохраняет
+/// имя профиля, чтобы restore_on_startup поднял listener без пересоздания
+/// процесса обхода.
+fn record_dpi_livewinws(profile: &str) {
+    let (pid, ct) = crate::process::owned_winws();
+    if pid != 0 {
+        crate::proc_own::record_winws("bounded_direct_ports", profile, pid, ct);
+    }
 }
 
 /// Start/restart с одинаковым listener: он не пересоздаётся и не теряет сессии.
@@ -256,7 +270,19 @@ fn start_with_port_and_profile(
         return Err(clean_failed_start(&mut state, prepared, error));
     }
 
-    let started = crate::process::start_winws_for_apps(app, profile);
+    // Усыновлённый scoped-winws (09): живой обход НЕ пересоздаём — только
+    // поднимаем в-процес­сные сокеты (7903 + pool) поверх него. spawn_winws
+    // scoped-путь сам переиспользует усыновлённого, но здесь честно не
+    // дёргаем start, если scope уже BoundedDirectPorts.
+    let adopted_scoped = crate::process::winws_scope() == crate::process::WinwsScope::BoundedDirectPorts
+        && crate::process::is_winws_for_apps_running();
+    let started = if adopted_scoped {
+        crate::dpi_direct::ensure_source_port_pool().map_err(|e| e)?;
+        log::info!("[DPI] reuse усыновлённого scoped winws (процесс не пересоздаётся)");
+        Ok("scoped winws усыновлён".to_string())
+    } else {
+        crate::process::start_winws_for_apps(app, profile)
+    };
     crate::app_capture::start_persisted_except(crate::channels::DPI);
     if let Err(error) = started {
         return Err(clean_failed_start(&mut state, prepared, error));
@@ -303,6 +329,9 @@ fn start_with_port_and_profile(
     state.socks_address = Some(format!("socks5://{}", server.bound()));
     state.phase = DpiPhase::Running;
     state.last_error = None;
+    // live_state (09): профиль усыновлённого/запущенного scoped winws —
+    // следующая GUI поднимет 7903 поверх него без пересоздания процесса.
+    record_dpi_livewinws(profile);
     Ok(())
 }
 
@@ -342,6 +371,79 @@ pub fn stop(_app: &tauri::AppHandle) -> Result<(), String> {
     stop_inner(true)
 }
 
+/// Штатное закрытие окна (09-ответ Блок 1.1): гасим ТОЛЬКО внутрипроцессные
+/// ресурсы DPI (listener 7903, пул портов, capture) — процесс scoped winws
+/// НЕ убиваем и `sc stop WinDivert` не вызываем: обход переживёт GUI, а
+/// следующая GUI усыновит его при старте. Явное «Выключить» DPI-канала —
+/// `stop()` (stop_inner убивает scoped winws по (pid, ct)).
+pub fn shutdown_in_process_for_exit() {
+    let mut state = match runtime() {
+        Ok(s) => s,
+        Err(error) => {
+            log::warn!("[DPI] shutdown-in-process: {}", error);
+            return;
+        }
+    };
+    state.phase = DpiPhase::Stopping;
+    let errors = stop_local_resources(&mut state, true, false);
+    if !errors.is_empty() {
+        log::warn!("[DPI] shutdown-in-process (winws оставлен): {}", errors.join("; "));
+    }
+    state.bound_port = None;
+    state.socks_address = None;
+    state.phase = DpiPhase::Disabled;
+    state.server = None;
+    state.resolver.clear();
+    // last_error не трогаем: следующий старт его сбросит/перезапишет.
+}
+
+/// Восстановление DPI после старта GUI (09-ответ Блок 1.3 шаг 6):
+/// - channels.json enabled(DPI)=true → `start(app)` (reuse усыновлённого
+///   scoped winws: поднимаются только 7903/pool/capture);
+/// - enabled=false, но усыновлён BoundedDirectPorts winws → его в-процес­сный
+///   пул уже закрыт выходом прошлой GUI: гасим неиспользуемый scoped winws
+///   честным stop_winws_for_apps + warn-лог.
+pub fn restore_on_startup(app: &tauri::AppHandle) {
+    let enabled = crate::channels::enabled(crate::channels::DPI);
+    if enabled {
+        let profile = match selected_profile() {
+            Ok(p) => p,
+            Err(error) => {
+                log::warn!("[DPI] restore_on_startup: профиль недоступен: {}", error);
+                return;
+            }
+        };
+        if let Err(error) = start_with_port_and_profile(
+            app,
+            crate::channels::port_for_mode(DPI_CHANNEL_ID),
+            &profile,
+            "restore",
+        ) {
+            log::warn!("[DPI] restore_on_startup не поднял канал: {}", error);
+            let _ = app.emit(
+                "log",
+                format!("[DPI] не удалось восстановить включённый канал при старте: {}", error),
+            );
+        } else {
+            record_dpi_livewinws(&profile);
+            log::info!("[DPI] включённый канал восстановлен при старте (профиль «{}»)", profile);
+        }
+        return;
+    }
+    if crate::process::winws_scope() == crate::process::WinwsScope::BoundedDirectPorts
+        && crate::process::owned_winws().0 != 0
+    {
+        log::warn!("[DPI] усыновлён scoped winws при выключенном канале — гашу неиспользуемый обход");
+        if let Err(error) = crate::process::stop_winws_for_apps() {
+            log::warn!("[DPI] scoped stop при restore не удался: {}", error);
+        }
+    }
+}
+
+/// Имя сохранено для совместимости вызовов; при закрытии окна main.rs
+/// зовёт `shutdown_in_process_for_exit` (winws НЕ убивается, 09 Блок 1.1).
+/// Этот путь — явный останов всего DPI (spawn-стоп scoped winws).
+#[allow(dead_code)]
 pub fn shutdown_for_exit() {
     // Приложение закрывается: восстанавливать listeners остальных программ нельзя.
     if let Err(error) = stop_inner(false) {

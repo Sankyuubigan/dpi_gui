@@ -140,6 +140,50 @@ pub enum WinwsScope {
 static WINWS_SCOPE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(WinwsScope::Off as u8);
 static WINWS_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// FILETIME создания текущего владельца (09): усыновлённый чужой прошлой
+/// GUI winws гасится только по совпадению (pid, creation_time) — защита от
+/// переиспользования PID. 0 = не установлен (Spawned эпохи до 09 / тесты).
+static WINWS_CHILD_CT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Текущий владелец winws как (pid, creation_time); pid=0 — владельца нет.
+pub fn owned_winws() -> (u32, u64) {
+    (
+        WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst),
+        WINWS_CHILD_CT.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+fn set_owned_winws(pid: u32, ct: u64) {
+    WINWS_CHILD_CT.store(ct, std::sync::atomic::Ordering::SeqCst);
+    WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn clear_owned_winws() {
+    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    WINWS_CHILD_CT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Serde-имя scope для live_state.json (совпадает с rename_all у enum выше:
+/// Hostlist→"hostlist", AllTraffic→"all_traffic",
+/// BoundedDirectPorts→"bounded_direct_ports").
+pub fn winws_scope_name(scope: WinwsScope) -> &'static str {
+    match scope {
+        WinwsScope::Off => "off",
+        WinwsScope::Hostlist => "hostlist",
+        WinwsScope::AllTraffic => "all_traffic",
+        WinwsScope::BoundedDirectPorts => "bounded_direct_ports",
+    }
+}
+
+pub fn winws_scope_from_name(name: &str) -> Option<WinwsScope> {
+    match name {
+        "off" => Some(WinwsScope::Off),
+        "hostlist" => Some(WinwsScope::Hostlist),
+        "all_traffic" => Some(WinwsScope::AllTraffic),
+        "bounded_direct_ports" => Some(WinwsScope::BoundedDirectPorts),
+        _ => None,
+    }
+}
 
 pub fn winws_scope() -> WinwsScope {
     match WINWS_SCOPE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -311,6 +355,14 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
             stop_winws_for_apps_locked()?;
         }
         if is_winws_running() {
+            // Своё усыновлённое — НЕ чужое (09): живой runtime-winws,
+            // уже записанный владельцем, усыновлён при init_app — просто
+            // переиспользуем его вместо отказа «другой winws».
+            let (owner_pid, _) = owned_winws();
+            if owner_pid != 0 && owned_winws_is_running() && winws_scope() == WinwsScope::BoundedDirectPorts {
+                log::info!("[winws] scoped spawn: жив усыновлённый winws PID {} — переиспользую, не пересоздаю", owner_pid);
+                return Ok(format!("Переиспользован существующий scoped winws. PID: {}", owner_pid));
+            }
             return Err("обнаружен другой winws.exe; DPI не будет его останавливать".into());
         }
     } else {
@@ -356,7 +408,13 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
 
     WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
     let pid = child.id();
-    WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+    let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+    set_owned_winws(pid, ct);
+    // Реестр усыновления (09 Блок 1.3): следующая GUI найдёт этот winws по
+    // точному runtime-пути и (pid, creation_time), даже если мы умрём по
+    // внешнему kill. Профиль здесь не знаем (spawn_winws вызывается из
+    // нескольких мест) — profile_name прокинут вызывающие в live_state.
+    crate::proc_own::record_winws(winws_scope_name(scope), "", pid, ct);
     let _ = app.emit("log", format!("Процесс запущен успешно. PID: {}", pid));
     // Аудит 07 (Q-аудит process.rs): фактическая командная строка winws в логе —
     // видно --wf-raw scoped-фильтр/профиль и отсутствие потерянных --filter-*.
@@ -470,7 +528,8 @@ pub fn stop_winws() -> Result<String, String> {
 
 fn stop_winws_locked() -> Result<String, String> {
     WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
-    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    clear_owned_winws();
+    crate::proc_own::remove_winws();
     // Сниффер-детектор глушим ПЕРВЫМ шагом: его поток должен успеть увидеть
     // shutdown и выйти до смерти обхода/службы (PRP ШАГ 3). Ошибка не роняет
     // штатную остановку обхода.
@@ -532,16 +591,29 @@ fn stop_winws_for_apps_locked() -> Result<String, String> {
         return Err("scoped stop отклонён: текущий winws не принадлежит DPI".into());
     }
     crate::app_capture::stop_channel(crate::channels::DPI);
-    let pid = WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+    let (pid, ct) = owned_winws();
+    // Усыновлённый (09): гасим ТОЛЬКО по (pid, creation_time) прямым
+    // TerminateProcess с перепро­веркой ct (proc_own::terminate_by_pid),
+    // taskkill по PID без сверки мог бы убить чужой процесс на
+    // переиспользованном PID. Spawned без ct (ct=0) — прежний taskkill.
     let command_error = if owned_winws_is_running() {
-        match Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(output) if output.status.success() => None,
-            Ok(output) => Some(format!("taskkill PID={} завершился с {:?}", pid, output.status.code())),
-            Err(error) => Some(format!("taskkill PID={}: {}", pid, error)),
+        if ct != 0 {
+            crate::proc_own::terminate_by_pid(pid, ct);
+            if owned_winws_is_running() {
+                Some(format!("terminate по (pid={}, ct) не завершил winws", pid))
+            } else {
+                None
+            }
+        } else {
+            match Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => Some(format!("taskkill PID={} завершился с {:?}", pid, output.status.code())),
+                Err(error) => Some(format!("taskkill PID={}: {}", pid, error)),
+            }
         }
     } else { None };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -563,7 +635,8 @@ fn finish_scoped_stop_marker(still_running: bool) -> Result<(), String> {
         return Err("scoped winws ещё жив: owner PID/scope сохранены для повторной остановки".into());
     }
     WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
-    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
+    clear_owned_winws();
+    crate::proc_own::remove_winws();
     Ok(())
 }
 
@@ -613,6 +686,76 @@ fn stop_windivert_services() {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
+}
+
+/// Усыновление живого runtime-winws при старте GUI (09-ответ Блок 1.3):
+/// процесс с ТОЧНОГО пути runtime/winws.exe становится владельцем
+/// (WINWS_CHILD_PID + creation_time), scope восстанавливается из cmdline
+/// (`--wf-raw` на пул 38100..=38355 → BoundedDirectPorts) или live_state.
+/// Чужой winws (zapret/manual из других папок) НЕ усыновляется — он
+/// по-прежнему блокирует DPI честной ошибкой при включении.
+///
+/// Возвращает усыновлённый (pid) если найден; вызывающий (init_app) сам
+/// решает, поднимать ли поверх него DPI (restore_on_startup).
+pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
+    if is_winws_for_apps_running() || owned_winws().0 != 0 {
+        return None;
+    }
+    let expected_exe = runtime_dir().join(WINWS_EXE);
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+    let mut found: Option<(u32, Vec<String>)> = None;
+    for process in sys.processes().values() {
+        if !crate::proc_own::exe_path_matches(process.exe(), &expected_exe) {
+            continue;
+        }
+        let args: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        found = Some((process.pid().as_u32(), args));
+        break;
+    }
+    let (pid, args) = found?;
+    let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+
+    let live = crate::proc_own::load_live_state();
+    let live_scope = live
+        .winws
+        .as_ref()
+        .and_then(|w| winws_scope_from_name(&w.scope));
+    let live_profile = live
+        .winws
+        .as_ref()
+        .map(|w| w.profile.clone())
+        .unwrap_or_default();
+
+    let scope = if crate::proc_own::cmdline_has_scoped_pool(&args) {
+        WinwsScope::BoundedDirectPorts
+    } else {
+        live_scope.unwrap_or(WinwsScope::Hostlist)
+    };
+
+    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
+    set_owned_winws(pid, ct);
+    crate::proc_own::record_winws(winws_scope_name(scope), &live_profile, pid, ct);
+    let _ = app.emit(
+        "log",
+        format!(
+            "[adopt] winws усыновлён (runtime PID {}, scope {}) — процесс НЕ перезапускался",
+            pid,
+            winws_scope_name(scope)
+        ),
+    );
+    log::info!(
+        "[adopt] winws усыновлён: pid={} ct={} scope={} args={}",
+        pid,
+        ct,
+        winws_scope_name(scope),
+        args.join(" ")
+    );
+    Some(pid)
 }
 
 /// Чистка грязного состояния после прошлого сеанса: winws-процессов нет, а
@@ -683,10 +826,15 @@ pub fn is_winws_running() -> bool {
 
 /// Жив именно наш запущенный child: имя без PID может принадлежать любому
 /// другому экземпляру winws, а загруженный драйвер доказательством не является.
+/// Для усыновлённого владельца дополнительно сверяем creation_time (09:
+/// PID мог переиспользоваться, пока прошлая GUI была закрыта).
 pub fn owned_winws_is_running() -> bool {
-    let pid = WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+    let (pid, ct) = owned_winws();
     if pid == 0 {
         return false;
+    }
+    if ct != 0 {
+        return crate::proc_own::proc_alive(pid, ct);
     }
     let mut sys = System::new_all();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::app_capture::{CaptureState, FLOW_IDLE_SECS};
-use crate::app_socks::{self, UdpAssociate};
+use crate::app_socks::UdpAssociate;
 
 type ClientKey = ([u8; 4], u16);
 
@@ -444,8 +444,8 @@ mod tests {
     #[test]
     fn socks_socket_subtype_is_not_direct() {
         let target = "192.0.2.1:50000".parse().expect("адрес");
-        let wrapped = app_socks::UdpAssociate::wrap(b"voice", target).expect("SOCKS UDP header");
-        let (payload, received_target) = app_socks::UdpAssociate::unwrap(&wrapped).expect("SOCKS UDP reply");
+        let wrapped = crate::app_socks::UdpAssociate::wrap(b"voice", target).expect("SOCKS UDP header");
+        let (payload, received_target) = crate::app_socks::UdpAssociate::unwrap(&wrapped).expect("SOCKS UDP reply");
         assert_eq!(payload, b"voice");
         assert_eq!(received_target, target);
     }

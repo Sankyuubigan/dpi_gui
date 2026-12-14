@@ -52,6 +52,9 @@ pub struct CaptureState {
     /// Уже залогированные пары (exe_basename, канал) для first-match/first-reply.
     /// Bounded: после 64 элементов новые пары не логируются (07-Q1).
     first_logged: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Совпавшие-но-без-маршрута exe (09-Q4): ограниченный набор basename'ов
+    /// (cap 32), печатается в flow-summary — видно, КАКИЕ программы летят мимо.
+    unmatched_exes: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +76,11 @@ pub struct CaptureStats {
     pub matched_route_udp: u64,
     pub ipv6_passthrough: u64,
     pub parse_failure: u64,
+    /// Тихие ветки (09-Q4): пакеты, отсечённые фильтром до разбора.
+    pub pre_filter_impostor: u64,
+    pub pre_filter_loopback: u64,
+    /// Входящие не-релейные пакеты, пропущенные как есть.
+    pub inbound_passthrough: u64,
 }
 
 impl CaptureState {
@@ -88,6 +96,7 @@ impl CaptureState {
             pending_flow_events: AtomicU32::new(0), summary_started: Mutex::new(Instant::now()),
             matched_example: Mutex::new(None),
             first_logged: Mutex::new(std::collections::HashSet::new()),
+            unmatched_exes: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -206,15 +215,34 @@ impl CaptureState {
         let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
         let example = self.matched_example.lock().ok().and_then(|e| e.clone())
             .map(|(exe, channel)| format!(" example={} channel={}", exe, channel)).unwrap_or_default();
+        let unmatched = self.unmatched_exes.lock().map(|set| {
+            if set.is_empty() { String::new() } else {
+                let mut v: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
+                v.sort_unstable();
+                format!(" unmatched_exes=[{}]", v.join(","))
+            }
+        }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={}{}",
+            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
             s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
-            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp, s.relay_reply_udp, example,
+            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
+            s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
+            s.inbound_passthrough, example, unmatched,
         );
     }
 
     pub fn note_flow_with_route(&self, reason: &str, exe: Option<&str>, channel: Option<&str>) {
+        // Unmatched-набор (09-Q4): exe без маршрута, bounded 32, basename only.
+        if reason == "no_matching_route" {
+            if let Some(exe) = exe {
+                let basename = exe.replace('/', "\\")
+                    .rsplit('\\').next().unwrap_or(exe).to_string();
+                if let Ok(mut set) = self.unmatched_exes.lock() {
+                    if set.len() < 32 { set.insert(basename); }
+                }
+            }
+        }
         if let (Some(exe), Some(channel)) = (exe, channel) {
             let basename = exe.replace('/', "\\").rsplit('\\').next().unwrap_or(exe).to_string();
             if let Ok(mut slot) = self.matched_example.lock() { *slot = Some((basename.clone(), channel.to_string())); }
@@ -235,6 +263,9 @@ impl CaptureState {
             "ipv6_passthrough" => s.ipv6_passthrough = s.ipv6_passthrough.saturating_add(1),
             "parse_failure" => s.parse_failure = s.parse_failure.saturating_add(1),
             "relay_unknown" => s.relay_unknown = s.relay_unknown.saturating_add(1),
+            "pre_filter_impostor" => s.pre_filter_impostor = s.pre_filter_impostor.saturating_add(1),
+            "pre_filter_loopback" => s.pre_filter_loopback = s.pre_filter_loopback.saturating_add(1),
+            "inbound_passthrough" => s.inbound_passthrough = s.inbound_passthrough.saturating_add(1),
             _ => {}
         });
         let count = self.pending_flow_events.fetch_add(1, Ordering::Relaxed) + 1;
@@ -245,17 +276,29 @@ impl CaptureState {
         let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
         let example = self.matched_example.lock().ok().and_then(|e| e.clone())
             .map(|(exe, channel)| format!(" example={} channel={}", exe, channel)).unwrap_or_default();
+        let unmatched = self.unmatched_exes.lock().map(|set| {
+            if set.is_empty() { String::new() } else {
+                let mut v: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
+                v.sort_unstable();
+                format!(" unmatched_exes=[{}]", v.join(","))
+            }
+        }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={}{}",
+            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
             s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
-            s.relay_unknown, example,
+            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
+            s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
+            s.inbound_passthrough, example, unmatched,
         );
     }
 
     pub fn stats_json(&self) -> serde_json::Value {
         let s = self.stats.lock().map(|g| g.clone()).unwrap_or_default();
         let flows = self.flows.lock().map(|g| g.len()).unwrap_or(0);
+        let mut unmatched_exes = self.unmatched_exes.lock()
+            .map(|set| set.iter().cloned().collect::<Vec<String>>()).unwrap_or_default();
+        unmatched_exes.sort_unstable();
         serde_json::json!({
             "running": self.running.load(Ordering::Relaxed), "relay_port": self.relay_port,
             "flows": flows, "passthrough": s.passthrough, "redirected": s.redirected,
@@ -267,6 +310,10 @@ impl CaptureState {
             "no_matching_route": s.no_matching_route, "matched_route_tcp": s.matched_route_tcp,
             "matched_route_udp": s.matched_route_udp, "ipv6_passthrough": s.ipv6_passthrough,
             "parse_failure": s.parse_failure,
+            "pre_filter_impostor": s.pre_filter_impostor,
+            "pre_filter_loopback": s.pre_filter_loopback,
+            "inbound_passthrough": s.inbound_passthrough,
+            "unmatched_exes": unmatched_exes,
         })
     }
 
@@ -319,12 +366,12 @@ impl CaptureState {
 /// Одно отражённое TCP-соединение. Stop закрывает реальный socket, а не просто
 /// ждёт idle timeout. Handle никогда не join-ится из своего рабочего потока.
 pub struct RelayConnectionGuard {
-    state: Weak<CaptureState>, id: u64, control: TcpStream,
+    state: Weak<CaptureState>, control: TcpStream,
 }
 
 impl RelayConnectionGuard {
-    pub fn new(state: Arc<CaptureState>, id: u64, control: TcpStream) -> Self {
-        Self { state: Arc::downgrade(&state), id, control }
+    pub fn new(state: Arc<CaptureState>, control: TcpStream) -> Self {
+        Self { state: Arc::downgrade(&state), control }
     }
     pub fn state_for_worker(&self) -> Option<Arc<CaptureState>> {
         self.state.upgrade()
@@ -357,13 +404,67 @@ pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
 static RELAY_THREADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Сериализует lifecycle перехвата (09-Q2): конкурентные start/stop каналов
+/// не должны гонять ensure/stop диспетчера и таблицу CAPTURES по кругу.
+/// Иерархия локов: CHANNEL_CONFIG_TX -> DPI_RUNTIME -> WINWS_LIFECYCLE ->
+/// CAPTURE_LIFECYCLE. Публичные функции берут лок один раз и зовут *_inner
+/// (Mutex не рекурсивен: start_persisted_except вызывает start_channel).
+static CAPTURE_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+/// Здоровье диспетчер-потока (09-Q3): generation отличает потоки разных
+/// сессий; ensure_dispatcher считает поток живым только при
+/// !stopping && handle_open — зависший recv на закрытом хендле старой
+/// генерации больше не маскируется одним лишь живым JoinHandle.
+pub struct DispatcherHealth {
+    pub generation: u64,
+    pub stopping: AtomicBool,
+    pub handle_open: AtomicBool,
+    pub packets_seen: AtomicU64,
+    /// first-packet-addr печатается один раз за сессию диспетчера (09-Q5).
+    pub first_packet_logged: AtomicBool,
+}
+
+impl DispatcherHealth {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            stopping: AtomicBool::new(false),
+            handle_open: AtomicBool::new(false),
+            packets_seen: AtomicU64::new(0),
+            first_packet_logged: AtomicBool::new(false),
+        }
+    }
+}
+
+static NEXT_DISPATCHER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// Snapshot raw для WinDivertShutdown живет рядом с JoinHandle и не переживает
 /// владельца CaptureHandle: после завершения thread сначала join, потом take.
 struct DispatcherThread {
     raw: usize,
     join: std::thread::JoinHandle<()>,
+    health: Arc<DispatcherHealth>,
 }
 static DISPATCH_THREAD: Mutex<Option<DispatcherThread>> = Mutex::new(None);
+
+fn dispatcher_is_alive(d: &DispatcherThread) -> bool {
+    !d.join.is_finished()
+        && !d.health.stopping.load(Ordering::SeqCst)
+        && d.health.handle_open.load(Ordering::SeqCst)
+}
+
+/// Bounded join потока диспетчера: зависший recv не должен держать
+/// DISPATCH_THREAD/CAPTURE_LIFECYCLE бесконечно.
+fn join_bounded(join: std::thread::JoinHandle<()>, what: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !join.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !join.is_finished() {
+        return Err(format!("{}: поток не завершился за 2 секунды", what));
+    }
+    join.join().map_err(|_| format!("{}: поток завершился panic", what))
+}
 
 /// Relay-порт канала: RELAY_PORT + индекс в channels::CHANNELS (paid=58000,
 /// wg=58002, warp=58003, awg=58004, pawg=58005, psiphon=58006; dpi порта нет).
@@ -435,6 +536,11 @@ fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
 /// Гейты: у канала есть включённые правила и его proxy-инстанс поднят —
 /// иначе честная ошибка (UI покажет, релей впустую не крутим).
 pub fn start_channel(channel: &str) -> Result<bool, String> {
+    let _lifecycle = CAPTURE_LIFECYCLE.lock().map_err(|_| "capture lifecycle mutex повреждён".to_string())?;
+    start_channel_inner(channel)
+}
+
+fn start_channel_inner(channel: &str) -> Result<bool, String> {
     if state_for(channel).map(|st| st.running.load(Ordering::Relaxed)).unwrap_or(false) {
         return Ok(false);
     }
@@ -505,43 +611,85 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
 
 /// Поднять общий NETWORK-диспетчер, если не жив. Один хендл на всех —
 /// см. комментарий у CAPTURES.
+///
+/// 09-Q3: поток считается живым только при !stopping && handle_open.
+/// DispatcherThread кладётся в карту ТОЛЬКО после Ok(Ok(raw != 0)) —
+/// раньше JoinHandle с raw=0 навсегда маскировал неудавшийся старт, а
+/// та же проверка «guard.is_some()» пропускала висящий на мёртвом хендле
+/// поток старой сессии.
 fn ensure_dispatcher() -> Result<(), String> {
     let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
-    if guard.as_ref().is_some_and(|d| d.join.is_finished()) {
+    if guard.as_ref().is_some_and(|d| !dispatcher_is_alive(d) && d.join.is_finished()) {
         if let Some(old) = guard.take() {
             if old.join.join().is_err() { log::warn!("[AppRouting] прежний NETWORK поток завершился panic"); }
         }
     }
-    if guard.is_some() { return Ok(()); }
+    if guard.as_ref().is_some_and(|d| dispatcher_is_alive(d)) { return Ok(()); }
+    // Поток жив, но health мёртв (stopping/handle закрыт): shutdown RECV по
+    // raw снимку, bounded join, только потом новый поток.
+    if let Some(old) = guard.take() {
+        old.health.stopping.store(true, Ordering::SeqCst);
+        if !old.join.is_finished() && old.raw != 0 {
+            match crate::win_divert::get_sniff_syms() {
+                Ok(syms) if !syms.shutdown_read(old.raw as *mut std::ffi::c_void) => {
+                    log::warn!("[AppRouting] WinDivertShutdown(RECV) вернул false");
+                }
+                Err(e) => log::warn!("[AppRouting] WinDivertShutdown(RECV): {}", e),
+                _ => {}
+            }
+        }
+        if let Err(e) = join_bounded(old.join, "прежний NETWORK диспетчер") {
+            log::warn!("[AppRouting] {}", e);
+        }
+    }
 
+    let generation = NEXT_DISPATCHER_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let health = Arc::new(DispatcherHealth::new(generation));
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let thread_health = Arc::clone(&health);
     let join = std::thread::Builder::new()
         .name("dpi-app-capture".into())
         .spawn(move || {
-            if let Err(e) = crate::app_capture_loop::run(Some(ready_tx)) {
+            if let Err(e) = crate::app_capture_loop::run(thread_health, Some(ready_tx)) {
                 log::warn!("[AppRouting] NETWORK-диспетчер остановлен: {}", e);
             }
         })
         .map_err(|e| format!("NETWORK-диспетчер не стартовал: {}", e))?;
-    *guard = Some(DispatcherThread { raw: 0, join });
     match ready_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Ok(raw)) => {
-            guard.as_mut().expect("dispatcher создан выше").raw = raw;
+        Ok(Ok(raw)) if raw != 0 => {
+            *guard = Some(DispatcherThread { raw, join, health });
+            log::info!("[AppRouting] NETWORK-диспетчер generation={} поднят", generation);
             Ok(())
         }
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(format!("NETWORK-диспетчер: нет подтверждения открытия handle: {}", e)),
+        Ok(Ok(_)) => {
+            if let Err(e) = join_bounded(join, "NETWORK диспетчер (raw=0)") { log::warn!("[AppRouting] {}", e); }
+            Err("NETWORK-диспетчер: handle raw=0".into())
+        }
+        Ok(Err(e)) => {
+            if let Err(je) = join_bounded(join, "NETWORK диспетчер") { log::warn!("[AppRouting] {}", je); }
+            Err(e)
+        }
+        Err(e) => {
+            health.stopping.store(true, Ordering::SeqCst);
+            if let Err(je) = join_bounded(join, "NETWORK диспетчер") { log::warn!("[AppRouting] {}", je); }
+            Err(format!("NETWORK-диспетчер: нет подтверждения открытия handle: {}", e))
+        }
     }
 }
 
 /// stop_winws обязан закрыть все WinDivert-хендлы. Восстановить сохранённые
 /// чекбоксы прокси-каналов после запуска нового winws (DPI запускает caller).
 pub fn start_persisted_except(exclude: &str) {
+    // Лок один раз (09-Q2): внутри — start_channel_inner, иначе deadlock.
+    let _lifecycle = match CAPTURE_LIFECYCLE.lock() {
+        Ok(g) => g,
+        Err(e) => { log::warn!("[AppRouting] capture lifecycle mutex повреждён: {}", e); return; }
+    };
     for channel in crate::channels::CHANNELS {
         if channel.id == exclude || !crate::channels::intercept_enabled(channel.id) {
             continue;
         }
-        if let Err(e) = start_channel(channel.id) {
+        if let Err(e) = start_channel_inner(channel.id) {
             log::warn!("[AppRouting] не восстановить перехват «{}»: {}", channel.id, e);
         }
     }
@@ -551,6 +699,14 @@ pub fn start_persisted_except(exclude: &str) {
 /// Остановить перехват ОДНОГО канала. Общий диспетчер останавливается,
 /// только когда ни одного активного канала не осталось.
 pub fn stop_channel(channel: &str) {
+    let _lifecycle = match CAPTURE_LIFECYCLE.lock() {
+        Ok(g) => g,
+        Err(e) => { log::warn!("[AppRouting] capture lifecycle mutex повреждён: {}", e); return; }
+    };
+    stop_channel_inner(channel);
+}
+
+fn stop_channel_inner(channel: &str) {
     let state = CAPTURES
         .lock()
         .ok()
@@ -590,6 +746,8 @@ pub fn stop_channel(channel: &str) {
 fn stop_dispatcher() -> Result<(), String> {
     let mut guard = DISPATCH_THREAD.lock().map_err(|_| "dispatcher mutex повреждён".to_string())?;
     let Some(dispatch) = guard.as_ref() else { return Ok(()); };
+    // Health (09-Q3): stopping виден потоку и ensure_dispatcher сразу.
+    dispatch.health.stopping.store(true, Ordering::SeqCst);
     if !dispatch.join.is_finished() && dispatch.raw != 0 {
         // Snapshot существует, пока Option владеет живым JoinHandle. После
         // завершения thread raw не вызываем: сначала join, только потом take.
@@ -616,12 +774,20 @@ fn stop_dispatcher() -> Result<(), String> {
 /// `sc stop WinDivert`): все каналы + диспетчер, дождаться закрытия хендлов.
 /// Только после этого `can_stop_windivert()` даст зелёный свет.
 pub fn stop() {
+    let _lifecycle = match CAPTURE_LIFECYCLE.lock() {
+        Ok(g) => g,
+        Err(e) => { log::warn!("[AppRouting] capture lifecycle mutex повреждён: {}", e); return; }
+    };
+    stop_inner();
+}
+
+fn stop_inner() {
     let channels: Vec<String> = CAPTURES
         .lock()
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     for ch in channels {
-        stop_channel(&ch);
+        stop_channel_inner(&ch);
     }
     if let Err(e) = stop_dispatcher() {
         log::warn!("[AppRouting] полное закрытие NETWORK не подтверждено: {}", e);

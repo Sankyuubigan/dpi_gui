@@ -34,9 +34,20 @@ fn compile_network_filter(syms: &Syms, filter: &str) -> Result<(), String> {
 }
 
 fn test_syms() -> Syms {
-    let path = std::env::var_os("DPI_GUI_TEST_WINDIVERT_DLL")
-        .map(PathBuf::from)
-        .expect("для compile-only теста явно задайте DPI_GUI_TEST_WINDIVERT_DLL");
+    // 09-Q8: env приоритетнее; без него — fallback на DLL из бандла
+    // (crate::process::get_bin_dir). Раньше без env тест паниковал сразу,
+    // хотя DLL рядом в bin/ лежала.
+    let env_path = std::env::var_os("DPI_GUI_TEST_WINDIVERT_DLL").map(PathBuf::from);
+    let bin_path = crate::process::get_bin_dir().ok().map(|d| d.join("WinDivert.dll"));
+    let path = match (&env_path, &bin_path) {
+        (Some(p), _) if p.is_file() => p.clone(),
+        (_, Some(p)) if p.is_file() => p.clone(),
+        _ => panic!(
+            "test WinDivert.dll не найдена (env DPI_GUI_TEST_WINDIVERT_DLL={:?}, bin={:?})",
+            env_path.as_ref().map(|p| p.display().to_string()),
+            bin_path.as_ref().map(|p| p.display().to_string()),
+        ),
+    };
     assert!(path.is_file(), "test WinDivert.dll не существует: {}", path.display());
     load_syms_from(Path::new(&path)).unwrap_or_else(|error| {
         panic!("не удалось загрузить test WinDivert.dll {}: {error}", path.display())

@@ -59,6 +59,7 @@ mod analysis_queue;
 mod mass_analysis;
 mod probe_budget;
 mod proxy_core;
+mod proc_own;
 // Выбор страны выхода платного канала (08.12.26): группы-страны и задержки
 // из живого REST mihomo, yaml — только имя MATCH-группы.
 mod paid_countries;
@@ -83,22 +84,41 @@ use tauri::AppHandle;
 
 #[tauri::command]
 fn init_app(app: AppHandle) -> Result<(), String> {
-    // Порядок важен: чистим грязное состояние прошлого сеанса (остаточную
-    // службу WinDivert) ДО первого check_status из фронтенда, чтобы индикатор
-    // не показывал «ПРОЦЕСС АКТИВЕН» на мёртвом обходе.
-    process::cleanup_stale_windivert(&app);
-    // Сироты aether/psiphon прошлых сессий (сборки до Job Object kill-on-
-    // close) держали файлы bin/pt/ и валили сборку релиза os error 32 —
-    // чистим при старте, как WinDivert (инцидент 22.11.26).
-    psiphon::cleanup_stale_sidecar();
+    // 09-ответ Блок 1.3 — порядок инициализации (каналы переживают GUI):
+    //   ensure → ensure_proxy_files → adopt mihomo → adopt winws →
+    //   cleanup_stale_windivert (только без winws) → PAC →
+    //   dpi restore → start_persisted перехватов → migrate → auto_grab.
+    // Чужого/остаточного WinDivert не трогаем, пока жив усыновлённый winws;
+    // иначе индикатор врал бы «ПРОЦЕСС АКТИВЕН» на мёртвом обходе.
     config::ensure_directories_and_files().map_err(|e| e.to_string())?;
     // Файлы прокси-движка: шаблон запасного + пул нод (жёсткая перезапись из
     // встроенных defaults — контракт владельца) + тихая миграция личных данных
     // прошлых версий в списки вкладки «Канал» (PRP 18.11.26).
     proxy_core::ensure_proxy_files(&app).map_err(|e| e.to_string())?;
+
+    // Сироты aether/psiphon прошлых сессий (сборки до Job Object kill-on-
+    // close) держали файлы bin/pt/ и валили сборку релиза os error 32.
+    // чистим при старте, как WinDivert (инцидент 22.11.26). aether НЕ
+    // усыновляется осознанно (psiphon.rs): kill-on-close остаётся.
+    psiphon::cleanup_stale_sidecar();
+
+    // Усыновление (09): живые runtime-процессы прошлой GUI становятся
+    // Adopted — связь на 7897/обход НЕ рвётся, UI сразу зелёный.
+    proxy_core::adopt_live_instances(&app);
+    process::adopt_live_winws(&app);
+    // Остаточная служба без живого winws — мусор, блокирующий .sys.
+    process::cleanup_stale_windivert(&app);
+
     // PAC-слушатель сохраняет подключение браузеров к выбранному живому
     // каналу без расширения; доменных групп в его скрипте больше нет.
     pac_server::start(app.clone());
+
+    // DPI-восстановление (09): enabled(DPI) → поднять 7903/pool поверх
+    // усыновлённого scoped winws без пересоздания процесса обхода.
+    dpi_channel::restore_on_startup(&app);
+    // Перехват программ усыновлённых живых каналов (except DPI — он поднят
+    // внутри restore_on_startup при intercept).
+    app_capture::start_persisted_except(channels::DPI);
     // Миграция правил перехвата старой схемы (08.12.26): цель `active` →
     // конкретный канал (тот, что был активен), `direct` → отброшено (в новой
     // модели «вне списков = напрямую»). Идемпотентно, один лог при изменениях.
@@ -734,17 +754,18 @@ fn main() {
             browser_cookies::cookies_status
         ])
         .on_window_event(|window, event| {
-            // При закрытии окна гасим обход и выгружаем драйвер WinDivert,
-            // чтобы он не оставался в памяти и не блокировал файлы при обновлении.
-            // ТОЛЬКО label "main": это единственное окно приложения.
+            // Закрытие окна НЕ убивает каналы (09-ответ Блок 1.1): mihomo на
+            // 7897+ и winws переживают GUI и усыновляются при следующем
+            // старте. Гасим только внутрипроcessные сокеты dpi_gui.exe:
+            // NETWORK-хендл/релеи 5800x, сниффер и DPI-listener 7903/pool.
+            // Явное выключение канала из UI — stop_instance/stop_winws, не
+            // этот путь. ТОЛЬКО label "main": это единственное окно.
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 if window.label() == "main" {
-                    // Прокси-канал гасим наравне с обходом: прокси живёт с
-                    // процессом GUI (честный нюанс PRP v3), сирота на 7897
-                    // собьёт с толку следующий запуск.
+                    app_capture::stop();
+                    domain_monitor::stop_domain_monitor();
+                    dpi_channel::shutdown_in_process_for_exit();
                     proxy_core::shutdown_for_exit();
-                    dpi_channel::shutdown_for_exit();
-                    let _ = process::stop_winws();
                 }
             }
         })

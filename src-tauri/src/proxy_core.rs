@@ -7,7 +7,7 @@
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
 use crate::config;
+use crate::proc_own::OwnedProcess;
 use crate::process;
 
 pub(crate) const MIHOMO_EXE: &str = "mihomo.exe";
@@ -31,9 +32,11 @@ const KOALA_PROCESS: &str = "Koala Clash.exe";
 
 /// Экземпляр движка канала (этап 2, мульти-инстанс): каждый канал — СВОЙ
 /// mihomo со своим портом/API-портом/каталогом (-d), поэтому cache.db,
-/// провайдеры и выбор страны не дерутся между процессами.
+/// провайдеры и выбор страны не дерутся между процессами. Процессом владеет
+/// `proc` (09-ответ Блок 1.2): Spawned в этой сессии или Adopted (усыновлён
+/// при старте GUI — пережил закрытие прошлой GUI).
 pub struct InstanceState {
-    child: Option<Child>,
+    proc: OwnedProcess,
     mode: String,
     port: u16,
     api_port: u16,
@@ -717,7 +720,9 @@ pub(crate) fn port_alive(port: u16) -> bool {
 pub fn status() -> serde_json::Value {
     let (mode, has_child, port) = match CHANNEL.lock() {
         Ok(g) => match g.instances.get(&g.primary) {
-            Some(i) => (i.mode.clone(), i.child.is_some(), i.port),
+            // is_alive(&self) — единый Win32 путь: живой процесс, а не факт
+            // записи в карте (Adopted без Spawned-Child тоже честно живы).
+            Some(i) => (i.mode.clone(), i.proc.is_alive(), i.port),
             None => (String::new(), false, PROXY_PORT),
         },
         Err(_) => (String::from("off"), false, PROXY_PORT),
@@ -732,7 +737,7 @@ pub fn status() -> serde_json::Value {
                     "mode": i.mode,
                     "port": i.port,
                     "api_port": i.api_port,
-                    "running": i.child.is_some() && port_alive(i.port),
+                    "running": i.proc.is_alive() && port_alive(i.port),
                 })
             })
             .collect(),
@@ -1039,7 +1044,10 @@ fn kill_koala(app: &AppHandle) {
 
 /// Убиваем ЛЮБОЙ mihomo.exe: наш дочерний handle теряется при рестарте GUI,
 /// а сирота продолжает держать 7897 и сорвал бы новый спавн. Наш движок —
-/// единственный владелец этого имени процесса в системе (PRP v3).
+/// единственный владелец этого имени процесса в системе (PRP v3). Семантику
+/// «по имени» НЕ трогаем (легаси channel_set переключения); записи живут
+/// через OwnedProcess::terminate (Adopted умирает по (pid, creation_time),
+/// taskkill по имени добивает остальное).
 fn kill_mihomo_any() {
     // Sidecar прежнего канала (aether Psiphon) гасим первее ядра — висячий
     // aether держал бы datastore и socks-порт следующего запуска.
@@ -1051,27 +1059,26 @@ fn kill_mihomo_any() {
     // Все инстансы погибли вместе с именем процесса: карта чистится, handle
     // закрывается (зомби-дескриптор не копится).
     if let Ok(mut g) = CHANNEL.lock() {
-        for (_, mut inst) in g.instances.drain() {
-            if let Some(mut child) = inst.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        for (id, mut inst) in g.instances.drain() {
+            inst.proc.terminate();
+            crate::proc_own::remove_instance(&id);
         }
         g.primary = String::new();
     }
 }
 
-/// Остановка канала (без убийства по имени — только наш ребёнок). Для «off».
+/// Остановка канала (без убийства по имени — только наш процесс). Для «off».
 fn stop_channel(app: Option<&AppHandle>) -> bool {
     GUARD_ON.store(false, Ordering::SeqCst);
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     crate::psiphon::stop_sidecar(); // sidecar Psiphon умирает вместе с каналом
     let had_child = if let Ok(mut g) = CHANNEL.lock() {
         let had = !g.instances.is_empty();
-        for (_, mut inst) in g.instances.drain() {
-            if let Some(mut child) = inst.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        for (id, mut inst) in g.instances.drain() {
+            let was_alive = inst.proc.is_alive();
+            inst.proc.terminate();
+            crate::proc_own::remove_instance(&id);
+            if was_alive {
                 if let Some(a) = app {
                     emit_log(a, "Процесс mihomo остановлен.".into());
                 }
@@ -1085,12 +1092,15 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
     had_child
 }
 
-/// Гашение всего канала при выходе из приложения (main.rs CloseRequested):
-/// гард останавливаем первее — он мог бы потушить/оживить уже убитое ядро.
+/// Выход из приложения (09-ответ Блок 1.1): каналы НЕ убиваем — mihomo-ядра
+/// переживают закрытие GUI, следующая GUI усыновит их при старте. Только
+/// останавливаем гарды здоровья (они крутились бы на мёртвую GUI) и
+/// фиксируем live_state для усыновления. Явное «Выключить» канала — это
+/// stop_instance/stop_channel, а не этот путь.
 pub fn shutdown_for_exit() {
     GUARD_ON.store(false, Ordering::SeqCst);
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-    stop_channel(None);
+    save_live_state_from_table();
 }
 
 /// Порты в тексте конфига: токены «:7897»/«: 7897» (mixed-port, listener,
@@ -1229,18 +1239,28 @@ fn start_mihomo(
     emit_log(app, format!("Канал жив: порт {} принимает соединения.", port));
 
     if let Ok(mut g) = CHANNEL.lock() {
+        // Прежний владелец этого id обязан умереть ДО перезаписи (09 Блок
+        // 1.2): иначе старый Adopted/Spawned остался бы сиротой на тех же
+        // портах и каталоге -d.
+        if let Some(old) = g.instances.get_mut(id) {
+            old.proc.terminate();
+        }
         let entry = g.instances.entry(id.to_string()).or_insert_with(|| InstanceState {
-            child: None,
+            proc: OwnedProcess::Adopted { pid: 0, creation_time: 0 },
             mode: String::new(),
             port,
             api_port,
             dir: work_dir.clone(),
         });
-        entry.child = Some(child);
+        entry.proc = OwnedProcess::Spawned(child);
         entry.port = port;
         entry.api_port = api_port;
         entry.dir = work_dir.clone();
     }
+    // Реестр для усыновления следующей GUI (09 Блок 1.3): mode ставит
+    // set_primary вызывающая сторона; здесь — процесс+порты, без mode
+    // усыновление само подставит paid_profile/__<id>__ ниже.
+    save_live_state_from_table();
     Ok(())
 }
 
@@ -1357,6 +1377,248 @@ fn set_primary(id: &str, mode: &str) {
         }
         g.primary = id.to_string();
     }
+}
+
+/// Снимок живой таблицы в live_state.json (09: усыновление при следующем
+/// старте GUI). Пишется при успешном старте ядра, усыновлении и штатном
+/// закрытии окна — реестр всегда отражает реально поднятые процессы.
+pub fn save_live_state_from_table() {
+    let mut st = crate::proc_own::load_live_state();
+    let mut rows: Vec<crate::proc_own::LiveInstance> = Vec::new();
+    if let Ok(g) = CHANNEL.lock() {
+        for (id, inst) in g.instances.iter() {
+            if inst.proc.is_alive() {
+                rows.push(crate::proc_own::LiveInstance {
+                    id: id.clone(),
+                    mode: inst.mode.clone(),
+                    port: inst.port,
+                    api_port: inst.api_port,
+                    pid: inst.proc.pid(),
+                    creation_time: inst.proc.creation_time(),
+                });
+            }
+        }
+    }
+    st.instances = rows;
+    crate::proc_own::save_live_state(&st);
+}
+
+/// Метка «усыновлённый (переживший прошлую GUI) инстанс» для лога/диагностики:
+/// в карте живёт как обычный InstanceState с OwnedProcess::Adopted.
+fn is_adopted(proc: &OwnedProcess) -> bool {
+    matches!(proc, OwnedProcess::Adopted { .. })
+}
+
+/// Порты инстанса из его instance.yaml (усыновление, когда live_state пуст
+/// или запись устарела): mixed-port / external-controller. Значения
+/// валидируются диапазоном; битый файл — None (вызывающий возьмёт дефолт).
+fn ports_from_instance_yaml(id: &str) -> Option<(u16, u16)> {
+    let text = std::fs::read_to_string(instance_dir(id).join("instance.yaml")).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let port = value.get("mixed-port")?.as_i64()?;
+    let api = value
+        .get("external-controller")?
+        .as_str()?
+        .rsplit(':')
+        .next()?
+        .parse::<u16>()
+        .ok()?;
+    if (1..=65535).contains(&port) && api != 0 {
+        Some((port as u16, api))
+    } else {
+        None
+    }
+}
+
+/// Усыновление живых mihomo-инстансов при старте GUI (09-ответ Блок 1.3):
+/// процессы из ТОЧНОГО runtime-пути, с `-d …/instances/<id>` в командной
+/// строке и живым смешанным портом, записываются в карту как Adopted —
+/// GUI не перезапускает ядро (связь на 7897 не рвётся), а сразу показывает
+/// канал зелёным. Чужие mihomo (Koala, ручные запуски из других папок)
+/// никогда не усыновляются: путь не совпадает строго.
+///
+/// Гарды здоровья перезапускаются как при обычном включении. Флаги
+/// channels.json синхронизируются: усыновлённые → enabled=true,
+/// отсутствующие mihomo-каналы → enabled=false (DPI не трогаем — его
+/// восстанавливает dpi_channel::restore_on_startup).
+pub fn adopt_live_instances(app: &AppHandle) {
+    use sysinfo::System;
+    let expected_exe = process::runtime_dir().join(MIHOMO_EXE);
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+
+    // live_state даёт срк-значения mode/портов прошлого запуска; cmdline —
+    // источник истины по id инстанса (каталог -d).
+    let live = crate::proc_own::load_live_state();
+    let live_by_id: std::collections::HashMap<&str, &crate::proc_own::LiveInstance> =
+        live.instances.iter().map(|i| (i.id.as_str(), i)).collect();
+
+    let mut adopted: Vec<String> = Vec::new();
+    for process in sys.processes().values() {
+        let exe = process.exe();
+        if !crate::proc_own::exe_path_matches(exe.as_deref(), &expected_exe) {
+            continue;
+        }
+        let args: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let Some(id) = crate::proc_own::parse_instance_id_from_args(&args) else {
+            continue;
+        };
+        if crate::channels::descriptor(&id).is_none() || id == crate::channels::DPI {
+            continue;
+        }
+        let pid = process.pid().as_u32();
+        let creation_time = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+
+        // Порты: live_state → instance.yaml → дефолт из channels.json.
+        let (mut port, mut api_port) = match live_by_id.get(id.as_str()) {
+            Some(row) if row.port != 0 => (row.port, row.api_port),
+            _ => match ports_from_instance_yaml(&id) {
+                Some(pair) => pair,
+                None => {
+                    let p = crate::channels::default_port(&id);
+                    (p, crate::channels::api_port(p))
+                }
+            },
+        };
+        if port == 0 {
+            port = crate::channels::default_port(&id);
+        }
+        if api_port == 0 {
+            api_port = crate::channels::api_port(port);
+        }
+        if !port_alive(port) {
+            emit_log(
+                app,
+                format!(
+                    "[adopt] runtime mihomo «{}» (PID {}) найден, но порт {} не отвечает — не усыновляю",
+                    id, pid, port
+                ),
+            );
+            continue;
+        }
+
+        let mode = mode_for_adopted(&id, live_by_id.get(id.as_str()).copied());
+        let state = InstanceState {
+            proc: OwnedProcess::Adopted { pid, creation_time },
+            mode: mode.clone(),
+            port,
+            api_port,
+            dir: instance_dir(&id),
+        };
+        let mut replaced_old: Option<InstanceState> = None;
+        {
+            let mut g = CHANNEL.lock().expect("CHANNEL poisoned");
+            replaced_old = g.instances.insert(id.clone(), state);
+            if g.primary.is_empty() {
+                g.primary = id.clone();
+            }
+        }
+        // Прежний владелец этого id (тот же процесс при двойом скане) —
+        // усыновляем НОВЫЙ Adopted, старый обязан умереть, иначе два ядра
+        // на одном -d/портах. При старте GUI карта пуста — это чистый путь.
+        if let Some(mut old) = replaced_old {
+            old.proc.terminate();
+        }
+        crate::proc_own::record_instance(crate::proc_own::LiveInstance {
+            id: id.clone(),
+            mode: mode.clone(),
+            port,
+            api_port,
+            pid,
+            creation_time,
+        });
+        emit_log(
+            app,
+            format!(
+                "[adopt] канал «{}» усыновлён (runtime mihomo PID {}, порт {}, api {}) — процесс НЕ перезапускался",
+                id, pid, port, api_port
+            ),
+        );
+        adopted.push(id);
+    }
+
+    // Гарды здоровья — как при обычном включении (по владельцу).
+    for id in &adopted {
+        match id.as_str() {
+            crate::channels::WG => {
+                crate::reserve::start_guard(app.clone());
+            }
+            crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
+            | crate::channels::PSIPHON => {
+                guard_owner_set(id);
+                crate::warp_ops::start_guard(app.clone());
+                // Psiphon: aether-sidecar прошлая GUI унесла kill-on-close'ом
+                // (TreeChild, осознанно — см. psiphon.rs); mihomo усыновлён,
+                // поднимаем НОВЫЙ sidecar, иначе порт жив, а туннеля нет.
+                if id == crate::channels::PSIPHON {
+                    if let Err(e) = crate::psiphon::start_sidecar(app) {
+                        emit_log(app, format!("[adopt] psiphon sidecar не поднялся: {}", e));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Синхронизация channels.json: живые усыновлённые → enabled, отсутствующие
+    // mihomo-каналы → выключены (DPI — отдельно). Читаем→правим→пишем под
+    // тем же локом транзакций, что и channels::enable.
+    if let Ok(_tx) = crate::channels::channel_config_tx() {
+        let mut st = crate::channels::load_state();
+        for channel in crate::channels::CHANNELS {
+            if channel.id == crate::channels::DPI {
+                continue;
+            }
+            let on = adopted.iter().any(|id| id == channel.id);
+            if let Some(entry) = st
+                .get_mut("channels")
+                .and_then(|c| c.get_mut(channel.id))
+            {
+                entry["enabled"] = json!(on);
+            }
+        }
+        if let Err(e) = crate::channels::save_state(&st) {
+            emit_log(app, format!("[adopt] channels.json не синхронизирован: {}", e));
+        }
+    }
+
+    if let Err(e) = refresh_channel_exclude() {
+        emit_log(app, format!("[adopt] channel-exclude не пересобран: {}", e));
+    }
+    if !adopted.is_empty() {
+        emit_log(
+            app,
+            format!("[adopt] усыновлено каналов: {} ({})", adopted.len(), adopted.join(", ")),
+        );
+    }
+}
+
+/// Mode усыновлённого инстанса: live_state.mode → имя платного профиля из
+/// channels.json (paid) → `__<id>__`.
+fn mode_for_adopted(id: &str, live: Option<&crate::proc_own::LiveInstance>) -> String {
+    if let Some(row) = live {
+        if !row.mode.is_empty() {
+            return row.mode.clone();
+        }
+    }
+    if id == crate::channels::PAID {
+        let st = crate::channels::load_state();
+        let profile = st
+            .get("paid_profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !profile.is_empty() {
+            return profile;
+        }
+        return String::new();
+    }
+    format!("__{}__", id)
 }
 
 /// Переключение канала. mode — id из реестра юзера: «off», «__wg__»
@@ -1780,11 +2042,10 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     let mut killed = false;
     if let Ok(mut g) = CHANNEL.lock() {
         if let Some(mut inst) = g.instances.remove(id) {
-            if let Some(mut ch) = inst.child.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
-                killed = true;
-            }
+            let was_alive = inst.proc.is_alive();
+            inst.proc.terminate();
+            crate::proc_own::remove_instance(id);
+            killed = was_alive;
         }
         if g.primary == id {
             g.primary = g.instances.keys().next().cloned().unwrap_or_default();
@@ -1901,6 +2162,38 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
     }
 
+    // Идемпотентность (09 Блок 1): канал уже жив — НЕ перезапускаем ядро
+    // (усыновлённый после рестарта GUI или повторное включение из UI).
+    // Сменился mode при живом процессе — гасим прежний OwnedProcess и ждём
+    // освобождения порта до 500 мс; обычный путь рестарта ниже добьёт хвост.
+    if id != crate::channels::DPI {
+        let mut already_live = false;
+        let mut restarted_old = false;
+        if let Ok(mut g) = CHANNEL.lock() {
+            if let Some(inst) = g.instances.get_mut(id) {
+                let alive = inst.proc.is_alive();
+                if alive && inst.port == port && port_alive(port) {
+                    if inst.mode == mode || inst.mode.is_empty() {
+                        already_live = true;
+                    } else {
+                        inst.proc.terminate();
+                        restarted_old = true;
+                    }
+                }
+            }
+        }
+        if already_live {
+            set_primary(id, &mode);
+            mark_active_channel(&mode);
+            emit_log(app, format!("[Канал] «{}» уже жив на порту {} — перезапуск не нужен.", id, port));
+            return Ok(format!("Канал «{}» уже включён (порт {}).", id, port));
+        }
+        if restarted_old {
+            crate::proc_own::remove_instance(id);
+            let _ = crate::proc_own::wait_port_free(port, Duration::from_millis(500));
+        }
+    }
+
     // Koala Clash на первом включении (порт 7897) — как раньше.
     kill_koala(app);
 
@@ -1914,15 +2207,13 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
     }
 
-    // Наш инстанс уже поднят — рестарт только его (kill только своего ребёнка).
+    // Наш инстанс уже поднят — рестарт только его (kill только своего процесса).
     let already = instance_port(id).is_some();
     if already {
         if let Ok(mut g) = CHANNEL.lock() {
             if let Some(mut inst) = g.instances.remove(id) {
-                if let Some(mut ch) = inst.child.take() {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
-                }
+                inst.proc.terminate();
+                crate::proc_own::remove_instance(id);
             }
         }
     }
@@ -2015,7 +2306,7 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
     let our_pid = CHANNEL
         .lock()
         .ok()
-        .and_then(|g| g.instances.values().find_map(|i| i.child.as_ref().map(|c| c.id())));
+        .and_then(|g| g.instances.values().find_map(|i| Some(i.proc.pid())));
     let mut killed = Vec::new();
     if our_pid.is_none() {
         // Наш канал выключен: имя mihomo.exe в системе может носить только чужой.

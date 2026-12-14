@@ -318,6 +318,13 @@ pub fn stop_sidecar() {
 /// win_job.rs), но у машин, обновившихся со старой версии, хвосты остаются —
 /// чистим при каждом старте. К моменту вызова боевой канал ещё не поднят,
 /// своих процессов вида не бывает.
+///
+/// 09-ответ Блок 1: усыновление aether ОСОЗНАННО НЕ делается. mihomo/winws
+/// переживают закрытие GUI и усыновляются (proc_own.rs); aether остаётся
+/// под TreeChild kill-on-close (win_job.rs) — дерево aether→tunnel-core
+/// умирает вместе с GUI, при старте cleanup подметает хвосты, а живое ядро
+/// psiphon-mihomo усыновляется вместе с поднятием НОВОГО sidecar
+/// (proxy_core::adopt_live_instances).
 pub fn cleanup_stale_sidecar() {
     for exe in ["aether.exe", "psiphon-tunnel-core.exe", "lyrebird.exe"] {
         let _ = Command::new("taskkill")

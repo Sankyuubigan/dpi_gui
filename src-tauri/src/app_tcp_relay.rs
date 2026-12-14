@@ -64,7 +64,7 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                     .name("dpi-app-relay".into())
                     .spawn(move || {
                         let guard = crate::app_capture::RelayConnectionGuard::new(
-                            handle_state, id, control,
+                            handle_state, control,
                         );
                         let Some(worker_state) = guard.state_for_worker() else { return; };
                         handle_connection(stream, peer, worker_state, guard);

@@ -13,7 +13,10 @@ use crate::win_divert;
 
 const RECV_BUF: usize = 0xFFFF;
 
-pub fn run(ready: Option<SyncSender<Result<usize, String>>>) -> Result<(), String> {
+pub fn run(
+    health: Arc<crate::app_capture::DispatcherHealth>,
+    ready: Option<SyncSender<Result<usize, String>>>,
+) -> Result<(), String> {
     let filter = app_capture::network_filter();
     let handle = match win_divert::open_capture_handle_with_priority(
         &filter, win_divert::APP_ROUTE_PRIORITY,
@@ -30,16 +33,25 @@ pub fn run(ready: Option<SyncSender<Result<usize, String>>>) -> Result<(), Strin
             return Err("NETWORK readiness: владелец диспетчера уже отменил запуск".into());
         }
     }
+    // Health (09-Q3): хендл реально открыт — ensure_dispatcher по этому
+    // признаку отличает живой recv от зависания на закрытом хендле.
+    health.handle_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    health.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
     for (_, st) in app_capture::active_states() { st.refresh_mihomo_pid(); }
     log::info!(
-        "[AppRouting][streamdump-v1] NETWORK-хендл открыт (приоритет +1000, версия {})",
-        env!("CARGO_PKG_VERSION"),
+        "[AppRouting][streamdump-v1] NETWORK-хендл открыт (приоритет +1000, версия {}) фильтр=[{}]",
+        env!("CARGO_PKG_VERSION"), filter,
     );
 
     let mut buf = vec![0u8; RECV_BUF];
     let mut addr = win_divert::WinDivertAddress {
         timestamp: 0, bitfields: 0, reserved2: 0, union_data: [0u8; 64],
     };
+    // Диагностика «жив ли recv вообще»: счётчик ДО process_packet. Раньше
+    // нулевые счётчики в flush не различали «поток мёртв» и «пакеты в тихих
+    // ветках» — при живом трафике в системе лог был пуст. Счётчик живёт в
+    // DispatcherHealth (09-Q3): виден ensure_dispatcher и после рестартов.
+    let mut last_diag = std::time::Instant::now();
     while !app_capture::active_states().is_empty() {
         let n = match win_divert::recv_raw_packet(handle.raw(), &mut buf, &mut addr) {
             Ok(n) => n,
@@ -56,8 +68,17 @@ pub fn run(ready: Option<SyncSender<Result<usize, String>>>) -> Result<(), Strin
             }
         };
         if n == 0 { break; }
-        process_packet(&handle, &buf[..n], &addr);
+        let packets_seen = health.packets_seen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if last_diag.elapsed() >= Duration::from_secs(10) {
+            last_diag = std::time::Instant::now();
+            log::info!("[AppRouting][streamdump-v1] recv жив: пакетов={} generation={} states={} active={:?}",
+                packets_seen, health.generation, app_capture::active_states().len(),
+                app_capture::active_states().iter().map(|(c, s)| (c.clone(), s.running.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>());
+        }
+        process_packet(&health, &handle, &buf[..n], &addr);
     }
+    health.handle_open.store(false, std::sync::atomic::Ordering::SeqCst);
     for (_, state) in app_capture::active_states() {
         state.running.store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -65,10 +86,21 @@ pub fn run(ready: Option<SyncSender<Result<usize, String>>>) -> Result<(), Strin
 }
 
 fn process_packet(
+    health: &Arc<crate::app_capture::DispatcherHealth>,
     handle: &win_divert::CaptureHandle,
     pkt: &[u8],
     addr: &win_divert::WinDivertAddress,
 ) {
+    // Первый пакет сессии диспетчера (09-Q5): рассинхрон битовых полей
+    // WinDivertAddress виден сразу, а не гадается по косвенным симптомам.
+    if !health.first_packet_logged.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::info!(
+            "[AppRouting][streamdump-v1] first-packet-addr generation={} layer={} event={} sniffed={} outbound={} loopback={} impostor={} ipv6={} bitfields=0x{:08x} len={}",
+            health.generation, addr.layer(), addr.event(), addr.is_sniffed(),
+            addr.is_outbound(), addr.is_loopback(), addr.is_impostor(), addr.is_ipv6(),
+            addr.bitfields, pkt.len(),
+        );
+    }
     let agg_state = app_capture::active_states().into_iter().next().map(|(_, s)| s);
     let agg = agg_state.as_ref();
     macro_rules! reinj {
@@ -78,7 +110,16 @@ fn process_packet(
             return;
         };
     }
-    if addr.is_impostor() || addr.is_loopback() { reinj!(); }
+    // Тихие ветки (09-Q4): impostor/loopback — РАЗДЕЛЬНО, иначе непонятно,
+    // режет ли фильтр наш же инжект или системный loopback.
+    if addr.is_impostor() {
+        if let Some(st) = agg { st.note_flow("pre_filter_impostor"); }
+        reinj!();
+    }
+    if addr.is_loopback() {
+        if let Some(st) = agg { st.note_flow("pre_filter_loopback"); }
+        reinj!();
+    }
     if addr.is_ipv6() {
         if let Some(st) = agg { st.note_flow("ipv6_passthrough"); }
         reinj!();
@@ -100,7 +141,10 @@ fn process_packet(
     };
     // Обычный inbound passthrough. Relay reply — ИСХОДЯЩИЙ пакет, поэтому
     // обрабатывается ниже ДО LAN/own-PID, и сам помечается inbound при инжекции.
-    if !addr.is_outbound() { reinj!(); }
+    if !addr.is_outbound() {
+        if let Some(st) = agg { st.note_flow("inbound_passthrough"); }
+        reinj!();
+    }
 
     let active = app_capture::active_states();
     if let Some(st) = active.iter().find(|(_, st)| sport == st.relay_port).map(|(_, st)| st) {
@@ -354,6 +398,97 @@ mod tests {
     /// порт релея 58001. Раньше старые тесты зашивали 58001 в remember_flow_ch
     /// и баг не ловился. Здесь local_port берётся как в process_packet —
     /// из sport исходящего пакета, через тот же remember_flow_ch.
+    /// Сквозной цикл streamdump NAT одним тестом (09-Q7): исходящий SYN
+    /// приложения -> redirect к релею -> отражённый SYN-ACK релея (58001)
+    /// -> find_relay_reply по клиентскому порту -> restore обратно
+    /// приложению. local_port flow'а НЕ подставляется вручную: он берётся
+    /// из распарсенного sport исходящего пакета тем же путём, что в
+    /// process_packet (remember_flow_ch(key, sport, ...)). Старый
+    /// reply_destination_is_client_port_not_relay_port покрывает только
+    /// вторую половину; здесь цепочка целиком с обеих сторон NAT.
+    #[test]
+    fn streamdump_full_cycle_syn_reflect_restore_keeps_client_port() {
+        let state = CaptureState::new_with_port(58001);
+        // 1) SYN приложения: 192.168.1.5:51000 -> 8.8.8.8:443 (TCP, seq=0).
+        let mut syn = sample(6);
+        syn[32] = 0x02;
+        let sinfo = app_packet::parse_ipv4(&syn).unwrap();
+        let (sport, dport) = app_packet::tcp_ports(&syn, sinfo).unwrap();
+        assert_eq!((sport, dport), (51000, 443));
+        let key: FlowKey = (6, sinfo.src, sport, sinfo.dst, dport);
+        // Как process_packet при первом матче: remember по sport.
+        state.remember_flow_ch(
+            key, sport, (IpAddr::V4(Ipv4Addr::from(sinfo.dst)), dport), "dpi".into(),
+        );
+        // 2) Redirect к релею: reflected dst=192.168.1.5, src-порт 51000,
+        // dst-порт релея 58001, Outbound снят, checksum-биты стоят.
+        let (redirected, raddr) = redirect_relay_tuple(&syn, &direction(), sinfo.dst, 58001).unwrap();
+        let rinfo = app_packet::parse_ipv4(&redirected).unwrap();
+        assert_eq!(app_packet::tcp_ports(&redirected, rinfo), Some((51000, 58001)));
+        assert_eq!(rinfo.dst, [192, 168, 1, 5]);
+        assert!(!raddr.is_outbound());
+        assert_eq!(raddr.bitfields & (1 << 21), 1 << 21);
+        assert_eq!(raddr.bitfields & (1 << 22), 1 << 22);
+        // 3) Релей отвечает: его пакет отражён как 58001 -> 51000 с src
+        // 192.168.1.5 (relay bind 0.0.0.0). Имитируем нарезкой reverse.
+        let mut reply = redirected.clone();
+        app_packet::rewrite_tuple_and_checksums(
+            &mut reply, rinfo, rinfo.dst, 58001, rinfo.src, 51000,
+        ).unwrap();
+        let reply_info = app_packet::parse_ipv4(&reply).unwrap();
+        assert_eq!(app_packet::tcp_ports(&reply, reply_info), Some((58001, 51000)));
+        // 4) Capture: sport == relay_port -> find_relay_reply по
+        // (proto, client_ip, dport=клиентский порт, remote_ip).
+        let (_, reply_dport) = app_packet::tcp_ports(&reply, reply_info).unwrap();
+        let flow = state
+            .find_relay_reply(6, reply_info.src, reply_dport, reply_info.dst)
+            .expect("flow найден по клиентскому порту из пакета релея");
+        assert_eq!(flow.local_port, sport, "local_port — клиентский sport, не 58001");
+        // 5) Restore: dst_port ответа снова 51000, src — настоящий сервер.
+        let mut restored_addr = raddr;
+        restore_relay_tuple(&mut reply, reply_info, flow.remote_port, flow.local_port).unwrap();
+        restored_addr.mark_streamdump_inbound(6);
+        let finfo = app_packet::parse_ipv4(&reply).unwrap();
+        assert_eq!(finfo.src, [8, 8, 8, 8], "src восстановлен как адрес сервера");
+        assert_eq!(finfo.dst, [192, 168, 1, 5], "dst восстановлен как адрес клиента");
+        assert_eq!(app_packet::tcp_ports(&reply, finfo), Some((443, 51000)),
+            "финальный ответ: сервер:443 -> приложение:51000 (НЕ 58001)");
+        // 6) Ack приложения по тому же flow идёт тем же redirect-путём:
+        // touch_flow находит запись, reflected tuple идентичен SYN-шагу.
+        let mut ack = sample(6);
+        ack[32] = 0x10;
+        let ainfo = app_packet::parse_ipv4(&ack).unwrap();
+        assert!(state.touch_flow(&(6, ainfo.src, sport, ainfo.dst, dport)).is_some());
+        let (ack_redirected, _) = redirect_relay_tuple(&ack, &direction(), ainfo.dst, 58001).unwrap();
+        let ack_rinfo = app_packet::parse_ipv4(&ack_redirected).unwrap();
+        assert_eq!(app_packet::tcp_ports(&ack_redirected, ack_rinfo), Some((51000, 58001)));
+        // 7) UDP-ответ релея по другому flow возвращается на клиентский
+        // порт 53555, не на 58001.
+        let mut udp = sample(17);
+        udp[20..22].copy_from_slice(&53555u16.to_be_bytes());
+        let uinfo = app_packet::parse_ipv4(&udp).unwrap();
+        let (usport, udport) = app_packet::udp_ports(&udp, uinfo).unwrap();
+        let ukey: FlowKey = (17, uinfo.src, usport, uinfo.dst, udport);
+        state.remember_flow_ch(
+            ukey, usport, (IpAddr::V4(Ipv4Addr::from(uinfo.dst)), udport), "dpi".into(),
+        );
+        let mut ureply = udp;
+        app_packet::redirect_tuple_to_relay(&mut ureply, uinfo, [8, 8, 8, 8], 58001).unwrap();
+        let urinfo = app_packet::parse_ipv4(&ureply).unwrap();
+        app_packet::rewrite_tuple_and_checksums(
+            &mut ureply, urinfo, urinfo.dst, 58001, urinfo.src, 53555,
+        ).unwrap();
+        let urinfo2 = app_packet::parse_ipv4(&ureply).unwrap();
+        let (_, udport_reply) = app_packet::udp_ports(&ureply, urinfo2).unwrap();
+        let uflow = state
+            .find_relay_reply(17, urinfo2.src, udport_reply, urinfo2.dst)
+            .expect("UDP flow найден");
+        restore_relay_tuple(&mut ureply, urinfo2, uflow.remote_port, uflow.local_port).unwrap();
+        let ufin = app_packet::parse_ipv4(&ureply).unwrap();
+        assert_eq!(app_packet::udp_ports(&ureply, ufin), Some((3478, 53555)),
+            "UDP ответ: сервер:3478 -> приложение:53555 (НЕ 58001)");
+    }
+
     #[test]
     fn reply_destination_is_client_port_not_relay_port() {
         let state = CaptureState::new_with_port(58001);
