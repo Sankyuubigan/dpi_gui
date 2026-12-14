@@ -248,7 +248,11 @@ impl UdpSession {
                             reader_state.remember_udp_reply(
                                 client.0, client.1, actual_from, reader_channel.clone(),
                             );
-                            reader_state.bump_stat(|s| s.relay_reply_udp = s.relay_reply_udp.saturating_add(1));
+                            // 11-ответ Q10: relay_reply_udp считается ТОЛЬКО при
+                            // фактическом restore в app_capture_loop (один инжект
+                            // одному счётчику). Здесь мы получили датаграмму от
+                            // upstream, но до реального клиента её ещё должен
+                            // отправить диспетчер — считать её ЗДЕСЬ = 2×.
                             // Реальный remote_ip открывает exact restore; relay-порт и local-port
                             // берём из listener, а из captured flow — исходный remote_port.
                             let reply_via = SocketAddr::new(actual_from.ip(), client.1);
@@ -335,7 +339,7 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                         Ok(session) => { sessions.insert(key, session); }
                         Err(e) => {
                             log::debug!("[AppRouting] UDP session: {}", e);
-                            state.bump_stat(|s| s.errors += 1);
+                            state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                             continue;
                         }
                     }
@@ -343,7 +347,7 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                 if let Some(session) = sessions.get(&key) {
                     if let Err(e) = session.send_current(key.0, peer, &state, &buf[..n]) {
                         log::debug!("[AppRouting] UDP exact send: {}", e);
-                        state.bump_stat(|s| s.errors += 1);
+                        state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                     }
                 }
             }

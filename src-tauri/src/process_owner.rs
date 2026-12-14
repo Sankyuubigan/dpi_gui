@@ -98,6 +98,19 @@ pub fn find_pid(local_port: u16, remote_ip: IpAddr, remote_port: u16) -> Option<
 /// IPv4-mapped сокеты Chromium/WebRTC часто видны только в AF_INET6-таблице.
 /// Для dual-stack слушателей допускаем [::]/::ffff:a.b.c.d по локальному порту.
 fn find_pid_v6_fallback(local_port: u16, remote: Ipv4Addr, remote_port: u16) -> Option<u32> {
+    tcp6_lookup(local_port, remote_port, |row| {
+        (ipv4_mapped_or_unspecified(&row.ucRemoteAddr).is_some_and(|ip| ip == remote)
+            && ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some()).then_some(())
+    })
+}
+
+/// Единый проход по AF_INET6 TCP-таблице с предикатом адресов: исключает
+/// дублирование двух GetExtendedTcpTable-проходов (11-ответ Q3).
+/// pred получает row и возвращает Some(()) при совпадении адреса.
+fn tcp6_lookup(
+    local_port: u16, remote_port: u16,
+    pred: impl Fn(&windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID) -> Option<()>,
+) -> Option<u32> {
     unsafe {
         let mut size: u32 = 0;
         if GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
@@ -114,17 +127,25 @@ fn find_pid_v6_fallback(local_port: u16, remote: Ipv4Addr, remote_port: u16) -> 
         for row in rows {
             let lport = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
             let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-            if lport != local_port || rport != remote_port || row.dwOwningPid == 0 {
-                continue;
-            }
-            if ipv4_mapped_or_unspecified(&row.ucRemoteAddr).is_some_and(|ip| ip == remote)
-                && ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some()
+            if lport == local_port && rport == remote_port && row.dwOwningPid != 0
+                && pred(row).is_some()
             {
                 return Some(row.dwOwningPid);
             }
         }
     }
     None
+}
+
+/// Истинный IPv6 4-tuple (11-ответ Q3): для IPv6-пакетов per-app атрибуция,
+/// чтобы Happy Eyeballs-ветка Vesktop/Chromium не была слепой. Точные порты,
+/// local IPv6 сверять не требуем: одному эфемерному local port на машине
+/// соответствует один TCP6-row с этой удалённой парой; unmatched отсекается
+/// по удалённому адресу.
+pub fn find_ipv6_pid(
+    local_port: u16, _local: [u8; 16], remote: [u8; 16], remote_port: u16,
+) -> Option<u32> {
+    tcp6_lookup(local_port, remote_port, |row| (row.ucRemoteAddr == remote).then_some(()))
 }
 
 /// [::] для dual-stack и ::ffff:a.b.c.d; обычный IPv6 не IPv4-маршрутизируется.
@@ -189,6 +210,19 @@ pub fn find_udp_pid(local_port: u16) -> Option<u32> {
 }
 
 fn find_udp_pid_v6_fallback(local_port: u16) -> Option<u32> {
+    udp6_lookup(local_port, |row| ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some())
+}
+
+/// UDP6-владелец по локальному порту БЕЗ mapped-ограничения (11-ответ Q3):
+/// для исходящего IPv6-пакета атрибутируем процесс по эфемерному порту.
+pub fn find_udp_ipv6_pid(local_port: u16) -> Option<u32> {
+    udp6_lookup(local_port, |_| true)
+}
+
+fn udp6_lookup(
+    local_port: u16,
+    accept_local: impl Fn(&windows_sys::Win32::NetworkManagement::IpHelper::MIB_UDP6ROW_OWNER_PID) -> bool,
+) -> Option<u32> {
     unsafe {
         let mut size: u32 = 0;
         if GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0)
@@ -205,7 +239,7 @@ fn find_udp_pid_v6_fallback(local_port: u16) -> Option<u32> {
         rows.iter().find(|row| {
             row.dwOwningPid != 0
                 && u16::from_be((row.dwLocalPort & 0xFFFF) as u16) == local_port
-                && ipv4_mapped_or_unspecified(&row.ucLocalAddr).is_some()
+                && accept_local(row)
         }).map(|row| row.dwOwningPid)
     }
 }

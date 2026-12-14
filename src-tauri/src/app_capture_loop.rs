@@ -96,6 +96,22 @@ pub fn run(
     Ok(())
 }
 
+/// Лёгкий разбор IPv6 для owner-атрибуции (11-ответ Q3): без extension headers
+/// (первый next header == TCP/UDP); их обработка не нужна для gauge — таким
+/// пакетам owner не назначается, в лист попадёт pid=None.
+fn parse_ipv6_owner(pkt: &[u8]) -> Option<(u8, u16, [u8; 16], [u8; 16], u16)> {
+    if pkt.len() < 44 || pkt[0] >> 4 != 6 { return None; }
+    let proto = pkt[6];
+    if proto != 6 && proto != 17 { return None; }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&pkt[8..24]);
+    dst.copy_from_slice(&pkt[24..40]);
+    let sport = u16::from_be_bytes([pkt[40], pkt[41]]);
+    let dport = u16::from_be_bytes([pkt[42], pkt[43]]);
+    Some((proto, sport, src, dst, dport))
+}
+
 fn process_packet(
     health: &Arc<crate::app_capture::DispatcherHealth>,
     handle: &win_divert::CaptureHandle,
@@ -135,7 +151,18 @@ fn process_packet(
         reinj!();
     }
     if addr.is_ipv6() {
-        if let Some(st) = agg { st.note_flow("ipv6_passthrough"); }
+        if let Some(st) = agg {
+            st.note_flow("ipv6_passthrough");
+            // 11-ответ Q3 шаг 1: атрибуция IPv6-пакета процессу по AF_INET6,
+            // bounded кэш 1с и список ipv6_exes cap 16 в summary. Только
+            // исходящие — для ответов owner не ищем. Drop/suppress НЕ включаем
+            // в этом заходе: спека требует сначала замер ipv6_exes.
+            if addr.is_outbound() {
+                if let Some((proto, sport, src, dst, dport)) = parse_ipv6_owner(pkt) {
+                    st.note_ipv6_packet(proto, sport, src, dport, dst);
+                }
+            }
+        }
         reinj!();
     }
     let info = match app_packet::parse_ipv4(pkt) {
@@ -204,6 +231,24 @@ fn process_packet(
     }
     if app_capture::is_lan_target(info.dst) { reinj!(); }
     let key: FlowKey = (info.protocol, info.src, sport, info.dst, dport);
+    let is_syn = info.protocol == 6 && app_packet::is_tcp_syn(pkt, info);
+    // 11-ответ Q9: новый SYN по уже известному ключу => порт клиента
+    // переиспользован после рестарта процесса. Старый flow (канал/destination)
+    // сбрасываем — он живёт максимум до retain, иначе второй запуск Vesktop
+    // унаследовал бы маршрут истёкшего соединения.
+    if is_syn {
+        for (_, st) in &active { st.remove_flow(&key); }
+    }
+    if !is_syn && info.protocol == 6
+        && !active.iter().any(|(_, st)| st.has_flow(&key))
+    {
+        // 11-ответ §2 п.4: середина TCP-потока БЕЗ записи (первый SYN проскочил
+        // мимо, owner_pid_missing) не должна идти в 58001 — Windows убьёт
+        // нативное соединение RST, а передача серверу середины без установки
+        // рукопожатия смысла не имеет. Пропускаем как есть напрямую.
+        if let Some(st) = agg { st.note_flow("tcp_midstream_passthrough"); }
+        reinj!();
+    }
     if let Some(st) = active.iter().find_map(|(_, st)| st.touch_flow(&key).map(|_| st)) {
         if let Some((packet, rewritten)) = redirect_relay_tuple(pkt, addr, info.dst, st.relay_port) {
             send_redirect(health, st, handle, &packet, &rewritten, info.protocol);
@@ -222,7 +267,10 @@ fn process_packet(
         _ => None,
     };
     let Some(pid) = pid else {
-        if let Some(st) = agg { st.note_flow("owner_pid_missing"); }
+        if let Some(st) = agg {
+            st.note_flow("owner_pid_missing");
+            st.note_owner_missing_sample(info.protocol, sport, info.dst, dport);
+        }
         reinj!();
     };
     if active.iter().any(|(_, st)| st.is_own_process(pid)) { reinj!(); }

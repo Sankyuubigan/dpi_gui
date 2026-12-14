@@ -8,6 +8,80 @@ fn reset_pool() {
     *POOL.lock().expect("test pool") = None;
 }
 
+/// Тестовый маленький пул трёх последовательных портов (минимизация rebind),
+/// всегда тот же диапазон DPI_GUI_TEST_SRC_PORT_START+10 (42510..42512 в
+/// штатном гейте). Локальный пул не публикуют в POOL и не конфликтуют с живым.
+fn local_pool() -> SourcePortPool {
+    let (start, _) = test_source_port_bounds();
+    SourcePortPool::reserve(start + 10, start + 12).expect("резерв маленького пула RR")
+}
+
+#[test]
+fn round_robin_distributes_ports_and_cursors_are_independent() {
+    let mut pool = local_pool();
+    let (start, _) = test_source_port_bounds();
+    let start = start + 10;
+    // 11-ответ п.3: TCP take идёт по кругу start→start+1→start+2→start,
+    // а не достаёт всегда первый свободный.
+    let mut sockets = Vec::new();
+    for expected in [start, start + 1, start + 2] {
+        let (port, _, socket) = pool.take_tcp_after(&[]).expect("TCP round robin");
+        assert_eq!(port, expected, "RR должен раздавать порты по кругу");
+        sockets.push(socket);
+    }
+    assert!(pool.take_tcp_after(&[]).is_err(), "все TCP в lease: честный exhausted");
+    // Даже с пустыми lease следующий выбор продолжает круг (wraparound).
+    drop(sockets);
+    pool.ports.get_mut(&start).expect("start slot").tcp =
+        Some(bound_socket(start, Type::STREAM, Protocol::TCP).expect("возврат резерва"));
+    let (port, _, socket) = pool.take_tcp_after(&[]).expect("wrap");
+    assert_eq!(port, start, "курсор заворачивается на начало диапазона");
+    drop(socket);
+    // UDP-курсор независим: TCP take не должен смещать очередь UDP.
+    let (udp_port, _, udp) = pool.take_udp().expect("UDP курсор");
+    assert_eq!(udp_port, start, "UDP стартует со своего начала");
+    drop(udp);
+}
+
+#[test]
+fn expired_tcp_cooldown_slots_are_lazily_rebound() {
+    let mut pool = local_pool();
+    let (start, _) = test_source_port_bounds();
+    let start = start + 10;
+    // Опустошаем пул (lease-socket без lease просто закрывается — слоты пустые).
+    for _ in 0..3 { let _ = pool.take_tcp_after(&[]).expect("lease").0; }
+    assert!(pool.ports.values().all(|r| r.tcp.is_none()), "все TCP вне пула");
+    // Просроченный cooldown на первом слоте: replace_reservation при 10048
+    // так и ставит tcp_cooldown_until = now + 65s; старше 65с старый слот обязан
+    // перебиндиться внутри следующего take_tcp_after (<=4 слотов за вызов).
+    pool.ports.get_mut(&start).expect("слот")
+        .tcp_cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+    let (port, _, socket) = pool.take_tcp_after(&[])
+        .expect("просроченный слот обязан перебиндиться");
+    assert_eq!(port, start, "единственный перебинженный слот");
+    drop(socket);
+    assert!(pool.ports.get(&start).is_none() || pool.ports.get(&start)
+        .is_some_and(|r| r.tcp_cooldown_until.is_none()),
+        "после rebind cooldown снят");
+}
+
+#[test]
+fn connect_attempt_timeout_is_capped_by_shared_10s_budget() {
+    assert_eq!(TCP_CONNECT_BUDGET, Duration::from_secs(10));
+    let now = Instant::now();
+    assert_eq!(remaining_attempt_timeout(now), Some(TCP_SINGLE_ATTEMPT_TIMEOUT),
+        "первая попытка 5с, но не шире общего бюджета");
+    let old = now - Duration::from_secs(9);
+    assert!(remaining_attempt_timeout(old).is_some_and(|timeout| {
+        timeout > Duration::ZERO && timeout <= Duration::from_secs(1)
+    }), "последняя попытка не выходит за остаток 10-секундного бюджета");
+    let expired = now - Duration::from_secs(10);
+    assert_eq!(remaining_attempt_timeout(expired), None,
+        "10048-перебор не может продолжаться 256×5с");
+    let too_old = now - Duration::from_secs(60);
+    assert_eq!(remaining_attempt_timeout(too_old), None);
+}
+
 #[test]
 fn production_range_is_bounded_and_outside_windows_ephemeral() {
     assert_eq!(SRC_PORT_START, 38100);
@@ -53,6 +127,49 @@ fn scoped_filter_preserves_direction_and_private_network_exclusions() {
         assert!(!exclude.contains(token), "capture exclude should stay pure: {}", token);
     }
     assert_eq!(windivert_filter(), exclude);
+}
+
+#[test]
+fn tcp_connect_retries_next_port_when_first_tuple_in_time_wait() {
+    // Живой инцидент 14.12: порт пула после закрытия соединения остался в
+    // TIME_WAIT для того же target, connect на забинженном сокете получил
+    // 10048, а take_tcp вечно брал именно его первым. connect_tcp обязан
+    // попробовать СЛЕДУЮЩИЙ порт.
+    //
+    // TIME_WAIT на loopback при RST-close может не возникать стабильно,
+    // поэтому здесь детерминированно проверяем сам механизм перебора:
+    // take_tcp_after с excluded=[первый порт] обязан дать другой порт,
+    // а полностью исключённый пул — честную ошибку исчерпания.
+    reset_pool();
+    ensure_source_port_pool().expect("prepare pool");
+    let (start, end) = test_source_port_bounds();
+    let mut pool_guard = POOL.lock().expect("test pool");
+    let pool = pool_guard.as_mut().expect("prepared pool");
+    let (first, _g, _s) = pool.take_tcp_after(&[]).expect("первый порт");
+    assert_eq!(first, start);
+    drop(_s);
+    let (second, _g2, _s2) = pool.take_tcp_after(&[first]).expect("следующий порт");
+    assert_eq!(second, (start..=end).find(|p| *p != first).expect("другой порт в пуле"));
+    drop(_s2);
+    let all: Vec<u16> = (start..=end).collect();
+    assert!(
+        pool.take_tcp_after(&all).is_err(),
+        "полностью исключённый пул должен дать исчерпание, а не зацикливаться"
+    );
+    drop(pool_guard);
+
+    // И сквозной connect после закрытия первого соединения по тому же
+    // target обязан завершаться успехом на каком-либо порту пула.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("temporary listener");
+    let accepted_target = listener.local_addr().expect("target");
+    let stream = connect_tcp(accepted_target).expect("первый connect через пул");
+    let accepted = listener.accept().expect("принять соединение пула");
+    drop(accepted.0);
+    drop(stream);
+    let second_stream = connect_tcp(accepted_target)
+        .expect("второй connect обязан попробовать следующий порт пула при 10048");
+    drop(second_stream);
+    reset_pool();
 }
 
 #[test]

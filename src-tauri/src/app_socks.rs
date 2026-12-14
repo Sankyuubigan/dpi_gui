@@ -88,52 +88,142 @@ impl RelayStream for crate::dpi_direct::DpiTcpStream {
     fn shutdown_write(&self) -> io::Result<()> { self.shutdown_write() }
 }
 
+/// Итог перекачки одного relay-соединения (11-ответ §2 п.1): байты в обе
+/// стороны и машинная причина закрытия. Возвращается из `pump`, логируется
+/// bounded (первые 16 потоков + все ошибки) в `app_tcp_relay::handle_connection`.
+#[derive(Debug, Clone)]
+pub struct PumpStats {
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub close_up: &'static str,
+    pub close_down: &'static str,
+}
+
+impl PumpStats {
+    fn clone_failure(direction: &'static str) -> Self {
+        // Конкретные направления ставит pump в месте ошибки клонирования.
+        Self { bytes_up: 0, bytes_down: 0, close_up: direction, close_down: direction }
+    }
+
+    pub fn has_error(&self) -> bool {
+        for reason in [self.close_up, self.close_down] {
+            if reason != "eof" && reason != "peer_closed" {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn reason(&self) -> String {
+        format!("up={} down={}", self.close_up, self.close_down)
+    }
+}
+
+/// Устойчивое чтение одного направления: `WouldBlock`/`TimedOut`/`Interrupted`
+/// НЕ являются обрывом соединения (на Windows принятый от nonblocking-listener
+/// сокет наследует FIONBIO, а у других каналов могут остаться handshake-
+/// таймауты). Спим коротко и читаем заново — раньше здесь был `break` + FIN,
+/// из-за чего каждый TCP-поток Vesktop умирал на первом ожидании ответа
+/// за ~1 мс после handshake (живой инцидент 14.12, 11-ответ Q1).
+fn read_retry<S: RelayStream>(reader: &mut S, buf: &mut [u8]) -> Result<usize, String> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// Двунаправленная перекачка: `local` — прикладной сокет (наш listener),
 /// `upstream` — SOCKS5-туннель в mihomo или direct-сокет per-app DPI.
-pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) {
+/// Возвращает статистику потока для bounded close-лога релея.
+pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) -> PumpStats {
     let mut local_r = match local.try_clone_stream() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[AppRouting] relay: try_clone local: {}", e);
-            return;
+            return PumpStats::clone_failure("local_clone");
         }
     };
     let mut up_r = match upstream.try_clone_stream() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[AppRouting] relay: try_clone upstream: {}", e);
-            return;
+            return PumpStats::clone_failure("upstream_clone");
         }
     };
-    let a = std::thread::spawn(move || {
+    let up_thread = std::thread::spawn(move || -> (u64, &'static str) {
         let mut buf = [0u8; 8192];
         let mut up_w = upstream;
-        loop {
-            match local_r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+        let mut bytes = 0u64;
+        let reason = loop {
+            match read_retry(&mut local_r, &mut buf) {
+                Ok(0) => break "eof",
                 Ok(n) => {
-                    if up_w.write_all(&buf[..n]).is_err() {
-                        break;
+                    if let Err(e) = write_all_retry(&mut up_w, &buf[..n]) {
+                        log::debug!("[AppRouting] relay up-write: {}", e);
+                        break "write_error";
                     }
+                    bytes += n as u64;
+                }
+                Err(e) => {
+                    log::debug!("[AppRouting] relay local-read: {}", e);
+                    break "read_error";
                 }
             }
-        }
+        };
         let _ = up_w.shutdown_write();
+        (bytes, reason)
     });
     let mut local_w = local;
     let mut buf = [0u8; 8192];
-    loop {
-        match up_r.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+    let mut bytes_down = 0u64;
+    let close_down = loop {
+        match read_retry(&mut up_r, &mut buf) {
+            Ok(0) => break "eof",
             Ok(n) => {
-                if local_w.write_all(&buf[..n]).is_err() {
-                    break;
+                if let Err(e) = write_all_retry(&mut local_w, &buf[..n]) {
+                    log::debug!("[AppRouting] relay down-write: {}", e);
+                    break "write_error";
                 }
+                bytes_down += n as u64;
+            }
+            Err(e) => {
+                log::debug!("[AppRouting] relay upstream-read: {}", e);
+                break "read_error";
             }
         }
-    }
+    };
     let _ = local_w.shutdown_write();
-    let _ = a.join();
+    let (bytes_up, close_up) = up_thread.join()
+        .unwrap_or((0, "panicked"));
+    PumpStats { bytes_up, bytes_down, close_up, close_down }
+}
+
+/// Запись с повтором при WouldBlock/Interrupted: после set_nonblocking(false)
+/// write блокирующий, но защита нужна симметрично с read_retry —(timeout из
+/// handshake на SOCKS-ветке не должен рвать туннель на первой большой записи).
+fn write_all_retry<S: RelayStream>(writer: &mut S, mut buf: &[u8]) -> Result<(), String> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => return Err("WriteZero: сокет закрыт на записи".into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// Устоявшаяся UDP ASSOCIATE: локальный сокет, для пересылки датаграмм через

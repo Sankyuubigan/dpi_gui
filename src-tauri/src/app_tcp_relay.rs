@@ -53,6 +53,16 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
         state.cleanup_finished_relays();
         match listener.accept() {
             Ok((stream, peer)) => {
+                // 11-ответ Q1 (БЛОКЕР №1): на Windows принятый сокет наследует
+                // FIONBIO=1 от nonblocking-listener; без этого сброса pump
+                // получал WouldBlock на первом ожидании ответа сервера,
+                // считал его обрывом и слал FIN — каждое TCP-соединение Vesktop
+                // умирало за ~1 мс после handshake (0 Established).
+                // Делаем ДО try_clone/spawn (клоны разделяют state сокета).
+                if let Err(e) = stream.set_nonblocking(false) {
+                    log::debug!("[AppRouting] stream set_nonblocking(false): {}", e);
+                    continue;
+                }
                 let Ok(local_addr) = stream.local_addr() else { continue; };
                 let SocketAddr::V4(local_addr) = local_addr else { continue; };
                 if local_addr.port() != state.relay_port { continue; }
@@ -166,7 +176,7 @@ fn handle_connection(
             Ok(s) => RelayUpstream::Dpi(s),
             Err(e) => {
                 log::warn!("[AppRouting] DPI direct CONNECT {}: {}", target, e);
-                state.bump_stat(|s| s.errors += 1);
+                state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                 guard.close_stream();
                 return;
             }
@@ -177,14 +187,33 @@ fn handle_connection(
             Ok(s) => RelayUpstream::Socks(s),
             Err(e) => {
                 log::warn!("[AppRouting] SOCKS5 CONNECT {}: {}", target, e);
-                state.bump_stat(|s| s.errors += 1);
+                state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                 guard.close_stream();
                 return;
             }
         }
     };
     state.bump_stat(|s| s.redirected += 1);
-    app_socks::pump(local, upstream);
+    let started = std::time::Instant::now();
+    let stats = app_socks::pump(local, upstream);
+    // Bounded close-лог (11-ответ §2 п.1): первые 16 завершений сессии на канал
+    // + каждое ошибочное (read/write error), без бесконечного шума. По нему видно,
+    // что поток ЖИВ (bytes в обе стороны), а не умер на первом ожидании ответа.
+    let error = stats.has_error();
+    let seq = state.relay_closed_counter().saturating_add(1);
+    if seq <= 16 || error {
+        if error {
+            log::warn!(
+                "[AppRouting] relay-close #{} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
+                seq, target, stats.bytes_up, stats.bytes_down,
+                started.elapsed().as_millis(), stats.reason());
+        } else {
+            log::info!(
+                "[AppRouting] relay-close #{} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
+                seq, target, stats.bytes_up, stats.bytes_down,
+                started.elapsed().as_millis(), stats.reason());
+        }
+    }
     guard.close_stream();
 }
 
@@ -224,6 +253,72 @@ mod tests {
         );
         assert_eq!(first.expect("first flow").remote_ip, [8, 8, 8, 8]);
         assert_eq!(second.expect("second flow").remote_ip, [1, 1, 1, 1]);
+    }
+
+    /// 11-ответ §2 п.1 (обязательный тест): принятый от НЕБЛОКИРУЮЩЕГО listener
+    /// сокет возвращается в blocking ДО try_clone, pump переживает две паузы
+    /// сервера по 150 мс и перекачку 64 КБ в сторону клиента без обрыва.
+    /// Без `set_nonblocking(false)` на Windows pump ловил WouldBlock уже на
+    /// первой паузе, закрывал поток (FIN) и байты клиенту не доходили.
+    #[test]
+    fn accepted_listener_socket_survives_delayed_echo_and_64k_reply() {
+        // Локальный echo-сервер: 150 мс сна перед первым ответом, второй
+        // обмен ещё через 150 мс, ответ 64 КБ.
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("echo server");
+        let server_addr = server.local_addr().expect("echo addr");
+        let server_job = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().expect("echo accept");
+            conn.set_read_timeout(Some(Duration::from_secs(10))).expect("echo timeout");
+            for round in 0..2 {
+                std::thread::sleep(Duration::from_millis(150));
+                let size = if round == 0 { 5 } else { 64 * 1024 };
+                let mut buf = vec![0u8; size];
+                conn.read_exact(&mut buf).expect("echo read payload");
+                conn.write_all(&buf).expect("echo write reply");
+            }
+            let mut byte = [0u8; 1];
+            let _ = conn.read(&mut byte); // ждать EOF от shutdown_write pump
+        });
+
+        // Релейная сторона: те же шаги, что в serve (nonblocking → accept → false).
+        let relay = bind_exclusive_tcp(0).expect("relay listener");
+        let relay_addr = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().expect("relay addr").port()));
+        let client = TcpStream::connect(relay_addr).expect("client connect");
+        client.set_read_timeout(Some(Duration::from_secs(15))).expect("client timeout");
+        let (stream, _peer) = relay.accept().expect("relay accept");
+        stream.set_nonblocking(false).expect("accepted socket blocking");
+
+        let pump_job = std::thread::spawn(move || {
+            let upstream = TcpStream::connect(server_addr).expect("upstream connect");
+            app_socks::pump(stream, upstream)
+        });
+
+        // Два обмена на blocking-сокете: паузы сервера не должны рвать поток.
+        let mut client = client;
+        for round in 0..2 {
+            let payload = vec![0x5Au8; if round == 0 { 5 } else { 64 * 1024 }];
+            client.write_all(&payload).expect("client write");
+            let mut received = 0usize;
+            let mut buf = [0u8; 8192];
+            while received < payload.len() {
+                match client.read(&mut buf) {
+                    Ok(0) => panic!("relay закрыл поток на паузе сервера: round {} получено {} из {}",
+                        round, received, payload.len()),
+                    Ok(n) => {
+                        assert!(buf[..n].iter().all(|b| *b == 0x5A), "все байты echo должны совпасть побайтно");
+                        received += n;
+                    }
+                    Err(e) => panic!("клиент чтение round {}: {}", round, e),
+                }
+            }
+            assert_eq!(received, payload.len(), "без обрыва: все байты дошли");
+        }
+        drop(client); // EOF локальной стороны → pump завершается корректно.
+        let stats = pump_job.join().expect("pump thread");
+        assert_eq!(stats.bytes_up, 5 + 64 * 1024);
+        assert_eq!(stats.bytes_down, 5 + 64 * 1024);
+        assert!(!stats.has_error(), "close_reason={}", stats.reason());
+        server_job.join().expect("echo thread");
     }
 
 }

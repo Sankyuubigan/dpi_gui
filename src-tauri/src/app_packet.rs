@@ -153,11 +153,21 @@ pub fn restore_tuple_from_relay(
     )
 }
 
-/// Приватный/loopback/link-local адрес — не трогаем (референс ProxiFyre LAN bypass).
+/// Приватный/loopback/link-local/multicast/broadcast — не трогаем.
+/// `a >= 224` (11-ответ §2 п.4): multicast 224.0.0.0/4 + 255.255.255.255 —
+/// системный шум svchost (mDNS/SSDP) раньше лез в owner-lookup и в статистику
+/// owner_pid_missing, замусоривая диагностику настоящих потоков.
 pub fn is_lan_or_special(ip: [u8; 4]) -> bool {
     let a = ip[0];
     let b = ip[1];
-    a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) || (a == 100 && (64..=127).contains(&b))
+    a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) || (a == 100 && (64..=127).contains(&b)) || a >= 224
+}
+
+/// Новый TCP SYN без ACK (11-ответ §2 п.4): разрешение создавать intercept-flow
+/// только для начала соединения. TCP flags byte = pkt[ihl + 13], ACK=0x10,
+/// SYN=0x02. SYN+ACK (0x12) — это ответ сервера, не новое клиентское начало.
+pub fn is_tcp_syn(pkt: &[u8], info: Ipv4Info) -> bool {
+    pkt.get(info.ihl + 13).is_some_and(|flags| flags & 0x12 == 0x02)
 }
 
 #[cfg(test)]
@@ -252,5 +262,28 @@ mod tests {
         assert!(is_lan_or_special([192, 168, 1, 5]));
         assert!(is_lan_or_special([127, 0, 0, 1]));
         assert!(!is_lan_or_special([8, 8, 8, 8]));
+        // 11-ответ §2 п.4: multicast/broadcast — сразу passthrough.
+        assert!(is_lan_or_special([224, 0, 0, 251]));   // mDNS
+        assert!(is_lan_or_special([239, 255, 255, 250])); // SSDP
+        assert!(is_lan_or_special([255, 255, 255, 255])); // broadcast
+    }
+
+    #[test]
+    fn tcp_syn_detection_distinguishes_start_from_midstream_and_syn_ack() {
+        let mut p = sample_tcp();
+        let info = parse_ipv4(&p).expect("референсный пакет читается");
+        // Явный ACK (TCP flags = IP header 20 + offset 13) — mid-stream.
+        p[33] = 0x10;
+        assert_eq!(p[33], 0x10);
+        assert!(!is_tcp_syn(&p, info));
+        p[33] = 0x02;
+        assert!(is_tcp_syn(&p, info), "SYN без ACK — начало нового потока");
+        p[33] = 0x12;
+        assert!(!is_tcp_syn(&p, info), "SYN+ACK — ответ сервера, не новый клиентский flow");
+        // Короткий пакет (обрезанный TCP-заголовок) не паникует.
+        let mut truncated = p.clone();
+        truncated.truncate(30);
+        let truncated_info = parse_ipv4(&p).expect("info от полного для bounds-теста");
+        assert!(!is_tcp_syn(&truncated, truncated_info));
     }
 }

@@ -418,6 +418,8 @@ export function InterceptBlock({ p }: { p: any }) {
           перехват: TCP {captureStats.matched_route_tcp ?? 0} / UDP {captureStats.matched_route_udp ?? 0}
           {" · "}ответов релея TCP {captureStats.relay_reply_tcp ?? 0} / UDP {captureStats.relay_reply_udp ?? 0}
           {" · "}ошибок {captureStats.errors ?? 0}
+          {" · "}апстрим-ошибок {captureStats.upstream_errors ?? 0}
+          {" · "}midstream passthrough {captureStats.tcp_midstream_passthrough ?? 0}
           {captureHealth ? ` · пакетов в диспетчере: ${captureHealth.packetsSeen}` : ""}
         </p>
       )}

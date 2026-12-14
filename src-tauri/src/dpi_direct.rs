@@ -9,13 +9,31 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
 // Вне обычного Windows ephemeral range 49152..65535; 256 TCP + 256 UDP.
 pub const SRC_PORT_START: u16 = 38100;
 pub const SRC_PORT_END: u16 = 38355;
+
+/// 11-ответ §2 п.3: общий бюджет одного DPI TCP CONNECT. Без него при
+/// blackhole-target релей мог крутить до 256 попыток × 5 с (~21 минута).
+const TCP_CONNECT_BUDGET: Duration = Duration::from_secs(10);
+/// TIME_WAIT живёт примерно 60 с: после 10048 (tuple ещё в TIME_WAIT) слот
+/// охлаждается 65 с и не считается свободным до ленивого повторного bind.
+const TCP_TIME_WAIT_COOLDOWN: Duration = Duration::from_secs(65);
+/// Без выделения SPI/winsock в старом интерфейсе: connect_timeout принимает
+/// Duration; общий дедлайн в connect_tcp использует этот потолок.
+const TCP_SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Остаток бюджета на одну попытку `connect_timeout`. None = общий бюджет уже
+/// исчерпан, перебор портов прекращается даже при наличии свободных портов.
+fn remaining_attempt_timeout(started: Instant) -> Option<Duration> {
+    let remaining = TCP_CONNECT_BUDGET.checked_sub(started.elapsed())?;
+    if remaining.is_zero() { return None; }
+    Some(remaining.min(TCP_SINGLE_ATTEMPT_TIMEOUT))
+}
 
 #[cfg(test)]
 pub(crate) fn test_source_port_bounds() -> (u16, u16) {
@@ -47,6 +65,10 @@ pub fn active_leases() -> (usize, usize) {
 struct ReservedPort {
     tcp: Option<Socket>,
     udp: Option<Socket>,
+    /// После 10048 при возврате TCP lease: слот пуст и находится в TIME_WAIT
+    /// до этого момента. None = не охлаждается; take_tcp_after лениво
+    /// перебиндивает ПРОСРОЧЕННЫЕ слоты (≤4 за вызов, 11-ответ п.3).
+    tcp_cooldown_until: Option<Instant>,
 }
 
 struct SourcePortPool {
@@ -54,6 +76,11 @@ struct SourcePortPool {
     end: u16,
     generation: u64,
     ports: BTreeMap<u16, ReservedPort>,
+    /// Round-robin курсор для TCP-портов: следующий CONNECT не долбит всегда
+    /// первый свободный порт (раньше 38100), а равномерно распределяет
+    /// TIME_WAIT по всем 256 портам (≤4 conn/с = 60-секундное окно без повтора).
+    next_tcp_port: u16,
+    next_udp_port: u16,
 }
 
 impl SourcePortPool {
@@ -68,22 +95,92 @@ impl SourcePortPool {
             ports.insert(port, ReservedPort {
                 tcp: Some(bound_socket(port, Type::STREAM, Protocol::TCP)?),
                 udp: Some(bound_socket(port, Type::DGRAM, protocol_udp())?),
+                tcp_cooldown_until: None,
             });
         }
-        Ok(Self { start, end, generation, ports })
+        Ok(Self { start, end, generation, ports,
+            next_tcp_port: start, next_udp_port: start })
+    }
+
+    fn advance_cursor(&self, taken: u16) -> u16 {
+        if taken >= self.end { self.start } else { taken + 1 }
+    }
+
+    /// Ближайший порт по кругу от cursor, включая курсор, удовлетворяющий
+    /// фильтрам `excluded` (уже испробованные в рамках одного connect_tcp).
+    /// None = свободных портов нет (честное исчерпание, не порт 0).
+    fn candidate_from_cursor(&self, cursor: u16, tcp: bool, excluded: &[u16]) -> Option<u16> {
+        // Формируем «вращение» диапазона без аллокации: [cursor..end] + [start..cursor).
+        (cursor..=self.end).find(|p| {
+            !excluded.contains(p) && self.ports.get(p).is_some_and(|r| {
+                if tcp { r.tcp.is_some() } else { r.udp.is_some() }
+            })
+        }).or_else(|| (self.start..cursor).find(|p| {
+            !excluded.contains(p) && self.ports.get(p).is_some_and(|r| {
+                if tcp { r.tcp.is_some() } else { r.udp.is_some() }
+            })
+        }))
+    }
+
+    /// Лениво вернуть просроченные cooldown-слоты (11-ответ п.3). Без этого
+    /// после первого флапа слот оставался бы пустым навсегда — раньше баг
+    /// с уменьшением пула. За один вызов не больше 4 rebind: нельзя держать
+    /// pool mutex на неограниченном числе winsock-вызовов.
+    fn rebind_cooled_down_tcp(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<u16> = self.ports.iter()
+            .filter_map(|(p, r)| {
+                if r.tcp.is_none() && r.tcp_cooldown_until.is_some_and(|at| at <= now) {
+                    Some(*p)
+                } else { None }
+            })
+            .take(4)
+            .collect();
+        for port in expired {
+            match bound_socket(port, Type::STREAM, Protocol::TCP) {
+                Ok(socket) => {
+                    if let Some(slot) = self.ports.get_mut(&port) {
+                        slot.tcp = Some(socket);
+                        slot.tcp_cooldown_until = None;
+                    }
+                }
+                Err(e) => {
+                    // TIME_WAIT продлился / порт занят чужим процессом:
+                    // не помечаем слот вечно мёртвым, просто откладываем.
+                    log::debug!("[DPI] lazy rebind TCP-порт {}: {}", port, e);
+                    if let Some(slot) = self.ports.get_mut(&port) {
+                        slot.tcp_cooldown_until = Some(Instant::now() + TCP_TIME_WAIT_COOLDOWN);
+                    }
+                }
+            }
+        }
     }
 
     fn take_tcp(&mut self) -> Result<(u16, u64, Socket), String> {
-        let port = self.ports.iter().find_map(|(p, r)| r.tcp.is_some().then_some(*p))
+        self.take_tcp_after(&[])
+    }
+
+    /// Берёт следующий по round-robin TCP-порт, не входящий в `excluded`.
+    /// `excluded` — испробованные в текущем connect_tcp порты из TIME_WAIT
+    /// (10048): в одном вызове назначаем другой порт, в следующем — курсор уже
+    /// продвинут, поэтому 28100-голова TIME_WAIT не возвращается (11-ответ п.3).
+    fn take_tcp_after(
+        &mut self,
+        excluded: &[u16],
+    ) -> Result<(u16, u64, Socket), String> {
+        self.rebind_cooled_down_tcp();
+        let candidate = self.candidate_from_cursor(self.next_tcp_port, true, excluded)
             .ok_or_else(|| self.exhausted("TCP"))?;
-        let socket = self.ports.get_mut(&port).and_then(|r| r.tcp.take())
-            .ok_or_else(|| format!("TCP-порт {} исчез из пула DPI", port))?;
-        Ok((port, self.generation, socket))
+        self.next_tcp_port = self.advance_cursor(candidate);
+        let socket = self.ports.get_mut(&candidate).and_then(|r| r.tcp.take())
+            .ok_or_else(|| format!("TCP-порт {} исчез из пула DPI", candidate))?;
+        Ok((candidate, self.generation, socket))
     }
 
     fn take_udp(&mut self) -> Result<(u16, u64, Socket), String> {
-        let port = self.ports.iter().find_map(|(p, r)| r.udp.is_some().then_some(*p))
+        let port = self.candidate_from_cursor(self.next_udp_port, false, &[])
             .ok_or_else(|| self.exhausted("UDP"))?;
+        self.next_udp_port = self.advance_cursor(port);
         let socket = self.ports.get_mut(&port).and_then(|r| r.udp.take())
             .ok_or_else(|| format!("UDP-порт {} исчез из пула DPI", port))?;
         Ok((port, self.generation, socket))
@@ -314,33 +411,80 @@ impl Write for DpiTcpStream {
     fn flush(&mut self) -> io::Result<()> { (&**self).flush() }
 }
 
+/// Код ошибки «адрес уже занят» (WSAEADDRINUSE). На забинженном резервном
+/// сокете connect возвращает его, когда конкретный 4-tuple
+/// (local_ip:port → target) ещё живёт в TIME_WAIT после прошлого соединения.
+pub(crate) const WSAEADDRINUSE: i32 = 10048;
+
 pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
     if !target.is_ipv4() {
         return Err(format!("DPI direct pool IPv4-only, IPv6 {} не поддержан", target));
     }
-    let mut lease = with_pool(|pool| {
-        let (source_port, generation, socket) = pool.take_tcp()?;
-        // Регистрация lease происходит под pool mutex: release-счётчик
-        // не может проскочить между take() и созданием guard.
-        Ok(TcpPortLease::new(socket, source_port, generation))
-    })?;
-    let source_port = lease.source_port;
-    let socket = lease.socket.take().expect("TCP lease создан с reserve-сокетом");
-    let stream = match socket.connect_timeout(&target.into(), Duration::from_secs(5)) {
-        Ok(()) => TcpStream::from(socket),
-        Err(e) => {
-            // Drop закроет неудачный Socket и попробует восстановить резерв.
-            return Err(format!("прямой TCP {} через DPI-порт {}: {}", target, source_port, e));
+    // Порт из TIME_WAIT (тот же local port → тот же target) нельзя переиспользовать:
+    // connect на забинженном сокете отдаёт 10048. Раньше ошибка сразу уходила
+    // вызывающему, lease при Drop пытался перебиндить ТОТ ЖЕ ещё открытый
+    // сокет-кандидат (он оставался в lease.socket), снова ловил 10048 в
+    // replace_reservation, и слот терялся. Теперь неудавшийся сокет сначала
+    // закрывается явно, и только потом lease возвращает резерв; при 10048
+    // connect_tcp пробует следующий свободный порт пула, исключая уже
+    // испробованные в этом вызове (гарантированное завершение: не более
+    // числа портов пула попыток).
+    let mut excluded: Vec<u16> = Vec::new();
+    let mut last_addr_in_use: Option<String> = None;
+    let started = Instant::now();
+    loop {
+        // Общий deadline цикла (11-ответ п.3). Раньше blackhole-target мог
+        // держать поток релея до 256×5с. Проверка ДО следующего take: если
+        // бюджет истёк, возвращаем диагностику вместо ещё одного CONNECT.
+        let Some(attempt_timeout) = remaining_attempt_timeout(started) else {
+            return Err(format!(
+                "DPI direct TCP {}: общий лимит 10 с исчерпан после {} попыток{}",
+                target, excluded.len(),
+                last_addr_in_use.map(|e| format!(", последний 10048: {}", e)).unwrap_or_default(),
+            ));
+        };
+        let mut lease = with_pool(|pool| {
+            let (source_port, generation, socket) = pool.take_tcp_after(&excluded)?;
+            // Регистрация lease происходит под pool mutex: release-счётчик
+            // не может проскочить между take() и созданием guard.
+            Ok(TcpPortLease::new(socket, source_port, generation))
+        })
+        .map_err(|e| {
+            last_addr_in_use
+                .take()
+                .unwrap_or_else(|| e)
+        })?;
+        let source_port = lease.source_port;
+        let socket = lease.socket.take().expect("TCP lease создан с reserve-сокетом");
+        match socket.connect_timeout(&target.into(), attempt_timeout) {
+            Ok(()) => {
+                lease.stream = Some(TcpStream::from(socket));
+                let source = lease.stream.as_ref().expect("TCP записан")
+                    .local_addr().map_err(|e| format!("DPI TCP local_addr после connect: {}", e))?.port();
+                if source != source_port {
+                    return Err(format!("DPI TCP: пул назначил {}, фактический порт {}", source_port, source));
+                }
+                let _ = lease.stream.as_ref().expect("TCP записан").set_nodelay(true);
+                return Ok(DpiTcpStream { lease: Arc::new(lease) });
+            }
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                // Сначала закрыть неудавшийся сокет, иначе его ещё живой
+                // descriptor мешает Drop-lease вернуть резерв того же порта.
+                drop(socket);
+                if code == WSAEADDRINUSE {
+                    last_addr_in_use = Some(format!(
+                        "прямой TCP {} через DPI-порт {}: {}", target, source_port, e
+                    ));
+                    excluded.push(source_port);
+                    drop(lease);
+                    continue;
+                }
+                drop(lease);
+                return Err(format!("прямой TCP {} через DPI-порт {}: {}", target, source_port, e));
+            }
         }
-    };
-    lease.stream = Some(stream);
-    let source = lease.stream.as_ref().expect("TCP записан")
-        .local_addr().map_err(|e| format!("DPI TCP local_addr после connect: {}", e))?.port();
-    if source != source_port {
-        return Err(format!("DPI TCP: пул назначил {}, фактический порт {}", source_port, source));
     }
-    let _ = lease.stream.as_ref().expect("TCP записан").set_nodelay(true);
-    Ok(DpiTcpStream { lease: Arc::new(lease) })
 }
 
 struct UdpPortLease {
@@ -434,7 +578,27 @@ fn replace_reservation(port: u16, generation: u64, kind: Type, protocol: Protoco
     let replacement = match bound_socket(port, kind, protocol) {
         Ok(socket) => socket,
         Err(e) => {
-            log::warn!("[DPI] {}-порт {} не возвращён в pool: {}", protocol_name(protocol), port, e);
+            // TCP-порт после закрытия соединения живёт в TIME_WAIT ~60с:
+            // exclusive bind в этот период получает 10048. Это НЕ потеря порта
+            // навсегда, а временная недоступность: слот остаётся пустым, а
+            // take_tcp_after пропустит его и возьмёт следующий свободный.
+            // Раньше пустой слот снова был первым кандидатом — 10048 повторялся
+            // на каждом CONNECT (живой инцидент 14.12, порт 38100).
+            if protocol == Protocol::TCP
+                && e.contains("уже занят")
+            {
+                log::debug!("[DPI] {}-порт {} в TIME_WAIT, временно недоступен: {}", protocol_name(protocol), port, e);
+                // 11-ответ п.3: 65-секундный cooldown и ленивый rebind позже,
+                // чтобы слот не терялся безвозвратно после ухода TIME_WAIT.
+                if let Ok(mut guard) = POOL.lock() {
+                    if let Some(pool) = guard.as_mut().filter(|p| p.generation == generation) {
+                        pool.ports.entry(port).or_default()
+                            .tcp_cooldown_until = Some(Instant::now() + TCP_TIME_WAIT_COOLDOWN);
+                    }
+                }
+            } else {
+                log::warn!("[DPI] {}-порт {} не возвращён в pool: {}", protocol_name(protocol), port, e);
+            }
             return;
         }
     };

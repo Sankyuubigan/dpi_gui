@@ -55,6 +55,17 @@ pub struct CaptureState {
     /// Совпавшие-но-без-маршрута exe (09-Q4): ограниченный набор basename'ов
     /// (cap 32), печатается в flow-summary — видно, КАКИЕ программы летят мимо.
     unmatched_exes: Mutex<std::collections::HashSet<String>>,
+    /// Число завершённых TCP relay-соединений (11-ответ §2 п.1) — bounded
+    /// close-лог первых 16 + ошибок в app_tcp_relay::handle_connection.
+    relay_closed: AtomicU64,
+    /// Первые 16 пропусков owner_pid_missing с tuple (proto/sport/dst/dport),
+    /// чтобы видеть ЧТО именно мимо (11-ответ §2 п.4) без лога на каждый пакет.
+    owner_missing_samples: Mutex<Vec<String>>,
+    /// IPv6-пакеты без атрибуции owner (exe basename), cap 16 (11-ответ Q3).
+    unmatched_ipv6_exes: Mutex<std::collections::HashSet<String>>,
+    /// Короткий кэш атрибуции AF_INET6 по (proto,sport): полные таблицы TCP6/UDP6
+    /// не опрашиваем на каждый IPv6-пакет одного потока (TTL 1с).
+    ipv6_owner_cache: Mutex<HashMap<(u8, u16), (Instant, Option<u32>)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +92,12 @@ pub struct CaptureStats {
     pub pre_filter_loopback: u64,
     /// Входящие не-релейные пакеты, пропущенные как есть.
     pub inbound_passthrough: u64,
+    /// TCP-пакет середины потока без записи flow: реинжект как есть, НЕ в релей
+    /// (11-ответ §2 п.4) — mid-stream redirect в 58001 Windows убивает RST.
+    pub tcp_midstream_passthrough: u64,
+    /// Отказы upstream: DPI connect_tcp / SOCKS CONNECT / UDP open/send
+    /// (11-ответ Q10). Показывается в Panels рядом с matched_route/relay_reply.
+    pub upstream_errors: u64,
 }
 
 impl CaptureState {
@@ -97,6 +114,10 @@ impl CaptureState {
             matched_example: Mutex::new(None),
             first_logged: Mutex::new(std::collections::HashSet::new()),
             unmatched_exes: Mutex::new(std::collections::HashSet::new()),
+            relay_closed: AtomicU64::new(0),
+            owner_missing_samples: Mutex::new(Vec::new()),
+            unmatched_ipv6_exes: Mutex::new(std::collections::HashSet::new()),
+            ipv6_owner_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -176,6 +197,91 @@ impl CaptureState {
         Some(flow.clone())
     }
 
+    pub fn has_flow(&self, key: &FlowKey) -> bool {
+        self.flows.lock().map(|map| map.contains_key(key)).unwrap_or(false)
+    }
+
+    /// 11-ответ Q9: новый SYN для уже существующего TCP-ключа — сбросить flow:
+    /// клиентский порт переиспользован после рестарта процесса (4-tuple тот
+    /// же? порт клиента освобождён и выдан заново), старая запись вела бы на
+    /// чужой/истёкший канал. Следующий owner-lookup создаст flow заново.
+    pub fn remove_flow(&self, key: &FlowKey) -> Option<RelayFlow> {
+        self.flows.lock().ok()?.remove(key)
+    }
+
+    /// Завершённые relay-соединения для bounded close-лога (11-ответ Q1).
+    pub fn relay_closed_counter(&self) -> u64 {
+        self.relay_closed.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Первые 16 пропущенных owner-пакетов (счётчик + tuple), без шума в логе.
+    pub fn note_owner_missing_sample(&self, proto: u8, sport: u16, dst: [u8; 4], dport: u16) {
+        if let Ok(mut samples) = self.owner_missing_samples.lock() {
+            if samples.len() < 16 {
+                let text = format!(
+                    "{}:{}->{}.{}.{}.{}:{}",
+                    if proto == 6 { "tcp" } else { "udp" }, sport,
+                    dst[0], dst[1], dst[2], dst[3], dport,
+                );
+                samples.push(text);
+                // Отдельная точная запись в лог, bounded самим samples.len()<16.
+                log::debug!("[AppRouting] owner_pid_missing sample #{} {}", samples.len(), samples.last().unwrap());
+            }
+        }
+    }
+
+    /// Атрибуция IPv6-владельца по AF_INET6 (11-ответ Q3 шаг 1): полные таблицы
+    /// опрашиваются не чаще TTL=1с на (proto,sport); exe (basename) попадает в
+    /// bounded-набор и flow-summary, чтобы решить нужен ли шаг 2 (suppress).
+    pub fn note_ipv6_packet(&self, proto: u8, sport: u16, src: [u8; 16], dport: u16, dst: [u8; 16]) {
+        let key = (proto, sport);
+        let cached = self.ipv6_owner_cache.lock().ok()
+            .and_then(|c| c.get(&key).copied());
+        let pid = match cached {
+            Some((at, pid)) if at.elapsed() < Duration::from_secs(1) => pid,
+            _ => {
+                let pid = match proto {
+                    6 => crate::process_owner::find_ipv6_pid(sport, src, dst, dport),
+                    17 => crate::process_owner::find_udp_ipv6_pid(sport),
+                    _ => None,
+                };
+                if let Ok(mut c) = self.ipv6_owner_cache.lock() {
+                    c.insert(key, (Instant::now(), pid));
+                    // Bounded кэш: у Vesktop десятки портов, не растим бесконечно.
+                    if c.len() > 128 { c.clear(); }
+                }
+                pid
+            }
+        };
+        let exe = pid.and_then(crate::process_owner::exe_path_by_pid)
+            .map(|exe| exe.replace('/', "\\").rsplit('\\').next().unwrap_or("?").to_string())
+            .unwrap_or_else(|| format!("pid={:?}:{}:{}", proto, sport, dport));
+        if let Ok(mut set) = self.unmatched_ipv6_exes.lock() {
+            if set.len() < 16 || set.contains(&exe) { set.insert(exe); }
+        }
+    }
+
+    pub fn unmatched_ipv6_exes(&self) -> Vec<String> {
+        self.unmatched_ipv6_exes.lock().map(|set| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort_unstable();
+            v
+        }).unwrap_or_default()
+    }
+
+    fn owner_missing_suffix(&self) -> String {
+        self.owner_missing_samples.lock().map(|samples| {
+            if samples.is_empty() { String::new() }
+            else { format!(" owner_miss_samples=[{}]", samples.join(",")) }
+        }).unwrap_or_default()
+    }
+
+    fn ipv6_suffix(&self) -> String {
+        let exes = self.unmatched_ipv6_exes();
+        if exes.is_empty() { String::new() }
+        else { format!(" ipv6_exes=[{}]", exes.join(",")) }
+    }
+
     /// Для UDP ответ с реального source создаёт exact reverse mapping; не
     /// подменяется условным primary destination одной клиентской identity.
     pub fn remember_udp_reply(&self, client: [u8; 4], client_port: u16, from: std::net::SocketAddr, channel: String) {
@@ -223,12 +329,13 @@ impl CaptureState {
             }
         }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={}{}{}",
+            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
             s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
             s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
             s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
-            s.inbound_passthrough, example, unmatched,
+            s.inbound_passthrough, s.tcp_midstream_passthrough, s.upstream_errors,
+            self.owner_missing_suffix(), self.ipv6_suffix(), example, unmatched,
         );
     }
 
@@ -266,6 +373,7 @@ impl CaptureState {
             "pre_filter_impostor" => s.pre_filter_impostor = s.pre_filter_impostor.saturating_add(1),
             "pre_filter_loopback" => s.pre_filter_loopback = s.pre_filter_loopback.saturating_add(1),
             "inbound_passthrough" => s.inbound_passthrough = s.inbound_passthrough.saturating_add(1),
+            "tcp_midstream_passthrough" => s.tcp_midstream_passthrough = s.tcp_midstream_passthrough.saturating_add(1),
             _ => {}
         });
         let count = self.pending_flow_events.fetch_add(1, Ordering::Relaxed) + 1;
@@ -284,12 +392,13 @@ impl CaptureState {
             }
         }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={}{}{}",
+            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
             s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
             s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
             s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
-            s.inbound_passthrough, example, unmatched,
+            s.inbound_passthrough, s.tcp_midstream_passthrough, s.upstream_errors,
+            self.owner_missing_suffix(), self.ipv6_suffix(), example, unmatched,
         );
     }
 
@@ -313,7 +422,10 @@ impl CaptureState {
             "pre_filter_impostor": s.pre_filter_impostor,
             "pre_filter_loopback": s.pre_filter_loopback,
             "inbound_passthrough": s.inbound_passthrough,
+            "tcp_midstream_passthrough": s.tcp_midstream_passthrough,
+            "upstream_errors": s.upstream_errors,
             "unmatched_exes": unmatched_exes,
+            "unmatched_ipv6_exes": self.unmatched_ipv6_exes(),
         })
     }
 
