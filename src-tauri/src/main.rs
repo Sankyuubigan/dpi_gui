@@ -631,8 +631,9 @@ async fn app_routing_stop(channel: String) -> Result<serde_json::Value, String> 
     tauri::async_runtime::spawn_blocking(move || {
         if channel.is_empty() {
             app_capture::stop();
-        } else {
-            app_capture::stop_channel(&channel);
+        } else if let Err(error) = app_capture::stop_channel(&channel) {
+            // Недожившие workers честно в UI-ошибку, а не "остановлен".
+            return Err(error);
         }
         Ok(app_capture::status_json())
     }).await.map_err(|e| format!("остановка перехвата: {}", e))?

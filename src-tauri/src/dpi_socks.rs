@@ -163,24 +163,41 @@ impl DpiSocksServer {
         let deadline = Instant::now() + SHUTDOWN_WAIT;
         let mut errors = Vec::new();
         let mut accept_job = lock(&self.accept_job, "accept job")?.take();
+        // Порядок (12-ответ): сначала join accept (bounded), только потом
+        // финальный drain sessions. Accept может ещё admit'ить сессию в
+        // промежутке — после его exit новых сессий появиться не может.
+        // Окно короткое: accept спит ≤20 мс на WouldBlock.
+        let accept_deadline = Instant::now() + Duration::from_millis(250);
+        while accept_job.as_ref().is_some_and(|j| !j.is_finished()) && Instant::now() < accept_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if accept_job.as_ref().is_some_and(JoinHandle::is_finished) {
+            if accept_job.take().expect("accept checked").join().is_err() {
+                errors.push("DPI accept worker завершился panic".into());
+            }
+        }
         let sessions: Vec<_> = lock(&self.sessions, "session registry")?.values().cloned().collect();
         for session in &sessions { session.request_close(); }
         let mut pending: Vec<(Arc<Session>, Option<JoinHandle<()>>)> = Vec::new();
         loop {
-            if accept_job.as_ref().is_some_and(JoinHandle::is_finished) {
-                if accept_job.take().expect("accept checked").join().is_err() {
-                    errors.push("DPI accept worker завершился panic".into());
-                }
-            }
             for session in &sessions {
                 pending.extend(session.take_jobs().into_iter().map(|job| (session.clone(), Some(job))));
             }
-            pending.retain_mut(|(_, job)| {
+            pending.retain_mut(|(owner, job)| {
+                // Родительский session worker трекается в jobs своей же
+                // сессии: ждать его завершение изнутри него самого нельзя
+                // (wait_children выкидывает own до track-back). Как в
+                // wait_children — пропускаем own-job, не ждём его здесь:
+                // родитель завершится сам, когда copy_loop увидит stopping.
+                if job.as_ref().is_some_and(|j| j.thread().id() == thread::current().id()) {
+                    return false;
+                }
                 let finished = job.as_ref().is_some_and(JoinHandle::is_finished);
                 // job.take() здесь только изымает уже завершённый JoinHandle.
                 if finished && job.take().expect("job checked").join().is_err() {
                     errors.push("DPI session worker завершился panic".into());
                 }
+                let _ = owner;
                 !finished
             });
             if accept_job.is_none() && pending.is_empty() { break; }

@@ -4,7 +4,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const SOCKS5_PORT: u16 = 7897;
 
@@ -13,20 +15,100 @@ pub fn connect(target: SocketAddr) -> Result<TcpStream, String> {
     connect_with_port(target, SOCKS5_PORT)
 }
 
+/// Маркер отмены SOCKS connect/handshake (12-ответ): stop виден вызывающему
+/// как отмена, а не как upstream-ошибка.
+pub const SOCKS_CANCELLED: &str = "cancelled";
+/// Шаг polling handshake: между попытками проверяем cancellation ≤100 мс.
+const HANDSHAKE_POLL: Duration = Duration::from_millis(100);
+
+fn cancelled_err(context: &str) -> String {
+    format!("SOCKS5 {}: {}", context, SOCKS_CANCELLED)
+}
+
+/// `write_all` с сохранением уже отправленного при отмене/таймауте: частичный
+/// прогресс не теряется, цикл честно продолжается от остатка буфера.
+fn write_all_cancellable(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+    context: &str,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_err(context));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("SOCKS5 {}: handshake timeout", context));
+        }
+        match stream.write(buf) {
+            Ok(0) => return Err(format!("SOCKS5 {}: {}", context, "write returned 0")),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                std::thread::sleep(HANDSHAKE_POLL.min(Duration::from_millis(5)));
+            }
+            Err(e) => return Err(format!("SOCKS5 {}: {}", context, e)),
+        }
+    }
+    Ok(())
+}
+
+/// `read_exact` с сохранением уже прочитанного при отмене/таймауте.
+fn read_exact_cancellable(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+    context: &str,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_err(context));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("SOCKS5 {}: handshake timeout", context));
+        }
+        match stream.read(buf) {
+            Ok(0) => return Err(format!("SOCKS5 {}: {}", context, "unexpected EOF")),
+            Ok(n) => {
+                let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+                buf = rest;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                std::thread::sleep(HANDSHAKE_POLL.min(Duration::from_millis(5)));
+            }
+            Err(e) => return Err(format!("SOCKS5 {}: {}", context, e)),
+        }
+    }
+    Ok(())
+}
+
 pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, String> {
+    connect_with_port_cancellable(target, port, &AtomicBool::new(false))
+}
+
+pub fn connect_with_port_cancellable(
+    target: SocketAddr,
+    port: u16,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, String> {
     let proxy = SocketAddr::from(([127, 0, 0, 1], port));
+    if cancel.load(Ordering::SeqCst) {
+        return Err(cancelled_err("connect"));
+    }
     let mut stream = TcpStream::connect_timeout(&proxy, Duration::from_secs(5))
         .map_err(|e| format!("SOCKS5 {}: не подключиться: {}", proxy, e))?;
     stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    // Handshake идёт короткими polling-пробами: старый read=30с/write=5с
+    // держал stop до 30 секунд на немом локальном прокси (12-ответ).
+    stream.set_read_timeout(Some(HANDSHAKE_POLL)).ok();
+    stream.set_write_timeout(Some(HANDSHAKE_POLL)).ok();
+    let deadline = Instant::now() + Duration::from_secs(10);
 
     // Hello: VERSION=5, NMETHODS=1, METHODS=[NO_AUTH]
-    stream.write_all(&[0x05, 0x01, 0x00])
-        .map_err(|e| format!("SOCKS5 hello: {}", e))?;
+    write_all_cancellable(&mut stream, &[0x05, 0x01, 0x00], cancel, deadline, "hello")?;
     let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply)
-        .map_err(|e| format!("SOCKS5 hello-reply: {}", e))?;
+    read_exact_cancellable(&mut stream, &mut reply, cancel, deadline, "hello-reply")?;
     if reply[0] != 0x05 || reply[1] != 0x00 {
         return Err(format!("SOCKS5: метод не принят ({:?})", reply));
     }
@@ -44,12 +126,11 @@ pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, Str
         }
     }
     req.extend_from_slice(&target.port().to_be_bytes());
-    stream.write_all(&req).map_err(|e| format!("SOCKS5 CONNECT: {}", e))?;
+    write_all_cancellable(&mut stream, &req, cancel, deadline, "CONNECT")?;
 
     // Reply: VER REP RSV ATYP ... — читаем заголовок и адрес, порт.
     let mut head = [0u8; 4];
-    stream.read_exact(&mut head)
-        .map_err(|e| format!("SOCKS5 CONNECT-reply: {}", e))?;
+    read_exact_cancellable(&mut stream, &mut head, cancel, deadline, "CONNECT-reply")?;
     if head[1] != 0 {
         return Err(format!("SOCKS5 CONNECT отклонён (REP={})", head[1]));
     }
@@ -58,16 +139,17 @@ pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, Str
         0x04 => 16,
         0x03 => {
             let mut l = [0u8; 1];
-            stream.read_exact(&mut l).map_err(|e| format!("SOCKS5 domain-len: {}", e))?;
+            read_exact_cancellable(&mut stream, &mut l, cancel, deadline, "domain-len")?;
             l[0] as usize
         }
         other => return Err(format!("SOCKS5 ATYP={} неизвестен", other)),
     };
     let mut tail = vec![0u8; addr_len + 2];
-    stream.read_exact(&mut tail).map_err(|e| format!("SOCKS5 CONNECT-bind: {}", e))?;
+    read_exact_cancellable(&mut stream, &mut tail, cancel, deadline, "CONNECT-bind")?;
     // Тоннель живёт долго: таймаут handshake снимаем, иначе idle-пауза >30с
-    // рвала бы YouTube/Discord-соединения.
+    // рвала бы YouTube/Discord-соединения. Pump ставит свои polling-таймауты.
     stream.set_read_timeout(None).ok();
+    stream.set_write_timeout(None).ok();
     Ok(stream)
 }
 
@@ -76,17 +158,39 @@ pub fn connect_with_port(target: SocketAddr, port: u16) -> Result<TcpStream, Str
 pub trait RelayStream: Read + Write + Send + Sized + 'static {
     fn try_clone_stream(&self) -> io::Result<Self>;
     fn shutdown_write(&self) -> io::Result<()>;
+    fn shutdown_both(&self) -> io::Result<()>;
+    /// Короткие таймауты для polling-pump (12-ответ Q1): blocked read/write
+    /// на Windows нельзя разбудить одним лишь shutdown клона — цикл обязан
+    /// просыпаться и сам проверять cancellation.
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()>;
 }
 
 impl RelayStream for TcpStream {
     fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone() }
     fn shutdown_write(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Write) }
+    fn shutdown_both(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Both) }
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(read)?;
+        self.set_write_timeout(write)
+    }
 }
 
 impl RelayStream for crate::dpi_direct::DpiTcpStream {
     fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone_stream() }
     fn shutdown_write(&self) -> io::Result<()> { self.shutdown_write() }
+    fn shutdown_both(&self) -> io::Result<()> { self.shutdown_both() }
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        // Deref<TcpStream>: таймауты живут на общем OS-сокете, клоны их видят.
+        self.set_read_timeout(read)?;
+        self.set_write_timeout(write)
+    }
 }
+
+/// Polling-контракт transparent pump (12-ответ): read просыпается каждые
+/// 100 мс для проверки отмены (эталон dpi_socks_session IO_POLL), write —
+/// с потолком 2 с, чтобы зависший peer не держал воркер дольше drain-окна.
+pub const RELAY_READ_POLL: Duration = Duration::from_millis(100);
+pub const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Итог перекачки одного relay-соединения (11-ответ §2 п.1): байты в обе
 /// стороны и машинная причина закрытия. Возвращается из `pump`, логируется
@@ -107,7 +211,9 @@ impl PumpStats {
 
     pub fn has_error(&self) -> bool {
         for reason in [self.close_up, self.close_down] {
-            if reason != "eof" && reason != "peer_closed" {
+            // "cancelled" — остановка канала владельцем, не сетевая ошибка:
+            // иначе каждый штатный stop писал бы warn relay-close (12-ответ).
+            if reason != "eof" && reason != "peer_closed" && reason != "cancelled" {
                 return true;
             }
         }
@@ -119,14 +225,24 @@ impl PumpStats {
     }
 }
 
+/// Машинная причина отмены (12-ответ): stop канала, а не сетевой обрыв.
+/// Отличается от "write_error"/"read_error" в PumpStats и не считается ошибкой.
+pub const CANCELLED_REASON: &str = "cancelled";
+
 /// Устойчивое чтение одного направления: `WouldBlock`/`TimedOut`/`Interrupted`
 /// НЕ являются обрывом соединения (на Windows принятый от nonblocking-listener
 /// сокет наследует FIONBIO, а у других каналов могут остаться handshake-
 /// таймауты). Спим коротко и читаем заново — раньше здесь был `break` + FIN,
 /// из-за чего каждый TCP-поток Vesktop умирал на первом ожидании ответа
 /// за ~1 мс после handshake (живой инцидент 14.12, 11-ответ Q1).
-fn read_retry<S: RelayStream>(reader: &mut S, buf: &mut [u8]) -> Result<usize, String> {
+/// При отмене (12-ответ) возвращаем Err(CANCELLED_REASON): polling-таймаут
+/// сокета (RELAY_READ_POLL) гарантирует, что проверка cancel выполняется
+/// хотя бы раз в 100 мс даже на полностью молчащем peer'е.
+fn read_retry<S: RelayStream, F: Fn() -> bool>(
+    reader: &mut S, buf: &mut [u8], cancelled: &F,
+) -> Result<usize, String> {
     loop {
+        if cancelled() { return Err(CANCELLED_REASON.into()); }
         match reader.read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if matches!(
@@ -144,6 +260,37 @@ fn read_retry<S: RelayStream>(reader: &mut S, buf: &mut [u8]) -> Result<usize, S
 /// `upstream` — SOCKS5-туннель в mihomo или direct-сокет per-app DPI.
 /// Возвращает статистику потока для bounded close-лога релея.
 pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) -> PumpStats {
+    pump_with_cancel(local, upstream, || false)
+}
+
+/// Отменяемая версия pump для остановки канала. При обычном EOF клиента
+/// upstream получает FIN и сервер ещё может прислать ответ. При stop же
+/// закрываем upstream ПОЛНОСТЬЮ: иначе второй поток остаётся в blocking read,
+/// а последний DpiTcpStream-клон не отпускает lease перед release пула.
+///
+/// 12-ответ: обе стороны переводятся на polling (`RELAY_READ_POLL` /
+/// `RELAY_WRITE_TIMEOUT`). Без этого downstream-поток на живом Cloudflare
+/// сидел в `recv` до 19 с: `shutdown(Both)` клона на Windows НЕ будит уже
+/// заблокированный `recv` — будит только таймаут сокета + проверка cancel.
+pub fn pump_with_cancel<L, U, F>(local: L, upstream: U, cancelled: F) -> PumpStats
+where
+    L: RelayStream,
+    U: RelayStream,
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    // Таймауты на ОБЕ стороны до клонирования: клоны разделяют OS-сокет и
+    // видят те же SO_RCVTIMEO/SO_SNDTIMEO. Ошибку установки не глотаем:
+    // без polling pump снова станет неотменяемым на молчащем peer'е.
+    for (name, result) in [
+        ("local", local.set_io_timeouts(Some(RELAY_READ_POLL), Some(RELAY_WRITE_TIMEOUT))),
+        ("upstream", upstream.set_io_timeouts(Some(RELAY_READ_POLL), Some(RELAY_WRITE_TIMEOUT))),
+    ] {
+        if let Err(e) = result {
+            log::warn!("[AppRouting] relay: set_io_timeouts {}: {}", name, e);
+            return PumpStats::clone_failure("timeout_setup");
+        }
+    }
+    let cancelled = Arc::new(cancelled);
     let mut local_r = match local.try_clone_stream() {
         Ok(c) => c,
         Err(e) => {
@@ -158,49 +305,62 @@ pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) -> PumpStats 
             return PumpStats::clone_failure("upstream_clone");
         }
     };
+    let up_cancelled = Arc::clone(&cancelled);
     let up_thread = std::thread::spawn(move || -> (u64, &'static str) {
         let mut buf = [0u8; 8192];
         let mut up_w = upstream;
         let mut bytes = 0u64;
         let reason = loop {
-            match read_retry(&mut local_r, &mut buf) {
+            match read_retry(&mut local_r, &mut buf, &*up_cancelled) {
                 Ok(0) => break "eof",
                 Ok(n) => {
-                    if let Err(e) = write_all_retry(&mut up_w, &buf[..n]) {
+                    if let Err(e) = write_all_retry(&mut up_w, &buf[..n], &*up_cancelled) {
+                        if e == CANCELLED_REASON { break CANCELLED_REASON; }
                         log::debug!("[AppRouting] relay up-write: {}", e);
                         break "write_error";
                     }
                     bytes += n as u64;
                 }
+                Err(e) if e == CANCELLED_REASON => break CANCELLED_REASON,
                 Err(e) => {
                     log::debug!("[AppRouting] relay local-read: {}", e);
                     break "read_error";
                 }
             }
         };
-        let _ = up_w.shutdown_write();
+        if up_cancelled() {
+            let _ = up_w.shutdown_both();
+        } else {
+            let _ = up_w.shutdown_write();
+        }
         (bytes, reason)
     });
     let mut local_w = local;
     let mut buf = [0u8; 8192];
     let mut bytes_down = 0u64;
     let close_down = loop {
-        match read_retry(&mut up_r, &mut buf) {
+        match read_retry(&mut up_r, &mut buf, &*cancelled) {
             Ok(0) => break "eof",
             Ok(n) => {
-                if let Err(e) = write_all_retry(&mut local_w, &buf[..n]) {
+                if let Err(e) = write_all_retry(&mut local_w, &buf[..n], &*cancelled) {
+                    if e == CANCELLED_REASON { break CANCELLED_REASON; }
                     log::debug!("[AppRouting] relay down-write: {}", e);
                     break "write_error";
                 }
                 bytes_down += n as u64;
             }
+            Err(e) if e == CANCELLED_REASON => break CANCELLED_REASON,
             Err(e) => {
                 log::debug!("[AppRouting] relay upstream-read: {}", e);
                 break "read_error";
             }
         }
     };
-    let _ = local_w.shutdown_write();
+    if cancelled() {
+        let _ = local_w.shutdown_both();
+    } else {
+        let _ = local_w.shutdown_write();
+    }
     let (bytes_up, close_up) = up_thread.join()
         .unwrap_or((0, "panicked"));
     PumpStats { bytes_up, bytes_down, close_up, close_down }
@@ -209,8 +369,13 @@ pub fn pump<L: RelayStream, U: RelayStream>(local: L, upstream: U) -> PumpStats 
 /// Запись с повтором при WouldBlock/Interrupted: после set_nonblocking(false)
 /// write блокирующий, но защита нужна симметрично с read_retry —(timeout из
 /// handshake на SOCKS-ветке не должен рвать туннель на первой большой записи).
-fn write_all_retry<S: RelayStream>(writer: &mut S, mut buf: &[u8]) -> Result<(), String> {
+/// Отмена проверяется между попытками записи (12-ответ): write-timeout сокета
+/// RELAY_WRITE_TIMEOUT — лишь потолок, cancel виден гораздо раньше.
+fn write_all_retry<S: RelayStream, F: Fn() -> bool>(
+    writer: &mut S, mut buf: &[u8], cancelled: &F,
+) -> Result<(), String> {
     while !buf.is_empty() {
+        if cancelled() { return Err(CANCELLED_REASON.into()); }
         match writer.write(buf) {
             Ok(0) => return Err("WriteZero: сокет закрыт на записи".into()),
             Ok(n) => buf = &buf[n..],
@@ -411,5 +576,170 @@ mod tests {
         let (payload, src) = UdpAssociate::unwrap(&frame).unwrap();
         assert_eq!(payload, b"hello");
         assert_eq!(src, target);
+    }
+
+    /// Loopback-пара сокетов через временный listener: (peer, accepted).
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let peer = TcpStream::connect(addr).expect("loopback connect");
+        let (accepted, _) = listener.accept().expect("loopback accept");
+        (peer, accepted)
+    }
+
+    /// 12-ответ гейт шага 1: молчащий upstream НЕ закрывает свой сокет до
+    /// конца теста; cancel обязан завершить pump за <500 мс через polling
+    /// read-timeout, а не ждать ответа сервера (production инцидент 19 с).
+    #[test]
+    fn pump_cancel_unblocks_silent_upstream_read() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let (_server_peer, upstream) = loopback_pair();
+        let (client, local) = loopback_pair();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let pump = std::thread::spawn(move || {
+            pump_with_cancel(local, upstream, move || flag.load(AtomicOrdering::SeqCst))
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        cancelled.store(true, AtomicOrdering::SeqCst);
+        let stats = pump.join().expect("pump thread");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancel обязан будить silent upstream read за <500 мс, прошло {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stats.close_down, CANCELLED_REASON, "downstream обязан видеть отмену: {:?}", stats);
+        assert!(!stats.has_error(), "отмена stop не является сетевой ошибкой: {:?}", stats);
+        drop(client);
+    }
+
+    /// 12-ответ гейт шага 1: штатный half-close НЕ отменён — клиент делает
+    /// shutdown(Write) после запроса, сервер спит 300 мс и отвечает; полный
+    /// ответ обязан дойти, upstream не рвётся досрочно.
+    #[test]
+    fn pump_half_close_waits_for_late_upstream_reply() {
+        let (mut server, upstream) = loopback_pair();
+        let (mut client, local) = loopback_pair();
+        let server_job = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let n = server.read(&mut buf).expect("server read request");
+            assert_eq!(&buf[..n], b"ping");
+            // Сервер видит FIN от relay (shutdown_write), но сокет держит и
+            // отвечает позже — классический TCP half-close.
+            let mut extra = [0u8; 8];
+            let eof = server.read(&mut extra).expect("server read eof");
+            assert_eq!(eof, 0, "relay обязан послать upstream FIN при EOF клиента");
+            std::thread::sleep(Duration::from_millis(300));
+            server.write_all(b"pong-late").expect("server late reply");
+        });
+        let pump = std::thread::spawn(move || pump(local, upstream));
+        client.write_all(b"ping").expect("client write");
+        client.shutdown(std::net::Shutdown::Write).expect("client half-close");
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = client.read(&mut buf).expect("client read reply");
+            if n == 0 { break; }
+            reply.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(reply, b"pong-late", "поздний ответ после half-close потерян");
+        let stats = pump.join().expect("pump thread");
+        assert_eq!(stats.close_up, "eof");
+        assert_eq!(stats.close_down, "eof");
+        server_job.join().expect("server thread");
+    }
+
+    /// 12-ответ гейт шага 1 (blocked write): peer не читает, relay пишет в
+    /// заполненное окно приёма. Честный контракт (эмпирически на Windows):
+    /// shutdown(Both) НЕ будит заблокированного отправителя — текущий write()
+    /// возвращается по SO_SNDTIMEO (RELAY_WRITE_TIMEOUT=2 с), и только там
+    /// retry видит cancel. Поэтому потолок здесь 2 с + запас, а не <500 мс;
+    /// <500 мс даёт противоположное (read) направление с poll 100 мс — оно
+    /// покрыто pump_cancel_unblocks_silent_upstream_read и production-
+    /// регрессом шага 5. Production stop дополнительно делает cancel+shutdown
+    /// из registry — для blocked write это не ускоряет возврат, но не вредит.
+    #[test]
+    fn pump_cancel_unblocks_blocked_write() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let (server_peer, upstream) = loopback_pair();
+        let (client, local) = loopback_pair();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let local_clone = local.try_clone().expect("local clone");
+        let upstream_clone = upstream.try_clone().expect("upstream clone");
+        let pump = std::thread::spawn(move || {
+            pump_with_cancel(local, upstream, move || flag.load(AtomicOrdering::SeqCst))
+        });
+        let writer_flag = Arc::clone(&cancelled);
+        let mut c = client;
+        let writer = std::thread::spawn(move || {
+            let chunk = [7u8; 8192];
+            while !writer_flag.load(AtomicOrdering::SeqCst) {
+                if c.write_all(&chunk).is_err() { break; }
+            }
+        });
+        // Буферы заполнены, relay заблокирован внутри write().
+        std::thread::sleep(Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        cancelled.store(true, AtomicOrdering::SeqCst);
+        // Production stop делает ещё и shutdown обеих сторон (registry).
+        let _ = local_clone.shutdown(std::net::Shutdown::Both);
+        let _ = upstream_clone.shutdown(std::net::Shutdown::Both);
+        let stats = pump.join().expect("pump thread");
+        assert!(
+            started.elapsed() < RELAY_WRITE_TIMEOUT + Duration::from_millis(500),
+            "blocked write обязан выйти по SO_SNDTIMEO+cancel за ~2 с, прошло {:?} stats={:?}",
+            started.elapsed(), stats
+        );
+        assert!(
+            stats.close_up == CANCELLED_REASON || stats.close_down == CANCELLED_REASON,
+            "одно из направлений обязано закрыться отменой: {:?}", stats
+        );
+        let _ = writer.join();
+        drop(server_peer);
+    }
+
+    /// 12-ответ гейт шага 3 (SOCKS): локальный прокси принимает TCP и молчит
+    /// на handshake; cancel обязан прервать ожидание <500 мс с маркером
+    /// cancelled, а не ждать старых read=30с. Серверный сокет держится
+    /// открытым до cleanup — иначе тест не доказывает отмену.
+    #[test]
+    fn socks_handshake_cancel_unblocks_silent_proxy() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("silent proxy listener");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let server_job = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("proxy accept");
+            let mut buf = [0u8; 64];
+            let _ = conn.read(&mut buf); // hello прочитан; дальше молчим.
+            let _ = conn.read(&mut buf); // Ждать shutdown клиента.
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let target = SocketAddr::from(([127, 0, 0, 1], 443));
+        let port = proxy_addr.port();
+        let handshake = std::thread::spawn(move || {
+            connect_with_port_cancellable(target, port, &flag)
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        cancel.store(true, AtomicOrdering::SeqCst);
+        let result = handshake.join().expect("handshake thread");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "handshake cancel обязан <500 мс, прошло {:?}",
+            started.elapsed(),
+        );
+        let error = result.expect_err("молчун не может завершить handshake");
+        assert!(
+            error.contains(SOCKS_CANCELLED),
+            "ошибка обязана нести маркер отмены: {}",
+            error,
+        );
+        server_job.join().expect("silent proxy thread");
     }
 }

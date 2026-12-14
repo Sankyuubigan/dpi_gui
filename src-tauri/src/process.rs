@@ -590,7 +590,9 @@ fn stop_winws_for_apps_locked() -> Result<String, String> {
     if winws_scope() != WinwsScope::BoundedDirectPorts {
         return Err("scoped stop отклонён: текущий winws не принадлежит DPI".into());
     }
-    crate::app_capture::stop_channel(crate::channels::DPI);
+    // Дубль capture-stop УБРАН (12-ответ Q5): единственный оркестратор
+    // остановки перехвата DPI — dpi_channel::stop_local_resources. Здесь
+    // только terminate scoped winws + marker + stop_windivert_when_unused.
     let (pid, ct) = owned_winws();
     // Усыновлённый (09): гасим ТОЛЬКО по (pid, creation_time) прямым
     // TerminateProcess с перепро­веркой ct (proc_own::terminate_by_pid),
@@ -627,7 +629,7 @@ fn stop_winws_for_apps_locked() -> Result<String, String> {
         log::warn!("[DPI] PID={} уже отсутствует после ошибки команды остановки: {}", pid, error);
     }
     stop_windivert_when_unused();
-    Ok("scoped winws и DPI capture остановлены".into())
+    Ok("scoped winws остановлен".into())
 }
 
 fn finish_scoped_stop_marker(still_running: bool) -> Result<(), String> {

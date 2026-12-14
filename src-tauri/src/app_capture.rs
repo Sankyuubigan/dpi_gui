@@ -13,6 +13,79 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+/// Один воркер transparent-релея (12-ответ Q3): владелец остановки обязан
+/// отменять НЕ только accept-окно, но и уже идущий connect/pump. Поэтому
+/// cancel доступен ДО upstream registration, а сам upstream публикуется
+/// в слот сразу после connect — stop дёргает его shutdown точно так же,
+/// как local. Callback вызывается вне mutex (клон из-под lock, I/O после).
+impl std::fmt::Debug for RelayWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayWorker")
+            .field("cancel", &self.cancel.load(Ordering::SeqCst))
+            .field("has_job", &self.job.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct RelayWorker {
+    pub cancel: Arc<AtomicBool>,
+    pub local: TcpStream,
+    pub upstream_shutdown: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub job: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RelayWorker {
+    /// Worker без ещё-не-рождённого JoinHandle: публикуется в реестр ДО
+    /// spawn, настоящий job подставляется после (см. serve).
+    pub fn pending(local: TcpStream, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            local,
+            upstream_shutdown: Mutex::new(None),
+            job: None,
+        }
+    }
+
+    pub fn new(local: TcpStream, job: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            local,
+            upstream_shutdown: Mutex::new(None),
+            job: Some(job),
+        }
+    }
+
+    /// Отмена воркера: флаг всегда; local закрывается безусловно; upstream —
+    /// если он уже зарегистрирован (окно connect закрыто флагом, не слотом).
+    pub fn cancel_and_close(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.local.shutdown(std::net::Shutdown::Both);
+        let callback = self.upstream_shutdown.lock().ok().and_then(|slot| slot.clone());
+        if let Some(callback) = callback { callback(); }
+    }
+
+    /// Публикация upstream-shutdown после успешного connect; возвращает
+    /// false, если воркер уже отменён (вызывающий НЕ стартует pump).
+    pub fn register_upstream(&self, shutdown: Arc<dyn Fn() + Send + Sync>) -> bool {
+        if self.cancel.load(Ordering::SeqCst) { return false; }
+        if let Ok(mut slot) = self.upstream_shutdown.lock() {
+            *slot = Some(shutdown);
+        }
+        !self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_upstream(&self) {
+        if let Ok(mut slot) = self.upstream_shutdown.lock() { *slot = None; }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        // job=None = pending-публикация ДО spawn (serve): воркер ещё не
+        // завершён — обязан считаться живым, иначе cleanup/stop могли бы
+        // удалить запись до подстановки настоящего JoinHandle.
+        self.job.as_ref().map(|job| job.is_finished()).unwrap_or(false)
+    }
+}
+
 /// Порт релея. Диапазон 58000–58999 зарезервирован под per-process редирект;
 /// v1 использует один слушатель на `RELAY_PORT`.
 pub const RELAY_PORT: u16 = 58000;
@@ -44,7 +117,7 @@ pub struct CaptureState {
     pub relay_port: u16,
     pub flows: Mutex<HashMap<FlowKey, RelayFlow>>,
     pub stats: Mutex<CaptureStats>,
-    pub relay_connections: Mutex<HashMap<u64, (TcpStream, std::thread::JoinHandle<()>)>>,
+    pub relay_connections: Mutex<HashMap<u64, RelayWorker>>,
     next_relay_id: AtomicU64,
     pending_flow_events: AtomicU32,
     summary_started: Mutex<Instant>,
@@ -431,46 +504,92 @@ impl CaptureState {
 
     pub fn allocate_relay_id(&self) -> u64 { self.next_relay_id.fetch_add(1, Ordering::Relaxed) }
 
+    /// Публикация upstream-shutdown воркера после connect (12-ответ).
+    /// false = воркер уже отменён/отсутствует: pump НЕ запускать.
+    pub fn register_relay_upstream(
+        &self, id: u64, shutdown: Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let jobs = match self.relay_connections.lock() { Ok(g) => g, Err(_) => return false };
+        jobs.get(&id).map(|w| w.register_upstream(shutdown)).unwrap_or(false)
+    }
+
+    pub fn clear_relay_upstream(&self, id: u64) {
+        if let Ok(jobs) = self.relay_connections.lock() {
+            if let Some(worker) = jobs.get(&id) { worker.clear_upstream(); }
+        }
+    }
+
+    pub fn relay_worker_cancel(&self, id: u64) -> Option<Arc<AtomicBool>> {
+        self.relay_connections.lock().ok()
+            .and_then(|jobs| jobs.get(&id).map(|w| Arc::clone(&w.cancel)))
+    }
+
     pub fn finish_failed_relay_spawn(&self, id: u64) {
-        let control = self.relay_connections.lock().ok()
-            .and_then(|mut jobs| jobs.remove(&id).map(|(control, _)| control));
-        if let Some(control) = control { let _ = control.shutdown(std::net::Shutdown::Both); }
+        let worker = self.relay_connections.lock().ok()
+            .and_then(|mut jobs| jobs.remove(&id));
+        if let Some(worker) = worker { worker.cancel_and_close(); }
     }
 
     /// Чистка завершённых TCP-воркеров (07-Q7): вызывается из accept-цикла.
     /// Guard в Drop воркера НЕ может удалить свой handle (is_finished на себе
     /// всегда false) — удаление делает владелец-поток, который join'ит finished.
     pub fn cleanup_finished_relays(&self) {
-        let finished: Vec<(u64, TcpStream, std::thread::JoinHandle<()>)> = {
+        let finished: Vec<RelayWorker> = {
             let mut jobs = match self.relay_connections.lock() { Ok(g) => g, Err(_) => return };
             let ids: Vec<u64> = jobs.iter()
-                .filter(|(_, (_, job))| job.is_finished())
+                .filter(|(_, worker)| worker.is_finished())
                 .map(|(id, _)| *id).collect();
-            ids.into_iter().filter_map(|id| {
-                jobs.remove(&id).map(|(control, job)| (id, control, job))
-            }).collect()
+            ids.into_iter().filter_map(|id| jobs.remove(&id)).collect()
         };
-        for (_, _control, job) in finished {
-            if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+        for mut worker in finished {
+            worker.clear_upstream();
+            if let Some(job) = worker.job.take() {
+                if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+            }
         }
     }
 
-    pub fn stop_relay_connections(&self) {
-        let jobs = self.relay_connections.lock().map(|mut jobs| {
-            let jobs: Vec<_> = jobs.drain().map(|(id, (stream, job))| (id, stream, job)).collect();
-            for (_, stream, _) in &jobs { let _ = stream.shutdown(std::net::Shutdown::Both); }
-            jobs
-        }).unwrap_or_default();
+    /// Число ещё живых воркеров (12-ответ pending_workers): drain не завершён,
+    /// пока реестр не пуст. Finished-воркеры НЕ учитываются — их добивает
+    /// cleanup/stop-join; иначе status показывал бы pending на мёртвых.
+    pub fn pending_relay_workers(&self) -> usize {
+        self.relay_connections.lock()
+            .map(|jobs| jobs.values().filter(|w| !w.is_finished()).count())
+            .unwrap_or(0)
+    }
+
+    /// Отмена всех воркеров с bounded drain ≤2 с (12-ответ Q5). Недожившие
+    /// записи ВОЗВРАЩАЮТСЯ в реестр и считаются ошибкой — вызывающий обязан
+    /// показать stop_failed, а не освобождать пул. Accept-поток к этому
+    /// моменту обязан быть остановлен (stop_channel_inner делает join ДО
+    /// drain), поэтому новых записей после drain появляться не может.
+    pub fn stop_relay_connections(&self) -> Result<(), String> {
+        let drained: Vec<(u64, RelayWorker)> = self.relay_connections.lock()
+            .map(|mut jobs| jobs.drain().map(|(id, w)| (id, w)).collect())
+            .unwrap_or_default();
+        for (_, worker) in &drained { worker.cancel_and_close(); }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while jobs.iter().any(|(_, _, job)| !job.is_finished()) && Instant::now() < deadline {
+        while drained.iter().any(|(_, w)| !w.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let mut remaining = 0usize;
         if let Ok(mut pending) = self.relay_connections.lock() {
-            for (id, control, job) in jobs {
-                if job.is_finished() {
-                    if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
-                } else { pending.insert(id, (control, job)); }
+            for (id, mut worker) in drained {
+                if worker.is_finished() {
+                    worker.clear_upstream();
+                    if let Some(job) = worker.job.take() {
+                        if job.join().is_err() { log::warn!("[AppRouting] TCP relay worker завершился panic"); }
+                    }
+                } else {
+                    remaining += 1;
+                    pending.insert(id, worker);
+                }
             }
+        }
+        if remaining > 0 {
+            Err(format!("TCP relay workers ещё завершаются: {}", remaining))
+        } else {
+            Ok(())
         }
     }
 }
@@ -757,8 +876,19 @@ pub fn start_channel(channel: &str) -> Result<bool, String> {
 }
 
 fn start_channel_inner(channel: &str) -> Result<bool, String> {
-    if state_for(channel).map(|st| st.running.load(Ordering::Relaxed)).unwrap_or(false) {
-        return Ok(false);
+    if let Some(existing) = state_for(channel) {
+        if existing.running.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // Stopping/failed state ещё в CAPTURES (12-ответ): молча не заменять —
+        // сначала честный повторный stop до чистого drain.
+        let pending = existing.pending_relay_workers();
+        if existing.stop.load(Ordering::Relaxed) || pending > 0 {
+            return Err(format!(
+                "перехват канала «{}» ещё останавливается (pending={}) — повтори старт после чистой остановки",
+                channel, pending,
+            ));
+        }
     }
     if !crate::app_routing::has_enabled_rules_for(channel) {
         return Err(format!(
@@ -913,50 +1043,63 @@ pub fn start_persisted_except(exclude: &str) {
 
 
 /// Остановить перехват ОДНОГО канала. Общий диспетчер останавливается,
-/// только когда ни одного активного канала не осталось.
-pub fn stop_channel(channel: &str) {
-    let _lifecycle = match CAPTURE_LIFECYCLE.lock() {
-        Ok(g) => g,
-        Err(e) => { log::warn!("[AppRouting] capture lifecycle mutex повреждён: {}", e); return; }
-    };
-    stop_channel_inner(channel);
+/// только когда ни одного активного канала не осталось. Возвращает честный
+/// результат drain'а (12-ответ): недожившие workers — Err, а не молчаливый Ok.
+pub fn stop_channel(channel: &str) -> Result<(), String> {
+    let _lifecycle = CAPTURE_LIFECYCLE.lock()
+        .map_err(|_| "capture lifecycle mutex повреждён".to_string())?;
+    stop_channel_inner(channel)
 }
 
-fn stop_channel_inner(channel: &str) {
-    let state = CAPTURES
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(channel));
-    if let Some(st) = state {
-        st.stop.store(true, Ordering::Relaxed);
-        st.running.store(false, Ordering::Relaxed);
-        // Финальная summary при остановке (07-Q1): иначе события последних
-        // секунд (падений Vesktop) терялись, не достигая порога 32/30с.
-        st.flush_flow_summary();
-        st.stop_relay_connections();
-    }
+fn stop_channel_inner(channel: &str) -> Result<(), String> {
+    // State НЕ удаляем из CAPTURES до чистого drain (12-ответ Q5): пока
+    // workers живы, state остаётся видимым owner'ом pending-записи, а
+    // active_states() продолжает удерживать общий диспетчер.
+    let state = state_for(channel);
+    let Some(st) = state else { return Ok(()); };
+    st.stop.store(true, Ordering::Relaxed);
+    st.running.store(false, Ordering::Relaxed);
+    let mut errors: Vec<String> = Vec::new();
+
+    // Сначала join accept-потока: новые записи в registry после этого
+    // физически невозможны (insert выполняет только accept-поток). Окно
+    // ≤250 мс: accept спит не больше 25 мс (WouldBlock) / 100 мс (Err).
     if let Ok(mut m) = RELAY_THREADS.lock() {
         if let Some(t) = m.remove(channel) {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_millis(250);
             while !t.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if t.is_finished() {
-                if t.join().is_err() { log::warn!("[AppRouting] relay «{}» завершился panic", channel); }
+                if t.join().is_err() {
+                    errors.push(format!("relay «{}» завершился panic", channel));
+                }
             } else {
-                log::warn!("[AppRouting] relay «{}» не завершился за 2 секунды", channel);
+                errors.push(format!("relay «{}» не завершился за 250 мс при остановке приёма", channel));
                 m.insert(channel.to_string(), t);
             }
         }
     }
-    if active_states().is_empty() {
+
+    // Финальная summary при остановке (07-Q1): иначе события последних
+    // секунд (падений Vesktop) терялись, не достигая порога 32/30с.
+    st.flush_flow_summary();
+    if let Err(e) = st.stop_relay_connections() { errors.push(e); }
+
+    if active_states().iter().all(|(id, s)| id == channel && !s.running.load(Ordering::Relaxed)) {
         if let Err(e) = stop_dispatcher() {
             log::warn!("[AppRouting] NETWORK-диспетчер ещё завершается: {}", e);
         }
     }
-    // Пул принадлежит DpiRuntime, а не чекбоксу transparent capture. Там его
-    // освобождают только ПОСЛЕ закрытия SOCKS-сессий и bounded-join.
-    log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
+    if errors.is_empty() {
+        if let Ok(mut m) = CAPTURES.lock() { m.remove(channel); }
+        // Пул принадлежит DpiRuntime, а не чекбоксу transparent capture. Там его
+        // освобождают только ПОСЛЕ закрытия SOCKS-сессий и bounded-join.
+        log::info!("[AppRouting] перехват канала «{}» остановлен", channel);
+        Ok(())
+    } else {
+        Err(format!("перехват канала «{}» не остановлен полностью: {}", channel, errors.join("; ")))
+    }
 }
 
 fn stop_dispatcher() -> Result<(), String> {
@@ -1002,13 +1145,18 @@ fn stop_inner() {
         .lock()
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
+    let mut errors = Vec::new();
     for ch in channels {
-        stop_channel_inner(&ch);
+        if let Err(e) = stop_channel_inner(&ch) { errors.push(e); }
     }
-    if let Err(e) = stop_dispatcher() {
-        log::warn!("[AppRouting] полное закрытие NETWORK не подтверждено: {}", e);
+    if errors.is_empty() {
+        if let Err(e) = stop_dispatcher() {
+            log::warn!("[AppRouting] полное закрытие NETWORK не подтверждено: {}", e);
+        }
+        log::info!("[AppRouting] остановка перехватчиков запрошена");
+    } else {
+        log::warn!("[AppRouting] остановка перехватчиков не завершена: {}", errors.join("; "));
     }
-    log::info!("[AppRouting] остановка перехватчиков запрошена");
 }
 
 /// Compat: старый вызов start() без канала = старт ПЕРВОГО канала с правилами

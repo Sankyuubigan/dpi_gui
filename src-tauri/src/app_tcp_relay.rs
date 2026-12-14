@@ -69,7 +69,20 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                 let id = state.allocate_relay_id();
                 let Ok(control) = stream.try_clone() else { continue; };
                 let Ok(entry_control) = stream.try_clone() else { continue; };
+                // Cancel создаётся ДО spawn (12-ответ окно spawn↔insert):
+                // stop ставит флаг, даже если worker ещё не зашёл в connect.
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Предварительная публикация записи БЕЗ job: stop уже видит
+                // cancel+local до spawn; настоящий JoinHandle подставляется
+                // под тем же id ниже (своего потока worker не join'ит).
+                if let Ok(mut jobs) = state.relay_connections.lock() {
+                    jobs.insert(id, crate::app_capture::RelayWorker::pending(
+                        entry_control.try_clone().expect("entry_control pre-clone"),
+                        Arc::clone(&cancel),
+                    ));
+                }
                 let handle_state = Arc::clone(&state);
+                let worker_cancel = Arc::clone(&cancel);
                 let job = std::thread::Builder::new()
                     .name("dpi-app-relay".into())
                     .spawn(move || {
@@ -77,12 +90,19 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                             handle_state, control,
                         );
                         let Some(worker_state) = guard.state_for_worker() else { return; };
-                        handle_connection(stream, peer, worker_state, guard);
+                        handle_connection(stream, peer, worker_state, guard, worker_cancel, id);
                     });
                 match job {
                     Ok(job) => {
                         if let Ok(mut jobs) = state.relay_connections.lock() {
-                            jobs.insert(id, (entry_control, job));
+                            match jobs.get_mut(&id) {
+                                Some(worker) => { worker.job = Some(job); }
+                                None => {
+                                    let mut worker = crate::app_capture::RelayWorker::new(entry_control, job);
+                                    worker.cancel = cancel;
+                                    jobs.insert(id, worker);
+                                }
+                            }
                         } else {
                             let _ = job.join();
                         }
@@ -141,6 +161,18 @@ impl crate::app_socks::RelayStream for RelayUpstream {
             Self::Dpi(s) => s.shutdown_write(),
         }
     }
+    fn shutdown_both(&self) -> io::Result<()> {
+        match self {
+            Self::Socks(s) => s.shutdown(std::net::Shutdown::Both),
+            Self::Dpi(s) => s.shutdown_both(),
+        }
+    }
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Socks(s) => s.set_read_timeout(read).and_then(|()| s.set_write_timeout(write)),
+            Self::Dpi(s) => crate::app_socks::RelayStream::set_io_timeouts(s, read, write),
+        }
+    }
 }
 
 
@@ -153,11 +185,18 @@ fn find_exact_stream_flow(
     state.find_exact_flow(6, local.ip().octets(), peer.port(), peer.ip().octets())
 }
 
-/// Обработать одно соединение от перехваченного процесса.
+/// Обработать одно соединение от перехваченного процесса. `cancel` —
+/// worker-отмена остановки канала (12-ответ): доступна ещё ДО connect,
+/// поэтому stop прерывает и окно connect, а не только pump.
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     local: TcpStream, peer: SocketAddr, state: Arc<CaptureState>,
     guard: crate::app_capture::RelayConnectionGuard,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    worker_id: u64,
 ) {
+    let is_cancelled = || cancel.load(Ordering::Relaxed) || state.stop.load(Ordering::Relaxed);
+    if is_cancelled() { guard.close_stream(); return; }
     let local_addr = match local.local_addr() {
         Ok(v) => v,
         Err(_) => { guard.close_stream(); return; }
@@ -171,10 +210,16 @@ fn handle_connection(
         }
     };
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(flow.remote_ip)), flow.remote_port);
+    if is_cancelled() { guard.close_stream(); return; }
     let upstream = if flow.channel == crate::channels::DPI {
-        match crate::dpi_direct::connect_tcp(target) {
+        match crate::dpi_direct::connect_tcp_cancellable(target, &cancel) {
             Ok(s) => RelayUpstream::Dpi(s),
             Err(e) => {
+                if is_cancelled() {
+                    // Отмена остановкой — не upstream-ошибка (12-ответ).
+                    guard.close_stream();
+                    return;
+                }
                 log::warn!("[AppRouting] DPI direct CONNECT {}: {}", target, e);
                 state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                 guard.close_stream();
@@ -183,9 +228,13 @@ fn handle_connection(
         }
     } else {
         let upstream_port = crate::proxy_core::port_for_channel_id(&flow.channel);
-        match app_socks::connect_with_port(target, upstream_port) {
+        match app_socks::connect_with_port_cancellable(target, upstream_port, &cancel) {
             Ok(s) => RelayUpstream::Socks(s),
             Err(e) => {
+                if is_cancelled() {
+                    guard.close_stream();
+                    return;
+                }
                 log::warn!("[AppRouting] SOCKS5 CONNECT {}: {}", target, e);
                 state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
                 guard.close_stream();
@@ -193,9 +242,36 @@ fn handle_connection(
             }
         }
     };
+    // Upstream публикуется в worker-слот СРАЗУ после connect (12-ответ):
+    // stop теперь может закрыть обе стороны. Если отменили во время
+    // connect — register вернёт false: pump не стартуем, upstream дропаем.
+    let shutdown_target = match crate::app_socks::RelayStream::try_clone_stream(&upstream) {
+        Ok(clone) => {
+            let callback: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || { let _ = crate::app_socks::RelayStream::shutdown_both(&clone); });
+            callback
+        }
+        Err(e) => {
+            log::warn!("[AppRouting] relay upstream clone для stop-registry: {}", e);
+            guard.close_stream();
+            return;
+        }
+    };
+    let registered = state.register_relay_upstream(worker_id, shutdown_target);
+    if !registered || is_cancelled() {
+        state.clear_relay_upstream(worker_id);
+        drop(upstream);
+        guard.close_stream();
+        return;
+    }
     state.bump_stat(|s| s.redirected += 1);
     let started = std::time::Instant::now();
-    let stats = app_socks::pump(local, upstream);
+    let pump_cancel = Arc::clone(&cancel);
+    let pump_state = Arc::clone(&state);
+    let stats = app_socks::pump_with_cancel(local, upstream, move || {
+        pump_cancel.load(Ordering::Relaxed) || pump_state.stop.load(Ordering::Relaxed)
+    });
+    state.clear_relay_upstream(worker_id);
     // Bounded close-лог (11-ответ §2 п.1): первые 16 завершений сессии на канал
     // + каждое ошибочное (read/write error), без бесконечного шума. По нему видно,
     // что поток ЖИВ (bytes в обе стороны), а не умер на первом ожидании ответа.
@@ -319,6 +395,135 @@ mod tests {
         assert_eq!(stats.bytes_down, 5 + 64 * 1024);
         assert!(!stats.has_error(), "close_reason={}", stats.reason());
         server_job.join().expect("echo thread");
+    }
+
+    /// Регресс 14.12: при остановке канала pump закрывает молчащий upstream
+    /// ПОЛНОСТЬЮ, а не только FIN. Иначе второй поток блокируется на чтении,
+    /// последний клон DPI-сокета удерживает TcpPortLease и release пула падает.
+    #[test]
+    fn stop_cancels_silent_upstream_and_releases_dpi_lease() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("silent server");
+        let server_addr = listener.local_addr().expect("silent addr");
+        let server_job = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("silent accept");
+            let mut buf = [0u8; 64];
+            let _ = conn.read(&mut buf); // Получить данные и молчать.
+            let _ = conn.read(&mut buf); // Ждать, пока stop закроет peer-сокет.
+        });
+
+        crate::dpi_direct::ensure_source_port_pool().expect("test DPI pool");
+        assert_eq!(crate::dpi_direct::active_leases().0, 0);
+        let upstream = crate::dpi_direct::connect_tcp(server_addr).expect("DPI upstream connect");
+        assert_eq!(crate::dpi_direct::active_leases().0, 1);
+
+        let state = Arc::new(CaptureState::new_with_port(58001));
+        let (local_control, local) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| {
+                let addr = listener.local_addr()?;
+                let client = TcpStream::connect(addr)?;
+                let (accepted, _) = listener.accept()?;
+                Ok((client, accepted))
+            })
+            .expect("local relay socketpair");
+        let id = state.allocate_relay_id();
+        let worker_state = Arc::clone(&state);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pump_cancel = Arc::clone(&cancel);
+        let job = std::thread::spawn(move || {
+            let stopped = Arc::clone(&worker_state);
+            let _ = app_socks::pump_with_cancel(local, upstream, move || {
+                pump_cancel.load(Ordering::Relaxed) || stopped.stop.load(Ordering::Relaxed)
+            });
+        });
+        let mut worker = crate::app_capture::RelayWorker::new(local_control, job);
+        worker.cancel = cancel;
+        state.relay_connections.lock().expect("relay registry").insert(id, worker);
+
+        state.stop.store(true, Ordering::Relaxed);
+        state.stop_relay_connections().expect("stop drain обязан завершиться за bounded окно");
+
+        assert_eq!(crate::dpi_direct::active_leases().0, 0, "stop обязан отпустить DPI lease");
+        assert!(state.relay_connections.lock().expect("relay registry").is_empty());
+        crate::dpi_direct::release_source_port_pool().expect("pool освобождён после stop worker");
+        server_job.join().expect("silent server thread");
+    }
+
+    /// Production-регресс spec12 (шаг 5): ПОЛНАЯ цепочка serve → handle_connection
+    /// против действительно немого сервера — accepted socket держится открытым
+    /// до cleanup теста (не закрывается при EOF). Регрессия 14.12: stop ждал
+    /// relay-close 18 с и оставлял lease 1/0. Здесь: stop через публичный
+    /// stop_channel обязан завершиться <500 мс, lease (0,0), пул освобождён.
+    #[test]
+    fn production_serve_stop_releases_silent_dpi_upstream_fast() {
+        // Порт релея из ephemeral-диапазона: serve биндит state.relay_port как
+        // есть, production 58001 в тестах не трогаем (чужой GUI может жить).
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe bind");
+        let relay_port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+
+        // Немой сервер: принял, прочитал запрос — и молчит, сокет НЕ закрывает.
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("silent server");
+        let silent_addr = silent.local_addr().expect("silent addr");
+        let silent_job = std::thread::spawn(move || {
+            let (mut conn, _) = silent.accept().expect("silent accept");
+            conn.set_read_timeout(Some(Duration::from_secs(30))).expect("silent timeout");
+            let mut buf = [0u8; 64];
+            let _ = conn.read(&mut buf);
+            let _ = conn.read(&mut buf); // EOF/ошибка только при stop-shutdown.
+        });
+
+        crate::dpi_direct::ensure_source_port_pool().expect("test DPI pool");
+        assert_eq!(crate::dpi_direct::active_leases(), (0, 0), "пул обязан быть чист до теста");
+
+        let state = Arc::new(CaptureState::new_with_port(relay_port));
+        state.running.store(true, Ordering::Relaxed);
+        // Flow: клиент (127.0.0.1:client_port) → silent_addr, канал DPI.
+        // Peer/local в handle_connection приходят из реального accept ниже.
+        let serve_state = Arc::clone(&state);
+        let serve_job = std::thread::Builder::new()
+            .name("test-relay-serve".into())
+            .spawn(move || serve(serve_state))
+            .expect("serve thread");
+        // Регистрация в CAPTURES — иначе stop_channel не найдёт state.
+        crate::app_capture::CAPTURES.lock().expect("CAPTURES")
+            .insert(crate::channels::DPI.to_string(), Arc::clone(&state));
+
+        // Клиент: ephemeral порт известен из local_addr после connect.
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, relay_port))
+            .expect("client connect to relay");
+        client.set_read_timeout(Some(Duration::from_secs(10))).expect("client timeout");
+        let client_port = client.local_addr().expect("client addr").port();
+        state.remember_flow_ch(
+            (6, [127, 0, 0, 1], client_port, [127, 0, 0, 1], silent_addr.port()),
+            client_port,
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), silent_addr.port()),
+            crate::channels::DPI.into(),
+        );
+        client.write_all(b"hello-silent").expect("client write");
+
+        // Ждём, пока worker реально поднимет DPI upstream (lease == 1).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::dpi_direct::active_leases() != (1, 0) {
+            assert!(std::time::Instant::now() < deadline, "worker не поднял DPI upstream за 5 с");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let started = std::time::Instant::now();
+        crate::app_capture::stop_channel(crate::channels::DPI)
+            .expect("production stop обязан завершиться чисто");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stop обязан завершиться <500 мс при немом upstream, прошло {:?}",
+            elapsed,
+        );
+        assert_eq!(crate::dpi_direct::active_leases(), (0, 0), "lease обязан отпуститься stop'ом");
+        assert_eq!(state.pending_relay_workers(), 0, "pending workers обязаны быть 0 после stop");
+        crate::dpi_direct::release_source_port_pool().expect("pool освобождён после production stop");
+
+        drop(client);
+        let _ = serve_job.join();
+        silent_job.join().expect("silent server thread");
     }
 
 }

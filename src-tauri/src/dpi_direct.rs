@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,71 @@ fn remaining_attempt_timeout(started: Instant) -> Option<Duration> {
     let remaining = TCP_CONNECT_BUDGET.checked_sub(started.elapsed())?;
     if remaining.is_zero() { return None; }
     Some(remaining.min(TCP_SINGLE_ATTEMPT_TIMEOUT))
+}
+
+/// Шаг poll'а cancellable connect (12-ответ): отмена stop'ом видна ≤200 мс,
+/// не дожидаясь connect_timeout целиком.
+const CONNECT_POLL_STEP: Duration = Duration::from_millis(200);
+/// Маркер отмены в тексте ошибки: вызывающие отличают stop от upstream-ошибки.
+pub const CONNECT_CANCELLED: &str = "cancelled";
+
+/// Неблокирующий connect на уже забинженном socket2::Socket с polling-ожиданием
+/// завершения шагом ≤200 мс и проверкой cancellation между шагами. Завершение
+/// connect на Windows приходит как POLLOUT|POLLERR|POLLHUP; реальный результат
+/// читается через SO_ERROR (`take_error`). После успеха сокет возвращается в
+/// blocking mode. На cancel сокет НЕ закрывается здесь — владелец решает порядок
+/// drop(socket) → drop(lease), как и в прежнем connect_timeout-пути.
+#[cfg(windows)]
+fn connect_bounded_cancellable(
+    socket: &Socket,
+    target: SocketAddr,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, WSAPOLLFD, POLLIN, POLLOUT, POLLERR, POLLHUP};
+    socket.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    let result = (|| -> io::Result<()> {
+        match socket.connect(&target.into()) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        let mut pfd = WSAPOLLFD {
+            fd: socket.as_raw_socket() as usize,
+            events: (POLLIN | POLLOUT) as i16,
+            revents: 0,
+        };
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, CONNECT_CANCELLED));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect {}: таймаут {:?}", target, timeout),
+                ));
+            }
+            let step = CONNECT_POLL_STEP.min(deadline - now);
+            let rc = unsafe { WSAPoll(&mut pfd, 1, step.as_millis() as i32) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if rc == 0 { continue; }
+            if pfd.revents & (POLLOUT | POLLERR | POLLHUP) as i16 != 0 {
+                break;
+            }
+        }
+        match socket.take_error()? {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })();
+    // Blocking mode нужен вызывающему в любом исходе (успех — TcpStream::from).
+    let _ = socket.set_nonblocking(false);
+    result
 }
 
 #[cfg(test)]
@@ -417,6 +482,16 @@ impl Write for DpiTcpStream {
 pub(crate) const WSAEADDRINUSE: i32 = 10048;
 
 pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
+    connect_tcp_cancellable(target, &AtomicBool::new(false))
+}
+
+/// Cancellable-вариант (12-ответ): in-flight connect прерывается stop'ом с
+/// шагом ≤200 мс. При отмене сокет закрывается ДО drop(lease) — тот же порядок,
+/// что и при 10048: иначе резерв порта не вернётся.
+pub fn connect_tcp_cancellable(
+    target: SocketAddr,
+    cancel: &AtomicBool,
+) -> Result<DpiTcpStream, String> {
     if !target.is_ipv4() {
         return Err(format!("DPI direct pool IPv4-only, IPv6 {} не поддержан", target));
     }
@@ -456,7 +531,12 @@ pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
         })?;
         let source_port = lease.source_port;
         let socket = lease.socket.take().expect("TCP lease создан с reserve-сокетом");
-        match socket.connect_timeout(&target.into(), attempt_timeout) {
+        if cancel.load(Ordering::SeqCst) {
+            drop(socket);
+            drop(lease);
+            return Err(format!("прямой TCP {} через DPI-порт {}: {}", target, source_port, CONNECT_CANCELLED));
+        }
+        match connect_bounded_cancellable(&socket, target, attempt_timeout, cancel) {
             Ok(()) => {
                 lease.stream = Some(TcpStream::from(socket));
                 let source = lease.stream.as_ref().expect("TCP записан")

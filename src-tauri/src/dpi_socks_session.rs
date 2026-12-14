@@ -51,6 +51,7 @@ impl Session {
 
     pub(super) fn request_close(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        let _ = self.control.set_read_timeout(Some(IO_POLL));
         let _ = self.control.shutdown(Shutdown::Both);
         // Mutex не удерживается через I/O, reader использует shared lease owner.
         if let Ok(tcp) = self.tcp.lock() {
@@ -137,15 +138,24 @@ fn tcp(
         }
     };
     if session.is_stopping() { return Ok(()); }
-    let mut upstream = match dpi_direct::connect_tcp(target) {
+    let mut upstream = match dpi_direct::connect_tcp_cancellable(target, &session.stopping) {
         Ok(upstream) => upstream,
         Err(error) => {
+            if session.is_stopping() {
+                // Stop отменил in-flight connect: REP писать некому и не надо.
+                return Ok(());
+            }
             log::debug!("[DPI SOCKS5] CONNECT {}: {}", target, error);
             wire::ReplyCodec::write(control, wire::REP_HOST_UNREACHABLE, ZERO)
                 .map_err(|e| e.to_string())?;
             return Ok(());
         }
     };
+    if session.is_stopping() {
+        // Отмена пришла после завершения connect, но до install: upstream
+        // дропается без REP и без установки в session-слот (12-ответ).
+        return Ok(());
+    }
     let bound = upstream.local_addr().map_err(|e| format!("CONNECT bound address: {}", e))?;
     session.install_tcp(upstream.try_clone_stream().map_err(|e| e.to_string())?)?;
     wire::ReplyCodec::write(control, wire::REP_OK, bound).map_err(|e| e.to_string())?;
@@ -196,6 +206,10 @@ fn udp(
         *slot = Some(UdpTransport { upstream, relay: relay.clone(), expected_client, expected_port });
     }
     wire::ReplyCodec::write(control, wire::REP_OK, bound).map_err(|e| e.to_string())?;
+    // Как в tcp(): association loop читает control блокирующим read. Без
+    // polling-таймаута shutdown(Both) на Windows его не будит — parent
+    // просыпался только по admit-таймауту 2 с, впритык к дедлайну stop().
+    control.set_read_timeout(Some(IO_POLL)).map_err(|e| e.to_string())?;
     registration.set_kind(SessionKind::Udp);
     let client = Arc::new(Mutex::new(None));
     let remotes = Arc::new(Mutex::new(HashSet::new()));
@@ -243,7 +257,10 @@ fn udp_from_client(
         let (n, sender) = match relay.recv_from(&mut packet) {
             Ok(datagram) => datagram,
             Err(e) if is_timeout(&e) => continue,
-            Err(e) if is_disconnect(&e) => return Ok(()),
+            // Windows UDP recv при ICMP port-unreachable отдаёт
+            // WSAECONNRESET (не timeout): при остановке это тихий выход,
+            // иначе session worker виснет до deadline (тест stop bounded).
+            Err(e) if is_disconnect(&e) || session.is_stopping() => return Ok(()),
             Err(e) => return Err(format!("UDP client receive: {}", e)),
         };
         let (target, payload) = match wire::parse_udp_request(&packet[..n]) {
@@ -283,7 +300,7 @@ fn udp_to_client(
         let (n, sender) = match upstream.recv_from(&mut payload) {
             Ok(datagram) => datagram,
             Err(e) if is_timeout(&e) => continue,
-            Err(e) if is_disconnect(&e) => return Ok(()),
+            Err(e) if is_disconnect(&e) || session.is_stopping() => return Ok(()),
             Err(e) => return Err(format!("UDP reserved receive: {}", e)),
         };
         if n == 0 { continue; }

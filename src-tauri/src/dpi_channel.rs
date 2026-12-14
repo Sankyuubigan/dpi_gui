@@ -21,6 +21,7 @@ enum DpiPhase {
     Starting,
     Running,
     Stopping,
+    StopFailed,
     Error,
 }
 
@@ -38,6 +39,7 @@ struct DpiRuntime {
     socks_address: Option<String>,
     resolver: String,
     last_error: Option<String>,
+    stop_error: Option<String>,
 }
 
 // Mutex удерживается на всю транзакцию. Два включения, смена порта или stop
@@ -50,6 +52,7 @@ static DPI_RUNTIME: Mutex<DpiRuntime> = Mutex::new(DpiRuntime {
     socks_address: None,
     resolver: String::new(),
     last_error: None,
+    stop_error: None,
 });
 
 fn runtime() -> Result<MutexGuard<'static, DpiRuntime>, String> {
@@ -99,18 +102,29 @@ fn stop_local_resources(
     state: &mut DpiRuntime, release_pool: bool, preserve_server: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    crate::app_capture::stop_channel(crate::channels::DPI);
+    // Capture-stop — единственный раз и только здесь (12-ответ Q5, дубль в
+    // process::stop_winws_for_apps_locked убран). Недожившие workers —
+    // честная ошибка в stop_failed, а не молчаливое продолжение к release.
+    if let Err(error) = crate::app_capture::stop_channel(crate::channels::DPI) {
+        errors.push(error);
+    }
     errors.extend(stop_servers_from_runtime(state, preserve_server, &mut |server| server.stop()));
-    if release_pool {
+    // Release пула — ТОЛЬКО при pending=0 и leases (0,0) (12-ответ): иначе
+    // порт ушёл бы из-под живого lease. Guard внутри release_source_port_pool
+    // остаётся вторым эшелоном; здесь — честная причина отказа в ошибке.
+    let pending = pending_dpi_workers();
+    let leases = crate::dpi_direct::active_leases();
+    if release_pool && pending == 0 && leases == (0, 0) {
         if let Err(error) = crate::dpi_direct::release_source_port_pool() {
             errors.push(error);
         }
-    }
-    if crate::dpi_direct::active_leases() != (0, 0) && state.server.is_none() {
-        errors.push("активные direct leases ещё принадлежат capture/relay; пул не освобождён".into());
+    } else if release_pool {
+        errors.push(format!(
+            "DPI-пул не освобождён: ещё занято pending_workers={} TCP/UDP lease {}/{}; повторите stop",
+            pending, leases.0, leases.1,
+        ));
     }
     if !errors.is_empty() {
-        state.phase = DpiPhase::Error;
         state.last_error = Some(errors.join("; "));
     }
     errors
@@ -206,10 +220,25 @@ fn start_with_port_and_profile(
 ) -> Result<(), String> {
     crate::channels::validate_port(crate::channels::DPI, port)?;
     let mut state = runtime()?;
+    if state.phase == DpiPhase::StopFailed {
+        // Предыдущий stop не завершён: сначала дожмём его (идемпотентно),
+        // иначе новый start поверх живых handles даст ложную гонку (12-ответ).
+        let errors = stop_local_resources(&mut state, true, false);
+        if !errors.is_empty() {
+            let joined = errors.join("; ");
+            return Err(remember_stop_failed(&mut state, format!(
+                "предыдущий stop DPI не завершён, старт отложен: {}", joined,
+            )));
+        }
+        state.server = None;
+        state.resolver.clear();
+        state.stop_error = None;
+    }
     let previous = live_metadata(&state);
     let reuse = can_reuse(&state.server, port);
     state.phase = DpiPhase::Starting;
     state.last_error = None;
+    state.stop_error = None;
     state.bound_port = None;
     state.socks_address = None;
     if !reuse {
@@ -386,14 +415,22 @@ pub fn shutdown_in_process_for_exit() {
     };
     state.phase = DpiPhase::Stopping;
     let errors = stop_local_resources(&mut state, true, false);
-    if !errors.is_empty() {
-        log::warn!("[DPI] shutdown-in-process (winws оставлен): {}", errors.join("; "));
-    }
     state.bound_port = None;
     state.socks_address = None;
+    if !errors.is_empty() {
+        // Процесс выходит: честно StopFailed, а не ложный Disabled поверх
+        // ещё живых handles (следующая GUI увидит причину при старте).
+        let joined = errors.join("; ");
+        log::warn!("[DPI] shutdown-in-process (winws оставлен): {}", joined);
+        state.phase = DpiPhase::StopFailed;
+        state.last_error = Some(joined.clone());
+        state.stop_error = Some(joined);
+        return;
+    }
     state.phase = DpiPhase::Disabled;
     state.server = None;
     state.resolver.clear();
+    state.stop_error = None;
     // last_error не трогаем: следующий старт его сбросит/перезапишет.
 }
 
@@ -458,17 +495,20 @@ fn stop_inner(restore_others: bool) -> Result<(), String> {
     if crate::process::winws_scope() == crate::process::WinwsScope::BoundedDirectPorts {
         if let Err(error) = crate::process::stop_winws_for_apps() { errors.push(error); }
     }
-    if restore_others { crate::app_capture::start_persisted_except(crate::channels::DPI); }
-    state.bound_port = None;
-    state.socks_address = None;
     if errors.is_empty() {
+        // Только чистый stop: остальные каналы можно поднимать обратно.
+        if restore_others { crate::app_capture::start_persisted_except(crate::channels::DPI); }
+        state.bound_port = None;
+        state.socks_address = None;
         state.phase = DpiPhase::Disabled;
         state.server = None;
         state.resolver.clear();
         state.last_error = None;
+        state.stop_error = None;
         Ok(())
     } else {
-        Err(remember_error(&mut state, errors.join("; ")))
+        let error = errors.join("; ");
+        Err(remember_stop_failed(&mut state, error))
     }
 }
 
@@ -518,6 +558,7 @@ pub fn status_json() -> serde_json::Value {
         remember_error(&mut state, error);
     }
     let stats = state.server.as_ref().map(|server| server.session_stats());
+    let (tcp_leases, udp_leases) = crate::dpi_direct::active_leases();
     serde_json::json!({
         "enabled": crate::channels::enabled(crate::channels::DPI),
         "running": running,
@@ -527,6 +568,9 @@ pub fn status_json() -> serde_json::Value {
         "socks_address": if running { state.socks_address.clone() } else { None },
         "resolver": state.resolver,
         "last_error": state.last_error,
+        "stop_error": state.stop_error,
+        "active_leases": { "tcp": tcp_leases, "udp": udp_leases },
+        "pending_workers": pending_dpi_workers(),
         "sessions": { "tcp": stats.map_or(0, |stats| stats.tcp), "udp": stats.map_or(0, |stats| stats.udp) },
         "transparent": {
             "enabled": crate::channels::intercept_enabled(crate::channels::DPI),
