@@ -1,6 +1,6 @@
 [package]
 name = "dpi_gui"
-version = "26.12.1"
+version = "26.12.2"
 description = "ProxyHydra — DPI bypass & proxy channels GUI"
 authors = ["Sankyuubigan"]
 edition = "2021"
