@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod branding;
 mod config;
 mod atomic_file;
 mod app_routing;
@@ -63,6 +64,10 @@ mod proc_own;
 // Выбор страны выхода платного канала (08.12.26): группы-страны и задержки
 // из живого REST mihomo, yaml — только имя MATCH-группы.
 mod paid_countries;
+// Импорт HAPP/URI-подписок в платный канал (20.12.26): чистый парсер/генератор.
+mod subscription;
+#[cfg(test)]
+mod subscription_tests;
 mod reserve;
 mod channel_endpoints;
 mod pac_policy;
@@ -282,6 +287,37 @@ fn paid_profiles_list() -> serde_json::Value {
 #[tauri::command]
 fn paid_profile_add(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
     proxy_core::paid_profile_add(&path, &app)
+}
+
+/// Импорт подписки по ссылке (HAPP / URI-список / YAML mihomo) и обновление
+/// существующей — сеть+валидация в spawn_blocking, чтобы не вешать окно.
+#[tauri::command]
+async fn paid_subscription_add(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        proxy_core::paid_subscription_add(&url, &app)
+    })
+    .await
+    .map_err(|e| format!("поток загрузки подписки прерван: {}", e))?;
+    if let Err(err) = &result {
+        log::warn!("[Канал] добавление подписки не удалось: {}", err);
+    }
+    result
+}
+
+#[tauri::command]
+async fn paid_subscription_refresh(
+    app: AppHandle,
+    file_id: String,
+) -> Result<serde_json::Value, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        proxy_core::paid_subscription_refresh(&file_id, &app)
+    })
+    .await
+    .map_err(|e| format!("поток обновления подписки прерван: {}", e))?;
+    if let Err(err) = &result {
+        log::warn!("[Канал] обновление подписки не удалось: {}", err);
+    }
+    result
 }
 
 // ==== Выбор страны выхода платного канала (08.12.26) ====
@@ -660,7 +696,10 @@ fn acquire_single_instance() -> bool {
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe { CloseHandle(handle); }
-        log::warn!("[Старт] второй экземпляр DPI_GUI отклонён: приложение уже запущено");
+        log::warn!(
+            "[Старт] второй экземпляр {} отклонён: приложение уже запущено",
+            branding::APP_NAME
+        );
         return false;
     }
     // Не CloseHandle и не Drop: Windows освободит именованный mutex при смерти
@@ -672,8 +711,8 @@ fn acquire_single_instance() -> bool {
 fn main() {
     // Единый конвейер логов (08.11.26): краш-лог с первой миллисекунды,
     // до старта Tauri. SSOT подключения — docs/README.md плагина logs.
-    plugin_log_collector::early_init("dpi_gui.log");
-    plugin_log_collector::early_log("INFO", "запуск DPI_GUI…");
+    plugin_log_collector::early_init(branding::LOG_FILE);
+    plugin_log_collector::early_log("INFO", &format!("запуск {}…", branding::APP_NAME));
     if !acquire_single_instance() { return; }
     // Лог уровня INFO (плагин ставит DEBUG): DEBUG-шум tao («NewEvents emitted…»
     // на каждый redraw) захламлял вкладку «Логи». Наши строки — INFO и выше.
@@ -716,6 +755,8 @@ fn main() {
             pac_set,
             paid_profiles_list,
             paid_profile_add,
+            paid_subscription_add,
+            paid_subscription_refresh,
             paid_profile_delete,
             paid_countries_list,
             paid_country_select,

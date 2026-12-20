@@ -33,13 +33,14 @@ where
 pub fn script(port: Option<u16>) -> String {
     match port {
         Some(port) => format!(
-            "// Автогенерация DPI GUI: браузеры используют выбранный канал.\n\
+            "// Автогенерация {}: браузеры используют выбранный канал.\n\
              function FindProxyForURL(url, host) {{\n  return \"PROXY 127.0.0.1:{}; DIRECT\";\n}}\n",
-            port
+            crate::branding::APP_NAME, port
         ),
-        None => String::from(
-            "// DPI GUI: поддерживаемый живой канал для PAC не выбран.\n\
-             function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n",
+        None => format!(
+            "// {}: поддерживаемый живой канал для PAC не выбран.\n\
+             function FindProxyForURL(url, host) {{\n  return \"DIRECT\";\n}}\n",
+            crate::branding::APP_NAME
         ),
     }
 }
@@ -86,9 +87,10 @@ mod tests {
     }
 
     fn all_direct_reference() -> String {
-        String::from(
-            "// DPI GUI: поддерживаемый живой канал для PAC не выбран.\n\
-             function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n",
+        format!(
+            "// {}: поддерживаемый живой канал для PAC не выбран.\n\
+             function FindProxyForURL(url, host) {{\n  return \"DIRECT\";\n}}\n",
+            crate::branding::APP_NAME
         )
     }
 }

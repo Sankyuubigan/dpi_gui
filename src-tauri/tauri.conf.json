@@ -12,7 +12,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "DPI GUI",
+        "title": "ProxyHydra",
         "width": 900,
         "height": 700,
         "resizable": true,
@@ -54,7 +54,7 @@
       "repo": "Sankyuubigan/dpi_gui"
     },
     "logs": {
-      "log_file_name": "dpi_gui.log",
+      "log_file_name": "proxyhydra.log",
       "last_logs": true
     }
   }

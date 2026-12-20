@@ -64,6 +64,29 @@ pub fn proc_creation_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// Код выхода завершившегося процесса (None — процесс жив, недоступен или
+/// уже исчез из таблицы ОС).
+#[cfg(windows)]
+pub fn proc_exit_code(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if handle == 0 {
+            return None;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        if ok == FALSE || code == STILL_ACTIVE_CODE {
+            None
+        } else {
+            Some(code)
+        }
+    }
+}
+
 /// Жив ли процесс И совпадает ли его creation_time с ожидаемым (защита от
 /// переиспользования PID другим процессом за время жизни adopted-хендла).
 /// `expected_ct == 0` — сверка времени не выполняется (Spawned без ct).
@@ -146,6 +169,10 @@ pub fn proc_creation_time(_pid: u32) -> Option<u64> {
     None
 }
 #[cfg(not(windows))]
+pub fn proc_exit_code(_pid: u32) -> Option<u32> {
+    None
+}
+#[cfg(not(windows))]
 pub fn proc_alive(_pid: u32, _expected_ct: u64) -> bool {
     false
 }
@@ -184,6 +211,19 @@ impl OwnedProcess {
                 pid,
                 creation_time,
             } => proc_alive(*pid, *creation_time),
+        }
+    }
+
+    /// Код выхода завершившегося процесса для диагностики внешнего
+    /// завершения канала. None — процесс ещё жив или ОС уже не отдаёт код.
+    pub fn exit_code(&mut self) -> Option<u32> {
+        match self {
+            OwnedProcess::Spawned(child) => match child.try_wait() {
+                Ok(Some(status)) => status.code().map(|c| c as u32),
+                Ok(None) => None,
+                Err(_) => proc_exit_code(child.id()),
+            },
+            OwnedProcess::Adopted { pid, .. } => proc_exit_code(*pid),
         }
     }
 

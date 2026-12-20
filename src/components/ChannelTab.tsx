@@ -23,6 +23,10 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
   const [channelBusy, setChannelBusy] = useState(false);
   const [fixBusy, setFixBusy] = useState(false);
   const [listBusy, setListBusy] = useState(false);
+  // Подписка по ссылке (HAPP/URI/YAML): ввод URL, занятость, честная ошибка.
+  const [subUrl, setSubUrl] = useState("");
+  const [subBusy, setSubBusy] = useState(false);
+  const [subError, setSubError] = useState("");
   // Правила перехвата (общий файл, у каждого правила свой channel) + релей.
   const [rules, setRules] = useState<any[]>([]);
   const [relay, setRelay] = useState<any>(null);
@@ -437,6 +441,46 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     }
   };
 
+  const addSubscription = async () => {
+    const url = subUrl.trim();
+    if (!url || subBusy) return;
+    setSubBusy(true);
+    setSubError("");
+    logMsg("Канал: скачиваю подписку по ссылке…");
+    try {
+      const reg: any = await invoke("paid_subscription_add", { url });
+      setRegistry(reg);
+      setSubUrl("");
+      refreshRegistry();
+      logMsg("Канал: подписка добавлена — выбери её в карточке «Платный».");
+    } catch (e: any) {
+      const msg = String(e);
+      setSubError(msg);
+      logMsg(`Канал: не добавить подписку: ${msg}`);
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
+  const refreshSubscription = async (entry: any) => {
+    if (!entry || subBusy) return;
+    setSubBusy(true);
+    setSubError("");
+    logMsg(`Канал: обновляю подписку «${entry.name}»…`);
+    try {
+      const reg: any = await invoke("paid_subscription_refresh", { fileId: entry.file });
+      setRegistry(reg);
+      refreshRegistry();
+      logMsg(`Канал: подписка «${entry.name}» обновлена. Если канал уже включён — перезапусти его, чтобы применить новый список узлов.`);
+    } catch (e: any) {
+      const msg = String(e);
+      setSubError(msg);
+      logMsg(`Канал: не обновить подписку «${entry.name}»: ${msg}`);
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
   const importWgPick = async () => {
     if (listBusy) return;
     const path = await open({
@@ -665,6 +709,8 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
 
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
       onPaidProfile: selectPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
+      onAddSubscription: addSubscription, onRefreshSubscription: refreshSubscription,
+      subUrl, onSubUrl: setSubUrl, subBusy, subError,
       onImportWg: importWgPick, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
       onPaidCountry: selectPaidCountry, onPaidHealth: checkPaidHealth, onSaveDpi: saveDpiProfile,
       onDraft, onAddRule: addRule, onRemoveRule: removeRule, onToggleRule: toggleRule,
@@ -889,6 +935,10 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
           {chState?.pac_channel
             ? ` Пока канал «${titleFor(chState.pac_channel)}» не включён, браузеры через PAC не пойдут.`
             : ""}
+        </p>
+        <p className="mt-1 text-xs text-amber-700">
+          PAC-сервер (127.0.0.1:7896) работает только пока открыт ProxyHydra; прямые порты
+          mihomo-каналов и winws живут и после закрытия окна.
         </p>
       </div>
 

@@ -504,7 +504,7 @@ export default function SiteFixTab({ url, setUrl, isTesting, setIsTesting, solut
               onClick={removeHosts}
               disabled={isTesting}
               className="flex items-center justify-center gap-1.5 bg-gray-200 hover:bg-gray-300 disabled:bg-gray-100 text-gray-700 py-2 px-3 rounded-lg font-semibold text-sm transition"
-              title="Удалить записи DPI_GUI для этого домена из hosts"
+              title="Удалить записи приложения для этого домена из hosts"
             >
               <Trash2 size={16} /> Убрать
             </button>

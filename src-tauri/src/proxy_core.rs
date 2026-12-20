@@ -1,4 +1,4 @@
-//! Прокси-движок DPI GUI (PRP «18.11.26 Кнопка запасного канала» v3):
+//! Прокси-движок ProxyHydra (PRP «18.11.26 Кнопка запасного канала» v3):
 //! платный и запасной каналы на ОДНОМ процессе mihomo.exe, proxy-only,
 //! ноль внешних зависимостей. Переключение режима = рестарт ядра с другим
 //! конфигом (<1с). Управление из фронта — команды channel_status/channel_set
@@ -57,6 +57,75 @@ static CHANNEL: std::sync::LazyLock<Mutex<ChannelTable>> =
             primary: String::new(),
         })
     });
+
+/// Наблюдение за внешним завершением живых mihomo при открытой GUI (B3,
+/// 20.12.26). Ключ — id канала; значение — (pid, creation_time, уже_залогирован).
+/// Штатный стоп (stop_instance/stop_channel/kill_mihomo_any) сначала убирает
+/// запись из CHANNEL, поэтому watcher не считает его внешним завершением.
+static EXIT_WATCH: Mutex<Option<std::collections::HashMap<String, (u32, u64, bool)>>> =
+    Mutex::new(None);
+static EXIT_WATCHER_ON: AtomicBool = AtomicBool::new(false);
+
+/// Один фоновый watcher на процесс GUI. Смерть mihomo ПОСЛЕ закрытия GUI
+/// вживую поймать нельзя — её фиксирует сверка live_state.json при следующем
+/// старте (adopt_live_instances).
+fn ensure_exit_watcher(app: &AppHandle) {
+    if EXIT_WATCHER_ON.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(2));
+        let mut logs: Vec<String> = Vec::new();
+        if let Ok(mut g) = CHANNEL.lock() {
+            if let Ok(mut guard) = EXIT_WATCH.lock() {
+                let seen = guard.get_or_insert_with(std::collections::HashMap::new);
+                let ids: std::collections::HashSet<String> = g.instances.keys().cloned().collect();
+                seen.retain(|id, _| ids.contains(id));
+                for (id, inst) in g.instances.iter_mut() {
+                    let alive = inst.proc.is_alive();
+                    let pid = inst.proc.pid();
+                    let ct_now = inst.proc.creation_time();
+                    let entry = seen.entry(id.clone()).or_insert((pid, ct_now, false));
+                    if alive {
+                        if entry.0 != pid {
+                            *entry = (pid, ct_now, false);
+                        } else if entry.1 == 0 && ct_now != 0 {
+                            entry.1 = ct_now;
+                        }
+                        entry.2 = false;
+                    } else if !entry.2 {
+                        let ct = if entry.1 != 0 {
+                            entry.1
+                        } else {
+                            crate::proc_own::load_live_state()
+                                .instances
+                                .iter()
+                                .find(|r| r.id == *id && r.pid == pid)
+                                .map(|r| r.creation_time)
+                                .unwrap_or(0)
+                        };
+                        let exit_code = inst.proc.exit_code();
+                        logs.push(format!(
+                            "[mihomo] канал «{}» завершился вне GUI: pid={} creation_time={} exit_code={} expected=false",
+                            id,
+                            pid,
+                            ct,
+                            exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "unknown".to_string())
+                        ));
+                        entry.1 = ct;
+                        entry.2 = true;
+                    }
+                }
+            }
+        }
+        for line in logs {
+            emit_log(&app, line);
+        }
+    });
+}
 
 /// Канал-владелец текущего warp_ops гарда (мульти-инстанс): порт/API-порт берутся
 /// по нему, а не по primary. Последний включённый warp-тип «забирает» гард.
@@ -174,9 +243,23 @@ fn write_registry(v: &Value) -> Result<(), String> {
         .map_err(|e| format!("не записать {}: {}", registry_file().display(), e))
 }
 
-/// Список платных профилей для фронта (реестр как есть).
+/// Реестр для фронта: приватный `url` подписки (токен) наружу не отдаётся.
+fn public_registry(mut reg: Value) -> Value {
+    if let Some(arr) = reg["profiles"].as_array_mut() {
+        for p in arr.iter_mut() {
+            if p.get("type").and_then(|v| v.as_str()) == Some("subscription") {
+                if let Some(obj) = p.as_object_mut() {
+                    obj.remove("url");
+                }
+            }
+        }
+    }
+    reg
+}
+
+/// Список платных профилей для фронта (реестр без приватного URL подписок).
 pub fn paid_profiles_list() -> Value {
-    read_registry()
+    public_registry(read_registry())
 }
 
 /// Безопасное имя файла профиля: из стема исходника, только [a-z0-9_-].
@@ -231,6 +314,11 @@ pub fn paid_names_canonicalize(app: &AppHandle) {
     let mut changed = false;
     if let Some(profiles) = reg["profiles"].as_array_mut() {
         for p in profiles.iter_mut() {
+            // Подписки (type: "subscription") сохраняют своё имя/тип — их
+            // переименование и удаление делает пользователь, не канон.
+            if p.get("type").and_then(|v| v.as_str()) == Some("subscription") {
+                continue;
+            }
             // Платные — записи с файловым id (не «__…»). У старых миграций
             // type может отсутствовать (смоук 21.11: paid_source остался без
             // канона) — критерий по id, не по type.
@@ -338,7 +426,7 @@ pub fn paid_profile_add(src: &str, app: &AppHandle) -> Result<Value, String> {
     write_registry(&reg)?;
     emit_log(app, format!("Канал «{}» добавлен{}.", display_name,
         if was_empty { " и сделан активным" } else { "" }));
-    Ok(reg)
+    Ok(public_registry(reg))
 }
 
 /// Удаление канала по его id (имени файла в реестре): файл + запись. Если
@@ -364,7 +452,288 @@ pub fn paid_profile_delete(file_id: &str, app: &AppHandle) -> Result<Value, Stri
     }
     write_registry(&reg)?;
     emit_log(app, format!("Канал «{}» удалён.", gone_name));
-    Ok(reg)
+    Ok(public_registry(reg))
+}
+
+// ===================== Подписки по ссылке (HAPP / URI / YAML) =====================
+// Личная ссылка подписки содержит токен/учётку: в логи и ошибки попадает
+// только маскированный вид (схема+хост), полный URL живёт лишь в реестре
+// AppData. Сеть/валидация — здесь, чистый парсер — в subscription.rs.
+
+const SUBSCRIPTION_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const SUBSCRIPTION_TIMEOUT_SECS: u64 = 30;
+
+/// Маскированный вид URL подписки для логов/статусов: только схема и хост.
+pub fn mask_subscription_url(raw: &str) -> String {
+    match url::Url::parse(raw.trim()) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("?");
+            let port = u.port().map(|p| format!(":{}", p)).unwrap_or_default();
+            format!("{}://{}{}/…", u.scheme(), host, port)
+        }
+        Err(_) => String::from("<некорректный URL>"),
+    }
+}
+
+/// Проверка ссылки до сетевого запроса: только http/https и непустой хост.
+pub fn validate_subscription_url(raw: &str) -> Result<url::Url, String> {
+    let u = url::Url::parse(raw.trim())
+        .map_err(|e| format!("ссылка подписки некорректна: {}", e))?;
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return Err(format!(
+            "поддерживаются только http/https-ссылки, получено «{}»",
+            u.scheme()
+        ));
+    }
+    if u.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err(String::from("в ссылке подписки нет хоста"));
+    }
+    Ok(u)
+}
+
+/// Скачать тело подписки: таймаут, лимит размера, честная ошибка статуса.
+fn fetch_subscription(raw_url: &str) -> Result<String, String> {
+    let u = validate_subscription_url(raw_url)?;
+    let masked = mask_subscription_url(raw_url);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .user_agent("HAPP/2.14.0")
+        .build()
+        .map_err(|e| format!("не создать HTTP-клиент: {}", e))?;
+    let resp = client
+        .get(u)
+        .send()
+        .map_err(|e| format!("не скачать подписку {}: {}", masked, e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("подписка {} ответила HTTP {}", masked, status.as_u16()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > SUBSCRIPTION_MAX_BYTES {
+            return Err(format!(
+                "ответ подписки {} слишком большой ({} байт, лимит {})",
+                masked, len, SUBSCRIPTION_MAX_BYTES
+            ));
+        }
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take(SUBSCRIPTION_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("не прочитать ответ подписки {}: {}", masked, e))?;
+    if buf.len() as u64 > SUBSCRIPTION_MAX_BYTES {
+        return Err(format!(
+            "ответ подписки {} превысил лимит {} байт",
+            masked, SUBSCRIPTION_MAX_BYTES
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("ответ подписки {} не в UTF-8", masked))
+}
+
+/// Валидация профиля реальным ядром `mihomo -t -f <tmp>` до записи в реестр.
+fn mihomo_validate_profile(text: &str) -> Result<(), String> {
+    let exe = process::runtime_file(MIHOMO_EXE)?;
+    let dir = profiles_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    let tmp = dir.join(format!(".validate_{}.yaml", std::process::id()));
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("не записать временный профиль: {}", e))?;
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(&exe)
+        .args(["-t", "-f"])
+        .arg(&tmp)
+        .current_dir(&dir)
+        .creation_flags(0x08000000)
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+    let out = out.map_err(|e| format!("не запустить {} -t: {}", MIHOMO_EXE, e))?;
+    if !out.status.success() {
+        let detail = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let detail: String = detail.trim().chars().take(600).collect();
+        return Err(format!("mihomo отклонил профиль подписки: {}", detail));
+    }
+    Ok(())
+}
+
+/// Атомарная запись YAML профиля в profiles_dir (tmp → replace).
+fn write_profile_atomic(file: &str, text: &str) -> Result<(), String> {
+    let dir = profiles_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    let target = dir.join(file);
+    let tmp = dir.join(format!("{}.tmp", file));
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
+    crate::atomic_file::replace(&tmp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn subscription_display_name(reg: &Value) -> String {
+    let existing: Vec<String> = reg["profiles"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p["name"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let base = String::from("Подписка");
+    if !existing.contains(&base) {
+        base
+    } else {
+        let mut n = 2u32;
+        while existing.contains(&format!("{} {}", base, n)) {
+            n += 1;
+        }
+        format!("{} {}", base, n)
+    }
+}
+
+fn subscription_unique_file() -> String {
+    let dir = profiles_dir();
+    for attempt in 0.. {
+        let file = if attempt == 0 {
+            String::from("subscription.yaml")
+        } else {
+            format!("subscription_{}.yaml", attempt + 1)
+        };
+        if !dir.join(&file).exists() {
+            return file;
+        }
+    }
+    unreachable!()
+}
+
+/// Скачать и разобрать подписку в YAML (с валидацией mihomo -t).
+fn build_subscription_profile(raw_url: &str) -> Result<(crate::subscription::ProfileBuild, String), String> {
+    let body = fetch_subscription(raw_url)?;
+    let decoded = crate::subscription::decode_body(&body)?;
+    let build = crate::subscription::build_profile(&decoded)?;
+    mihomo_validate_profile(&build.yaml)?;
+    Ok((build, mask_subscription_url(raw_url)))
+}
+
+/// Добавить канал по ссылке подписки (HAPP / URI-список / YAML mihomo).
+pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, String> {
+    let trimmed = raw_url.trim();
+    validate_subscription_url(trimmed)?;
+    let (build, masked) = build_subscription_profile(trimmed)?;
+    let mut reg = read_registry();
+    let display_name = subscription_display_name(&reg);
+    let file = subscription_unique_file();
+    write_profile_atomic(&file, &build.yaml)?;
+    let ts = now_unix();
+    let added = chrono_now_str();
+    if let Some(arr) = reg["profiles"].as_array_mut() {
+        arr.push(json!({
+            "name": display_name,
+            "file": file,
+            "type": "subscription",
+            "added": added,
+            "added_ts": ts,
+            "updated": added,
+            "updated_ts": ts,
+            "size": build.yaml.len(),
+            "nodes": build.nodes,
+            "warnings": build.warnings,
+            "source": masked,
+            "url": trimmed,
+        }));
+    }
+    let was_empty = reg["active"].as_str().unwrap_or("").is_empty();
+    if was_empty {
+        reg["active"] = json!(file);
+    }
+    write_registry(&reg)?;
+    emit_log(
+        app,
+        format!(
+            "Канал «{}» добавлен по ссылке {} (узлов: {}{}).",
+            display_name,
+            masked,
+            build.nodes,
+            if build.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(", предупреждений: {}", build.warnings.len())
+            }
+        ),
+    );
+    for w in &build.warnings {
+        emit_log(app, format!("Подписка «{}»: пропущено — {}", display_name, w));
+    }
+    Ok(public_registry(reg))
+}
+
+/// Обновить существующую подписку: перекачать, перегенерировать, атомарно
+/// заменить файл (живой канал не трогаем — новый профиль подхватится при
+/// следующем запуске канала). Выбор/имя/активность сохраняются.
+pub fn paid_subscription_refresh(file_id: &str, app: &AppHandle) -> Result<Value, String> {
+    let mut reg = read_registry();
+    let (name, url) = {
+        let entry = reg["profiles"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["file"].as_str() == Some(file_id)))
+            .ok_or_else(|| format!("Канал «{}» не найден в списке", file_id))?;
+        if entry["type"].as_str() != Some("subscription") {
+            return Err(format!("Канал «{}» не является подпиской по ссылке", file_id));
+        }
+        let url = entry["url"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| String::from("у записи подписки не сохранена ссылка"))?
+            .to_string();
+        let name = entry["name"].as_str().unwrap_or(file_id).to_string();
+        (name, url)
+    };
+    let (build, masked) = build_subscription_profile(&url)?;
+    write_profile_atomic(file_id, &build.yaml)?;
+    let ts = now_unix();
+    let updated = chrono_now_str();
+    if let Some(arr) = reg["profiles"].as_array_mut() {
+        if let Some(entry) = arr.iter_mut().find(|p| p["file"].as_str() == Some(file_id)) {
+            entry["size"] = json!(build.yaml.len());
+            entry["nodes"] = json!(build.nodes);
+            entry["warnings"] = json!(build.warnings);
+            entry["source"] = json!(masked);
+            entry["updated"] = json!(updated);
+            entry["updated_ts"] = json!(ts);
+        }
+    }
+    write_registry(&reg)?;
+    emit_log(
+        app,
+        format!(
+            "Подписка «{}» обновлена ({}, узлов: {}{}).",
+            name,
+            masked,
+            build.nodes,
+            if build.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(", предупреждений: {}", build.warnings.len())
+            }
+        ),
+    );
+    for w in &build.warnings {
+        emit_log(app, format!("Подписка «{}»: пропущено — {}", name, w));
+    }
+    Ok(public_registry(reg))
 }
 
 /// Синхронизация WG-записи в реестре каналов: креды глобальные, канал один —
@@ -847,7 +1216,9 @@ pub fn paid_api_port() -> u16 {
 }
 
 fn emit_log(app: &AppHandle, msg: String) {
-    let _ = app.emit("log", format!("[Канал] {}", msg));
+    let line = format!("[Канал] {}", msg);
+    log::info!("{}", line);
+    let _ = app.emit("log", line);
 }
 
 // ===================== Системный перехват: сторож, мины, честный детект =====================
@@ -1092,14 +1463,31 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
     had_child
 }
 
-/// Выход из приложения (09-ответ Блок 1.1): каналы НЕ убиваем — mihomo-ядра
-/// переживают закрытие GUI, следующая GUI усыновит их при старте. Только
-/// останавливаем гарды здоровья (они крутились бы на мёртвую GUI) и
-/// фиксируем live_state для усыновления. Явное «Выключить» канала — это
-/// stop_instance/stop_channel, а не этот путь.
+/// Выход из приложения (09-ответ Блок 1.1): mihomo-ядра каналов НЕ убиваем —
+/// они переживают закрытие GUI, следующая GUI усыновит их при старте. Только
+/// останавливаем гарды здоровья (они крутились бы на мёртвую GUI) и фиксируем
+/// live_state для усыновления. Исключение — psiphon: aether-sidecar умирает
+/// kill-on-close вместе с GUI (TreeChild, psiphon.rs), поэтому mihomo psiphon
+/// без sidecar — мёртвый порт; гасим его здесь, чтобы следующая GUI не
+/// усыновляла его и не блокировалась на 40с в start_sidecar. Явное «Выключить»
+/// канала — это stop_instance/stop_channel, а не этот путь.
 pub fn shutdown_for_exit() {
     GUARD_ON.store(false, Ordering::SeqCst);
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    let mut stopped_psiphon = false;
+    if let Ok(mut g) = CHANNEL.lock() {
+        if let Some(mut inst) = g.instances.remove(crate::channels::PSIPHON) {
+            inst.proc.terminate();
+            crate::proc_own::remove_instance(crate::channels::PSIPHON);
+            stopped_psiphon = true;
+        }
+        if g.primary == crate::channels::PSIPHON {
+            g.primary = g.instances.keys().next().cloned().unwrap_or_default();
+        }
+    }
+    if stopped_psiphon {
+        crate::psiphon::stop_sidecar();
+    }
     save_live_state_from_table();
 }
 
@@ -1260,6 +1648,7 @@ fn start_mihomo(
     // Реестр для усыновления следующей GUI (09 Блок 1.3): mode ставит
     // set_primary вызывающая сторона; здесь — процесс+порты, без mode
     // усыновление само подставит paid_profile/__<id>__ ниже.
+    ensure_exit_watcher(app);
     save_live_state_from_table();
     Ok(())
 }
@@ -1441,22 +1830,51 @@ fn ports_from_instance_yaml(id: &str) -> Option<(u16, u16)> {
 /// channels.json синхронизируются: усыновлённые → enabled=true,
 /// отсутствующие mihomo-каналы → enabled=false (DPI не трогаем — его
 /// восстанавливает dpi_channel::restore_on_startup).
+/// Запись live_state доверяем только процессу с тем же (pid, creation_time):
+/// id сам по себе не защищает от ручного рестарта/переиспользования PID.
+fn live_row_matches(
+    row: &crate::proc_own::LiveInstance,
+    pid: u32,
+    creation_time: u64,
+) -> bool {
+    creation_time != 0 && row.pid == pid && row.creation_time == creation_time
+}
+
 pub fn adopt_live_instances(app: &AppHandle) {
     use sysinfo::System;
+    ensure_exit_watcher(app);
     let expected_exe = process::runtime_dir().join(MIHOMO_EXE);
     let mut sys = System::new_all();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
 
-    // live_state даёт срк-значения mode/портов прошлого запуска; cmdline —
-    // источник истины по id инстанса (каталог -d).
+    // live_state даёт справочные mode/порты прошлого запуска; cmdline —
+    // источник истины по id инстанса (каталог -d). Используем запись только
+    // при совпадении (pid, creation_time) — иначе берём instance.yaml/дефолт.
     let live = crate::proc_own::load_live_state();
     let live_by_id: std::collections::HashMap<&str, &crate::proc_own::LiveInstance> =
         live.instances.iter().map(|i| (i.id.as_str(), i)).collect();
 
     let mut adopted: Vec<String> = Vec::new();
+    let mut adopted_rows: Vec<(String, u32, u64)> = Vec::new();
     for process in sys.processes().values() {
         let exe = process.exe();
         if !crate::proc_own::exe_path_matches(exe.as_deref(), &expected_exe) {
+            let is_mihomo = exe
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(MIHOMO_EXE))
+                .unwrap_or(false);
+            if is_mihomo {
+                emit_log(
+                    app,
+                    format!(
+                        "[adopt] mihomo.exe PID {} пропущен: путь {} не совпадает с runtime {}",
+                        process.pid().as_u32(),
+                        exe.map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<недоступен>".to_string()),
+                        expected_exe.display()
+                    ),
+                );
+            }
             continue;
         }
         let args: Vec<String> = process
@@ -1464,17 +1882,35 @@ pub fn adopt_live_instances(app: &AppHandle) {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
+        let pid = process.pid().as_u32();
         let Some(id) = crate::proc_own::parse_instance_id_from_args(&args) else {
+            emit_log(
+                app,
+                format!(
+                    "[adopt] runtime mihomo PID {} пропущен: в командной строке нет -d .../instances/<id>",
+                    pid
+                ),
+            );
             continue;
         };
         if crate::channels::descriptor(&id).is_none() || id == crate::channels::DPI {
+            emit_log(
+                app,
+                format!(
+                    "[adopt] runtime mihomo PID {} пропущен: id «{}» не является mihomo-каналом",
+                    pid, id
+                ),
+            );
             continue;
         }
-        let pid = process.pid().as_u32();
         let creation_time = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+        let matched_live = live_by_id
+            .get(id.as_str())
+            .copied()
+            .filter(|row| live_row_matches(row, pid, creation_time));
 
-        // Порты: live_state → instance.yaml → дефолт из channels.json.
-        let (mut port, mut api_port) = match live_by_id.get(id.as_str()) {
+        // Порты: live_state (только при совпадении pid+ct) → instance.yaml → дефолт.
+        let (mut port, mut api_port) = match matched_live {
             Some(row) if row.port != 0 => (row.port, row.api_port),
             _ => match ports_from_instance_yaml(&id) {
                 Some(pair) => pair,
@@ -1501,7 +1937,7 @@ pub fn adopt_live_instances(app: &AppHandle) {
             continue;
         }
 
-        let mode = mode_for_adopted(&id, live_by_id.get(id.as_str()).copied());
+        let mode = mode_for_adopted(&id, matched_live);
         let state = InstanceState {
             proc: OwnedProcess::Adopted { pid, creation_time },
             mode: mode.clone(),
@@ -1538,7 +1974,27 @@ pub fn adopt_live_instances(app: &AppHandle) {
                 id, pid, port, api_port
             ),
         );
-        adopted.push(id);
+        adopted.push(id.clone());
+        adopted_rows.push((id, pid, creation_time));
+    }
+
+    // Сверка прошлого live_state с реально усыновлёнными: каждый пропавший
+    // канал — явная строка в лог (причина видна без сниффера и догадок).
+    for row in &live.instances {
+        let found = adopted_rows.iter().any(|(id, pid, ct)| {
+            *id == row.id
+                && *pid == row.pid
+                && (*ct == row.creation_time || *ct == 0)
+        });
+        if !found {
+            emit_log(
+                app,
+                format!(
+                    "[adopt] канал «{}» (PID {}, порт {}) из live_state.json не найден — завершился вне GUI",
+                    row.id, row.pid, row.port
+                ),
+            );
+        }
     }
 
     // Гарды здоровья — как при обычном включении (по владельцу).
@@ -1589,6 +2045,9 @@ pub fn adopt_live_instances(app: &AppHandle) {
     if let Err(e) = refresh_channel_exclude() {
         emit_log(app, format!("[adopt] channel-exclude не пересобран: {}", e));
     }
+    // Чистим live_state.json от мёртвых PID (winws save не трогает) — иначе
+    // следующая сверка снова логировала бы призраков.
+    save_live_state_from_table();
     if !adopted.is_empty() {
         emit_log(
             app,
@@ -2368,7 +2827,10 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod instance_ports_tests {
-    use super::{patch_instance_ports, port_for_channel_id, instance_port, API_PORT, PROXY_PORT};
+    use super::{
+        instance_port, live_row_matches, patch_instance_ports, port_for_channel_id, API_PORT,
+        PROXY_PORT,
+    };
 
     const CFG: &str = "mixed-port: 7897\nexternal-controller: 127.0.0.1:9097\n\
         proxies:\n  - name: x\n    server: example.com\n    port: 7897\n";
@@ -2405,6 +2867,24 @@ mod instance_ports_tests {
         assert_eq!(port_for_channel_id(""), PROXY_PORT);
         assert_eq!(port_for_channel_id("__no_such_channel__"), PROXY_PORT);
         assert!(instance_port("__no_such_channel__").is_none());
+    }
+
+    /// live_state-порты доверяем только совпавшему (pid, creation_time):
+    /// тот же id с другим PID (ручной рестарт) и нулевой ct не принимаются.
+    #[test]
+    fn live_row_requires_pid_and_creation_time_match() {
+        let row = crate::proc_own::LiveInstance {
+            id: "paid".into(),
+            mode: "paid.yaml".into(),
+            port: 6546,
+            api_port: 7746,
+            pid: 70588,
+            creation_time: 133_000_000_000_000_000,
+        };
+        assert!(live_row_matches(&row, 70588, 133_000_000_000_000_000));
+        assert!(!live_row_matches(&row, 1868, 133_000_000_000_000_000));
+        assert!(!live_row_matches(&row, 70588, 133_000_000_000_000_001));
+        assert!(!live_row_matches(&row, 70588, 0));
     }
 }
 

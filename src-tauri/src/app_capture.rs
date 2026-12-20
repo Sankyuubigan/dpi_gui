@@ -829,7 +829,10 @@ fn relay_firewall_args(relay_port: u16) -> Result<Vec<(&'static str, Vec<String>
     let program = exe.to_string_lossy().into_owned();
     let mut groups = Vec::new();
     for protocol in ["TCP", "UDP"] {
-        let name = format!("DPI GUI per-app relay[{}] {}", relay_port, protocol);
+        let name = format!(
+            "{} per-app relay[{}] {}",
+            crate::branding::APP_NAME, relay_port, protocol
+        );
         groups.push((protocol, vec![
             "advfirewall".into(), "firewall".into(), "add".into(), "rule".into(),
             format!("name={name}"), "dir=in".into(), "action=allow".into(),
@@ -850,7 +853,10 @@ fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         for (protocol, args) in relay_firewall_args(relay_port)? {
-            let name = format!("DPI GUI per-app relay[{relay_port}] {}", protocol);
+            let name = format!(
+                "{} per-app relay[{relay_port}] {}",
+                crate::branding::APP_NAME, protocol
+            );
             let _ = std::process::Command::new("netsh.exe")
                 .args(["advfirewall", "firewall", "delete", "rule", &format!("name={name}")])
                 .creation_flags(0x08000000).output();
@@ -1348,7 +1354,10 @@ mod tests {
         let exe = std::env::current_exe().expect("exe").to_string_lossy().into_owned();
         for (protocol, values) in args {
             let text = values.join(" ");
-            assert!(text.contains(&format!("name=DPI GUI per-app relay[58001] {}", protocol)));
+            assert!(text.contains(&format!(
+                "name={} per-app relay[58001] {}",
+                crate::branding::APP_NAME, protocol
+            )));
             assert!(text.contains(&format!("program={}", exe)));
             assert!(text.contains("localport=58001"));
             assert!(text.contains("dir=in action=allow"));

@@ -51,19 +51,12 @@ echo [WARNING] release.bat will build, sign, publish a GitHub release, bump vers
 echo           regenerate latest.json and commit/push version files. Run only from a
 echo           clean target branch.
 
-REM Processes left over from the build output lock its files and made the
-REM release fail with os error 32 (incidents 22.11.26): dpi_gui.exe left by
-REM the toolkit autostart, mihomo/aether of a running channel, aether's
-REM children (psiphon-tunnel-core, lyrebird). Kill them before building.
-REM NOTE: winws.exe is NOT killed on purpose - the DPI bypass may be in use;
-REM if the build still fails with os error 32 on winws.exe / WinDivert*,
-REM stop the bypass manually and run the release again.
-taskkill /F /IM dpi_gui.exe >nul 2>&1
-taskkill /F /IM mihomo.exe >nul 2>&1
-taskkill /F /IM aether.exe >nul 2>&1
-taskkill /F /IM psiphon-tunnel-core.exe >nul 2>&1
-taskkill /F /IM lyrebird.exe >nul 2>&1
-
+REM Live channel processes run from %LOCALAPPDATA%\DPI_GUI\runtime\ and do
+REM NOT lock target/ or the bundle. The toolkit stops only the dev dpi_gui.exe
+REM from target/ (without /T) via killApp(cfg) AFTER the GitHub pre-check, so
+REM channels stay alive and can provide network access for gh/git.
+REM Do NOT taskkill mihomo/winws/aether/psiphon here: that killed the release
+REM channels themselves and broke `gh release view` (incident 20.12.26).
 node "%TOOLKIT%" release --project "%PROJ%"
 if errorlevel 1 (
   echo [ERROR] Release failed.

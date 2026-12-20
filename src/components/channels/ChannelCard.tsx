@@ -232,6 +232,10 @@ export default function ChannelCard({ p }: { p: any }) {
             {c.dpi?.socks_address ? `Фактический listener: ${c.dpi.bound_port}` : `Listener не запущен; настроен порт ${c.port}`}.
             {c.dpi?.resolver ? ` Resolver: ${c.dpi.resolver}.` : ""}
           </p>
+          <p className="mt-1 text-xs text-amber-700">
+            DPI-listener, пул портов и перехват работают только пока открыт ProxyHydra.
+            Процесс winws.exe переживает закрытие окна и усыновляется при следующем запуске.
+          </p>
           <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
             <span className="text-gray-600">Цель TCP probe:</span>
             <input

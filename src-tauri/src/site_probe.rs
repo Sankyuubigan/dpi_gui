@@ -1362,8 +1362,9 @@ pub struct HostsPin {
     pub domain: String,
     pub ip: String,
     pub http: HttpResult,
-    /// Запись помечена «# DPI_GUI» (наша). Только такие умеет удалять
-    /// чистильщик `hosts::remove_hosts_entry`; ручные он не трогает —
+    /// Запись помечена меткой приложения (`# ProxyHydra`, старые `# DPI_GUI`
+    /// тоже наши). Только такие умеет удалять чистильщик
+    /// `hosts::remove_hosts_entry`; ручные он не трогает —
     /// от этого флага зависит честность «найденного решения».
     pub dpi_gui: bool,
 }
@@ -1383,7 +1384,7 @@ pub fn hosts_pin_is_broken(http: &HttpResult) -> bool {
 /// `hosts::load_hosts_map`). Проба та же, что у кнопки «В hosts + тест»
 /// ([`probe_https_by_ip`]): соединение по IP с SNI домена.
 pub fn probe_hosts_pins(host: &str, ips: &[String]) -> Result<Vec<HostsPin>, String> {
-    // Метка «# DPI_GUI» решает, сможет ли чистильщик удалить запись: ручные
+    // Метка приложения решает, сможет ли чистильщик удалить запись: ручные
     // строки он не трогает (hosts::remove_hosts_entry). Ошибка чтения hosts
     // честно проваливается наверх, а не превращает все записи в «ручные».
     let marked = crate::hosts::dpi_gui_mapped_ips(host)?;

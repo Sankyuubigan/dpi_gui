@@ -5,6 +5,7 @@ import {
   Loader2, CheckCircle2, XCircle, Clock3, Wrench,
 } from "lucide-react";
 import { reasonToHuman } from "./reasonText";
+import { APP_NAME } from "../brand";
 import type { Suspicion, AnalysisStatus } from "../App";
 
 export default function NetworkErrors({
@@ -218,7 +219,7 @@ export default function NetworkErrors({
   const copyList = async () => {
     if (suspicions.length === 0) return;
     const text =
-      `Ошибки сети DPI GUI — ${new Date().toLocaleString()}, позиций: ${suspicions.length}\n\n` +
+      `Ошибки сети ${APP_NAME} — ${new Date().toLocaleString()}, позиций: ${suspicions.length}\n\n` +
       suspicions.map(suspicionLine).join("\n");
     let ok = false;
     try {

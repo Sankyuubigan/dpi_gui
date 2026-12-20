@@ -745,13 +745,13 @@ fn analyze_domain(app: &AppHandle, url: &str, main_host: String) -> Result<Domai
         if ips.is_empty() {
             Vec::new()
         } else {
-            // Метки DPI_GUI читаются отдельным проходом: ошибка — это НЕ «все
+            // Метки приложения читаются отдельным проходом: ошибка — это НЕ «все
             // записи ручные» (так решение соврало бы), а пропуск пинов с логом.
             site_probe::probe_hosts_pins(&main_host, &ips).unwrap_or_else(|e| {
                 crate::events::app_log(
                     app,
                     format!(
-                        "[Анализ] метки DPI_GUI в hosts не прочитаны — закреплённые записи не проверены: {}",
+                        "[Анализ] метки приложения в hosts не прочитаны — закреплённые записи не проверены: {}",
                         e
                     ),
                 );

@@ -1,5 +1,11 @@
 
-# DPI GUI — Спецификация проекта (Прочти перед началом работы)
+# ProxyHydra (ранее DPI GUI) — Спецификация проекта (Прочти перед началом работы)
+
+> Отображаемое имя программы — **ProxyHydra** (ССОТ: `src-tauri/src/branding.rs` + `src/brand.ts`).
+> Технические идентификаторы НЕ переименованы осознанно (решение владельца 20.12.26): exe `dpi_gui.exe`,
+> установщик/productName `DPI_GUI`, identifier `com.dpigui.app`, папка `%LOCALAPPDATA%\DPI_GUI`,
+> репозиторий `Sankyuubigan/dpi_gui` и updater-endpoint — чтобы не ломать автообновление и данные.
+> Ниже в спецификации пути/имена `DPI_GUI` — фактические, их менять нельзя.
 
 ### 00. Глобальная документация (читать ОБЯЗАТЕЛЬНО)
 > **Перед любой работой — прочитать и учитывать документацию из:**
@@ -19,7 +25,7 @@
 Драйвер ядра WinDivert блокирует свой `.sys` файл при работе. Жёсткое `taskkill /F winws.exe` **не выгружает драйвер из памяти**! Из-за этого установщик или автообновление упадут с ошибкой `os error 32` (Файл занят).
 - В `src-tauri/src/process.rs` функция `stop_winws()` **всегда** должна выполнять `sc stop WinDivert` (а также `WinDivert1.4` и `windivert`) и делать паузу на выгрузку.
 - В `src-tauri/installer.nsh` в хуках `NSIS_HOOK_PREINSTALL` и `NSIS_HOOK_PREUNINSTALL` также прописана остановка службы, чтобы ручная установка поверх работающего обхода не падала. Не удаляй эти хуки.
-- Приложение гасит обход на `on_window_event` (закрытие окна) в `main.rs`, чтобы корректно освободить драйвер.
+- `CloseRequested` в `on_window_event` (`main.rs`, контракт 14.12.26) НЕ убивает `mihomo`/`winws`: каналы переживают закрытие GUI и усыновляются при следующем старте. Закрываются только in-process сокеты/хендлы (`app_capture::stop`, `domain_monitor::stop_domain_monitor`, `dpi_channel::shutdown_in_process_for_exit`; `proxy_core::shutdown_for_exit` сохраняет `live_state`, а `psiphon`-mihomo гасит вместе с его kill-on-close sidecar `aether`). Службу WinDivert выгружает `stop_winws()` при явной остановке обхода и `installer.nsh` при установке/обновлении.
 - **Честность статуса обхода (не возвращай фолбэк-ложь):** `is_winws_running()` в `process.rs` отвечает «активен» ТОЛЬКО при живом процессе `winws.exe` (точное совпадение имени). Служба WinDivert может пережить смерть winws (падение/убитое приложение), но загруженный драйвер сам ничего не обходит — никогда не считай её признаком активности, иначе после перезапуска UI лжёт зелёным «ПРОЦЕСС АКТИВЕН» на мёртвом обходе (баг 25.10.26). Остаточную службу при старте выгружает `cleanup_stale_windivert()` из `init_app`.
 
 ## 4. Файловая система и Данные
@@ -60,6 +66,7 @@
 - **ПРИНЦИП ДАННЫХ (не нарушай):** в репо/бандл едет только публичное — `src-tauri/defaults/reserve_template.yaml` (плейсхолдеры `__PRIVATE_KEY__` и т.п. вместо секретов) и `defaults/igareck_*.yaml` (публичная подписка пула нод). ЛИЧНОЕ юзера — платные профили (`AppData/proxy/paid_profiles/` + реестр `paid_profiles.json`) и WG-ключи (`AppData/proxy/wg_creds.json`) — попадает в AppData ТОЛЬКО импортом на его машине и никогда не входит в ресурсы/логи/статусы (статус кредов не отдаёт приватный ключ).
 - **Ensure-паттерн (владелец):** `proxy_core::ensure_proxy_files` при каждом запуске жёстко перезаписывает шаблон и провайдеров в `AppData/proxy/` из встроенных defaults (правки едут релизами), тихо мигрирует старые `paid_source.yaml`/`reserve_profile.yaml` в новые списки (идемпотентно), перегенерирует `reserve_profile.yaml` из шаблона+кредов.
 - **Запасной канал:** WG-outbound Proton заворачивается в ноду-такси пула через `dialer-proxy` (fallback-группа `TR`); `reserve.rs` — гард самолечения: 204×3/60с, лечение = provider-healthcheck → alive → PUT `/proxies/TR` → пауза 8с (холодный WG-handshake греется ~10с — первый 204-фейл после старта/смены ноды НЕ ложный отказ!). Нюанс mihomo: per-node `/proxies/{name}/delay` = 404, только provider-endpoint + healthcheck. DNS-пара `dns.google`+`1.1.1.1` обязательна (один заблокированный DoH = все ноды «мертвы»); у WG-outbound НЕ возвращай `remote-dns-resolve`.
+- **Подписка по ссылке (20.12.26):** во вкладке «Платный» можно добавить канал по URL подписки (HAPP/URI-список base64/plain или YAML mihomo). Чистый конвертер — `subscription.rs` (vless/vmess/trojan/ss/hysteria2/tuic → mihomo YAML с группами-странами, «⚡ Авто» и верхней «ВЫХОД» под контракт `paid_countries`), сеть/валидация — `proxy_core::paid_subscription_add/refresh` (`mihomo -t` до записи, атомарная замена). Реестр: `type: "subscription"`; полный URL хранится ТОЛЬКО в `AppData/proxy/paid_profiles.json` и не отдаётся фронту/логам (только маскированный `source`). Обновление не перезапускает живой канал — новый список применится при следующем запуске.
 - **Генерация платного:** `generate_paid_config` патчит строки АКТИВНОГО профиля юзера (порты + `tun.enable:false` только внутри tun-блока по first-level ключам — `dns.enable` не трогать), вставки после поиска, не по жёстким индексам.
 - Парсер WG .conf (`reserve::parse_wg_conf`) покрыт тестами `wg_conf_tests` (Proton-style, PSK, IPv6-endpoint, честные ошибки) — при правке держи их зелёными.
 

@@ -10,7 +10,15 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 const BACKUP_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts.dpigui.bak";
 /// Метка, которой приложение помечает СВОИ строки в hosts. Удаляются только они.
-const MARKER: &str = "# DPI_GUI";
+const MARKER: &str = crate::branding::HOSTS_MARKER;
+/// Старая метка (до переименования 20.12.26): такие записи тоже «наши» —
+/// чистятся и распознаются наравне с новой, иначе они стали бы «ручными».
+const LEGACY_MARKER: &str = crate::branding::LEGACY_HOSTS_MARKER;
+
+/// Наша ли запись hosts (новая или старая метка приложения).
+fn is_our_line(line: &str) -> bool {
+    line.contains(MARKER) || line.contains(LEGACY_MARKER)
+}
 
 /// Единственная точка знания пути к hosts (SSOT): используется и правкой
 /// файла, и кнопкой «Открыть файл hosts» на вкладке «Настройки».
@@ -51,17 +59,18 @@ fn domain_with_www(domain: &str) -> (String, String) {
 }
 
 /// IP-адреса, которые домен (или его www-вариант) получает из строк hosts
-/// С меткой DPI_GUI. SSOT для вопроса «сможет ли чистильщик удалить запись»:
+/// с меткой приложения. SSOT для вопроса «сможет ли чистильщик удалить запись»:
 /// `remove_hosts_entry` трогает только помеченные строки, ручные — нет
 /// (кейс 05.11.26 web.telegram.org: ручные записи чистильщик не удалял,
 /// а «найденное решение» обещало обратное).
 fn marked_ips_for_domain(lines: &[&str], domain: &str, www: &str) -> HashSet<String> {
     let mut ips = HashSet::new();
     for line in lines {
-        if !line.contains(MARKER) {
+        if !is_our_line(line) {
             continue;
         }
-        // Всё после `#` — комментарий; метка живёт в нём же (`IP domain # DPI_GUI`).
+        // Всё после `#` — комментарий; метка живёт в нём же
+        // (`IP domain # ProxyHydra`, у старых записей `# DPI_GUI`).
         let t = line.split('#').next().unwrap_or("").trim();
         let mut tokens = t.split_whitespace();
         let Some(ip_tok) = tokens.next() else { continue };
@@ -104,7 +113,7 @@ fn ensure_backup() -> Result<(), String> {
 
 /// Добавляет (или заменяет) строки `ip domain` и `ip www.domain` в hosts.
 /// * удаляет прежние строки, маппящие этот домен (или www) на любой IP;
-/// * дописывает свежие строки с меткой DPI_GUI;
+/// * дописывает свежие строки с меткой приложения;
 /// * записывает атомарно (tmp + rename) и сбрасывает DNS-кэш.
 pub fn apply_hosts_entry(ip: &str, domain: &str) -> Result<String, String> {
     let parsed = IpAddr::from_str(ip.trim())
@@ -131,7 +140,8 @@ pub fn apply_hosts_entry(ip: &str, domain: &str) -> Result<String, String> {
     ))
 }
 
-/// Удаляет строки, которые приложение ПОМЕТИЛО DPI_GUI для этого домена.
+/// Удаляет строки, которые приложение ПОМЕТИЛО для этого домена
+/// (новая метка и старая до переименования — обе «наши»).
 pub fn remove_hosts_entry(domain: &str) -> Result<String, String> {
     let (domain, www) = domain_with_www(&normalize_domain(domain)?);
 
@@ -139,16 +149,16 @@ pub fn remove_hosts_entry(domain: &str) -> Result<String, String> {
     let mut lines = read_hosts_raw()?;
     let before = lines.len();
     lines.retain(|l| {
-        !(l.contains(MARKER) && (maps_domain(l, &domain) || maps_domain(l, &www)))
+        !(is_our_line(l) && (maps_domain(l, &domain) || maps_domain(l, &www)))
     });
     let removed = before - lines.len();
     write_hosts(&lines)?;
     let _ = flush_dns();
 
     if removed == 0 {
-        Ok(format!("ℹ️ В hosts не нашлось записей DPI_GUI для «{}» — ничего не удалено.", domain))
+        Ok(format!("ℹ️ В hosts не нашлось записей приложения для «{}» — ничего не удалено.", domain))
     } else {
-        Ok(format!("✅ Из hosts удалено {} строк(и) DPI_GUI для «{}».\nDNS-кэш сброшен.", removed, domain))
+        Ok(format!("✅ Из hosts удалено {} строк(и) приложения для «{}».\nDNS-кэш сброшен.", removed, domain))
     }
 }
 
@@ -238,7 +248,7 @@ fn flush_dns() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// Помеченные DPI_GUI адреса домена: только строки с меткой, маппящие
+    /// Помеченные адреса домена: только строки с меткой, маппящие
     /// домен или его www; ручные строки и чужие домены не попадают.
     #[test]
     fn marked_ips_distinguishes_marker_lines() {
@@ -253,6 +263,26 @@ mod tests {
             marked_ips_for_domain(&lines, "example.com", "www.example.com"),
             HashSet::from(["5.6.7.8".to_string()])
         );
+    }
+
+    /// Новая метка (# ProxyHydra) и старая (# DPI_GUI) — обе «наши»; ручные
+    /// записи по-прежнему не считаются.
+    #[test]
+    fn new_and_legacy_markers_are_both_ours() {
+        let lines = [
+            "1.1.1.1 new.example # ProxyHydra",
+            "2.2.2.2 old.example # DPI_GUI",
+            "3.3.3.3 manual.example",
+        ];
+        assert_eq!(
+            marked_ips_for_domain(&lines, "new.example", "www.new.example"),
+            HashSet::from(["1.1.1.1".to_string()])
+        );
+        assert_eq!(
+            marked_ips_for_domain(&lines, "old.example", "www.old.example"),
+            HashSet::from(["2.2.2.2".to_string()])
+        );
+        assert!(marked_ips_for_domain(&lines, "manual.example", "www.manual.example").is_empty());
     }
 
     /// Базовый разбор: IP + домены, инлайновый комментарий-метка, дубль IP.

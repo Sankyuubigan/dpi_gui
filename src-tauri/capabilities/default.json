@@ -43,6 +43,8 @@
     "allow-pac-set",
     "allow-paid-profiles-list",
     "allow-paid-profile-add",
+    "allow-paid-subscription-add",
+    "allow-paid-subscription-refresh",
     "allow-paid-profile-delete",
     "allow-paid-countries-list",
     "allow-paid-country-select",

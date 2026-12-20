@@ -709,6 +709,21 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
     let mut found: Option<(u32, Vec<String>)> = None;
     for process in sys.processes().values() {
         if !crate::proc_own::exe_path_matches(process.exe(), &expected_exe) {
+            let is_winws = process
+                .name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(WINWS_EXE);
+            if is_winws {
+                log::info!(
+                    "[adopt] winws.exe PID {} пропущен: путь {} не совпадает с runtime {}",
+                    process.pid().as_u32(),
+                    process
+                        .exe()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<недоступен>".to_string()),
+                    expected_exe.display()
+                );
+            }
             continue;
         }
         let args: Vec<String> = process

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Edit3, Eye, FileText, ListFilter } from "lucide-react";
 import AboutSection from "./AboutSection";
+import { HOSTS_MARKER } from "../brand";
 
 /// Вкладка «Настройки»: секция «О программе» сверху, ниже — управление
 /// файлами списков (General / Exclude / DoH / hosts) и режимом наблюдения.
@@ -90,7 +91,7 @@ export default function SettingsTab() {
           <div className="flex items-center justify-between p-4 border rounded-lg bg-gray-50 hover:bg-gray-100 transition">
             <div>
               <h3 className="font-bold text-gray-700">Файл hosts</h3>
-              <p className="text-xs text-gray-500">C:\Windows\System32\drivers\etc\hosts (записи приложения помечены DPI_GUI).</p>
+              <p className="text-xs text-gray-500">C:\Windows\System32\drivers\etc\hosts (записи приложения помечены {HOSTS_MARKER}; старые с # DPI_GUI тоже распознаются).</p>
             </div>
             <button onClick={() => openFile("hosts")} className="flex items-center gap-2 bg-blue-100 text-blue-700 px-4 py-2 rounded-md font-semibold hover:bg-blue-200">
               <FileText size={18} />

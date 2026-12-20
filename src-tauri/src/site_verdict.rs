@@ -581,8 +581,13 @@ fn collect_actions(verdict: Verdict, ctx: &CauseContext, d: &mut Diagnosis) {
         }
 
         Verdict::IspBlockRedirect => {
-            d.do_this
-                .insert(0, "Включите профиль обхода DPI_GUI и откройте сайт снова.".to_string());
+            d.do_this.insert(
+                0,
+                format!(
+                    "Включите профиль обхода {} и откройте сайт снова.",
+                    crate::branding::APP_NAME
+                ),
+            );
             d.do_this.push(
                 "Если обход уже включён — перезапустите его: блокировка в силе, а профиль не спас."
                     .to_string(),
