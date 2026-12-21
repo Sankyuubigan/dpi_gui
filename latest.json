@@ -1,11 +1,11 @@
 {
-  "version": "26.12.3",
-  "notes": "DPI_GUI 26.12.3",
-  "pub_date": "2026-12-21T16:52:22.365Z",
+  "version": "26.12.4",
+  "notes": "DPI_GUI 26.12.4",
+  "pub_date": "2026-12-21T19:36:45.322Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURlh4c2JxZjRQYXg2MHRNNnBIQ2N4NEp4RXhMSFFEUTd6cUNuaFFHYUh4T3hQa0gzYkdRTFFad2xYVTZndkZPNWt4dk5PVmZWK0Z2eXhkeFIxVTl0czZaOVhNeVdrOVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODcxOTIyCWZpbGU6RFBJX0dVSV8yNi4xMi4zX3g2NC1zZXR1cC5leGUKd3RwenROMmdnbjM3UkNZYXRNYmxCdTNobE1qYTBXUWdPSnMweWl1c05sN3B0NHpzZnEvWW5YTXN6ckp5OGk0cjFKY3IzRWdxVXVqL0NSSGZpSGJMQVE9PQo=",
-      "url": "https://github.com/Sankyuubigan/dpi_gui/releases/download/v26.12.3/DPI_GUI_26.12.3_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURlh4c2JxZjRQYTlKN3E3UGJyNjJOTkhCcXFpdC80bkJ6d1RQc2Z6NCtUMmZJWGlvQWlmdUp4bWV0S2ltZGtoenhZekxvcG5MaU42RytIR01Pc2JIaUZLTnRCTWQ4bGdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODgxNzk2CWZpbGU6RFBJX0dVSV8yNi4xMi40X3g2NC1zZXR1cC5leGUKQUhuWWJmT0pnL2QzYXNKcGwzUWh5eXkzczZGbG5iQllXUEp5ZGlsMGNKNFgxaDFMRGJUMXg1VHBad0tQVTFWTTNTckM3dEcxRWFvZFlJR2hMQ29yRFE9PQo=",
+      "url": "https://github.com/Sankyuubigan/dpi_gui/releases/download/v26.12.4/DPI_GUI_26.12.4_x64-setup.exe"
     }
   }
 }
