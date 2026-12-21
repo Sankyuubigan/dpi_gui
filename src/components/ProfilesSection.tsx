@@ -4,10 +4,10 @@ import { Activity, Stethoscope, Globe, FolderOpen, Square } from "lucide-react";
 import { useTestingLog } from "./useTestingLog";
 import { OP_DIAGNOSTICS, OP_PROFILE_TEST, runOp } from "../ops";
 
-/// Секция «Профили обхода» раздела «Настройки» (16.11.26: отдельная вкладка
-/// «Профили обхода» убрана): открытие profiles.json, тест всех профилей по
-/// домену и диагностика с генерацией авто-профиля.
-export default function ProfilesSection({ profiles, setProfiles, config, url, setUrl, isTesting, setIsTesting, activeOp, setActiveOp }: {
+/// Секция «Профили обхода» (16.11.26: отдельная вкладка «Профили обхода»
+/// убрана; 21.12.26: плашка перенесена в футер карточки DPI-канала): открытие
+/// profiles.json, тест всех профилей по домену и диагностика с авто-профилем.
+export default function ProfilesSection({ profiles, setProfiles, config, url, setUrl, isTesting, setIsTesting, activeOp, setActiveOp, embedded = false }: {
   profiles: any[];
   setProfiles: Dispatch<SetStateAction<any[]>>;
   config: any;
@@ -19,7 +19,10 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
   /// когда оно совпадает с операцией этой вкладки.
   activeOp: string | null;
   setActiveOp: Dispatch<SetStateAction<string | null>>;
+  /// Внутри карточки канала: без внешней белой рамки/тени (не «карточка в карточке»).
+  embedded?: boolean;
 }) {
+  const gameFilter = Boolean(config?.game_filter);
   const [diag, setDiag] = useState<any>(null);
   const [testProgress, setTestProgress] = useState<{ total: number; done: number; current: string } | null>(null);
   // «Стоп» нажат: рвёт фронт-цикл по профилям и помечает Err-ответы бэкенда
@@ -74,7 +77,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           const outcome: any = await invoke("test_profile", {
             profileName: p.name,
             url,
-            gameFilter: config.game_filter
+            gameFilter
           });
           const secs = ((outcome.elapsed_ms ?? 0) / 1000).toFixed(1);
           if (outcome.ok) {
@@ -139,7 +142,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     appendEntry("Если какой-то инструмент не сработает — он будет пропущен, диагностика продолжится.", "info");
 
     try {
-      const report: any = await invoke("run_diagnostics", { url, gameFilter: config.game_filter });
+      const report: any = await invoke("run_diagnostics", { url, gameFilter });
       setDiag(report);
       appendLog("=== ДИАГНОСТИКА ЗАВЕРШЕНА ===");
       appendLog(`Отпечаток: ${report.fingerprint}`);
@@ -160,12 +163,18 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
   };
 
   return (
-    <div className="flex flex-col h-full gap-4">
-      <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+    <div className={embedded ? "flex flex-col gap-3" : "flex flex-col h-full gap-4"}>
+      <div className={embedded ? "" : "bg-white p-6 rounded-xl shadow-sm border border-gray-100"}>
         <h2 className="text-xl font-bold text-gray-800 mb-4">Профили обхода</h2>
         <p className="text-gray-500 mb-4 text-sm">
           Тестирование профилей и диагностика по домену. Конфигурация аргументов
-          winws хранится в profiles.json — открывается кнопкой с папкой.
+          движков обхода хранится в profiles.json — открывается кнопкой с папкой.
+        </p>
+        <p className="text-gray-500 mb-4 text-xs">
+          Тест идёт по всем профилям подряд (сейчас их 48: 23 на winws.exe и 25 на
+          winws2.exe/zapret2) — это несколько минут. У профилей 2.0.0 прогрев дольше
+          (winws2 поднимает Lua и блобы), поэтому первые секунды каждого такого
+          профиля не показательны.
         </p>
 
         <div className="flex gap-2 mb-4">
@@ -184,7 +193,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
         <div className="flex gap-3">
           <button
             onClick={() => runOp(setActiveOp, OP_PROFILE_TEST, runProfileTest)}
-            disabled={isTesting}
+            disabled={isTesting || !config}
             className="flex-1 flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
           >
             <Activity size={18} /> Тест профилей
@@ -200,7 +209,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           )}
           <button
             onClick={() => runOp(setActiveOp, OP_DIAGNOSTICS, runDiagnostics)}
-            disabled={isTesting}
+            disabled={isTesting || !config}
             className="flex-1 flex items-center justify-center gap-2 bg-rose-600 hover:bg-rose-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
           >
             <Stethoscope size={18} /> Диагностика + авто-профиль
@@ -298,7 +307,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
               <div className="bg-gray-100 text-gray-700 font-mono text-xs p-2 rounded break-all whitespace-pre-wrap mt-1">
                 {diag.generated_profile_args}
               </div>
-              <div className="text-xs text-gray-500 mt-1">Профиль уже добавлен в список и выбирается в вкладке «Управление».</div>
+              <div className="text-xs text-gray-500 mt-1">Профиль уже добавлен в список и выбирается в выпадающем списке DPI-профиля выше.</div>
             </div>
           )}
         </div>

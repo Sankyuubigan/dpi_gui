@@ -234,7 +234,7 @@ export default function ChannelCard({ p }: { p: any }) {
           </p>
           <p className="mt-1 text-xs text-amber-700">
             DPI-listener, пул портов и перехват работают только пока открыт ProxyHydra.
-            Процесс winws.exe переживает закрытие окна и усыновляется при следующем запуске.
+            Процесс обхода (winws.exe / winws2.exe) переживает закрытие окна и усыновляется при следующем запуске.
           </p>
           <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
             <span className="text-gray-600">Цель TCP probe:</span>
@@ -275,6 +275,9 @@ export default function ChannelCard({ p }: { p: any }) {
 
       <TypePanel p={p} />
       {c.supports_intercept && <InterceptBlock p={p} />}
+      {p.footer && (
+        <div className="mt-4 pt-4 border-t border-gray-200">{p.footer}</div>
+      )}
     </div>
   );
 }

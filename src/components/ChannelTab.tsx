@@ -1,16 +1,29 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
 import { Globe, FlaskConical, Loader2, RotateCcw } from "lucide-react";
 import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
+import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
 
-/** Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
- *  Канал нельзя создать/удалить — только включить. Перехват программ живёт
- *  внутри карточки и имеет СВОЙ список у каждого канала. PAC — выпадающий
- *  список «выключен | канал…» в шапке. Личное (профили, ключи) — только AppData. */
-export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }) {
+/// Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
+///  Канал нельзя создать/удалить — только включить. Перехват программ живёт
+///  внутри карточки и имеет СВОЙ список у каждого канала. PAC — выпадающий
+///  список «выключен | канал…» в шапке. Личное (профили, ключи) — только AppData.
+///  «Профили обхода» (21.12.26) — футер карточки DPI-канала, а не «Настройки».
+export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, setIsTesting, activeOp, setActiveOp }: {
+  /// init_app() завершён: только тогда можно читать config/profiles (гонка
+  /// холодного старта создавала провал get_config до миграции).
+  appReady: boolean;
+  logMsg: (msg: string) => void;
+  url: string;
+  setUrl: Dispatch<SetStateAction<string>>;
+  isTesting: boolean;
+  setIsTesting: Dispatch<SetStateAction<boolean>>;
+  activeOp: string | null;
+  setActiveOp: Dispatch<SetStateAction<string | null>>;
+}) {
   // Реестр каналов (`channels.json`): 7 фиксированных карточек, выбор PAC,
   // выбранный платный профиль, живой id.
   const [chState, setChState] = useState<any>(null);
@@ -182,7 +195,12 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
     invoke("get_profiles").then((p: any) => setProfiles(Array.isArray(p) ? p : [])).catch((e: any) => logMsg(`Канал: профили недоступны: ${e}`));
     invoke("channels_state").then(setChState).catch(() => {});
   }
-  useEffect(refreshRegistry, []);
+  useEffect(() => {
+    // config.json и profiles.json готовит init_app(); до appReady чтение
+    // вернуло бы провал миграции (см. App.tsx).
+    if (appReady) refreshRegistry();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appReady]);
 
   const hasCreds = Boolean(creds?.present);
   const hasWarpAccount = Boolean(warp?.present);
@@ -910,7 +928,28 @@ export default function ChannelTab({ logMsg }: { logMsg: (msg: string) => void }
 
           {/* СПРАВА: выбранный канал — настройки, включение, порт, панель типа, перехват. */}
           <div className="flex-1 min-w-0">
-            {selectedCard && <ChannelCard key={selectedCard.id} p={cardCtx(selectedCard)} />}
+            {selectedCard && (
+              <ChannelCard
+                key={selectedCard.id}
+                p={{
+                  ...cardCtx(selectedCard),
+                  footer: selectedCard.kind === "dpi" ? (
+                    <ProfilesSection
+                      embedded
+                      profiles={profiles}
+                      setProfiles={setProfiles}
+                      config={config}
+                      url={url}
+                      setUrl={setUrl}
+                      isTesting={isTesting}
+                      setIsTesting={setIsTesting}
+                      activeOp={activeOp}
+                      setActiveOp={setActiveOp}
+                    />
+                  ) : undefined,
+                }}
+              />
+            )}
           </div>
         </div>
       )}

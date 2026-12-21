@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import ChannelTab from "./components/ChannelTab";
 import SettingsTab from "./components/SettingsTab";
 import SiteFixTab from "./components/SiteFixTab";
-import ProfilesSection from "./components/ProfilesSection";
 import LogsPanel from "./components/LogsPanel";
 import { logFront, onLogMessage, readLogTail, initFrontendErrorCapture } from "@my-tauri-plugins/plugin-logs";
 
@@ -75,8 +74,10 @@ export interface AnalysisStatus {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("channel");
-  const [profiles, setProfiles] = useState<any[]>([]);
-  const [config, setConfig] = useState<any>({ selected_profile: "", game_filter: false });
+  // init_app() создаёт config.json и запускает merge-миграцию профилей.
+  // ChannelTab не должен читать get_config/get_profiles раньше него (гонка
+  // холодного старта), поэтому загрузка данных каналов ждёт appReady.
+  const [appReady, setAppReady] = useState(false);
   const [testingUrl, setTestingUrl] = useState("youtube.com");
   const [testingIsTesting, setTestingIsTesting] = useState(false);
   // Какая долгая операция идёт прямо сейчас (имена — src/ops.ts). Одновременно
@@ -214,13 +215,12 @@ export default function App() {
       try {
         await invoke("init_app");
         const loadedConfig: any = await invoke("get_config");
-        setConfig(loadedConfig);
-        const loadedProfiles: any[] = await invoke("get_profiles");
-        setProfiles(loadedProfiles);
 
         // Честный старт (инцидент 08.11.26 «исчезли профили»): молчаливая
         // пустота недопустима — в общий лог идёт факт загрузки с числом
         // профилей; при ошибке — её текст, а не пустой экран без причин.
+        // Профили читаем только для лога: их владелец — ChannelTab.
+        const loadedProfiles: any[] = await invoke("get_profiles");
         logMsg(
           `[Старт] Профили загружены: ${loadedProfiles.length} шт.; выбранный профиль: «${loadedConfig?.selected_profile || "—"}»`,
         );
@@ -228,6 +228,8 @@ export default function App() {
       } catch (e) {
         logMsg(`[Старт] ОШИБКА инициализации: ${e} — конфиг и профили не загружены.`);
         console.error("Initialization error:", e);
+      } finally {
+        setAppReady(true);
       }
     }
     init();
@@ -282,7 +284,16 @@ export default function App() {
       {/* Содержимое вкладок */}
       <div className="flex-1 overflow-auto p-4">
         {activeTab === "channel" && (
-          <ChannelTab logMsg={logMsg} />
+          <ChannelTab
+            appReady={appReady}
+            logMsg={logMsg}
+            url={testingUrl}
+            setUrl={setTestingUrl}
+            isTesting={testingIsTesting}
+            setIsTesting={setTestingIsTesting}
+            activeOp={activeOp}
+            setActiveOp={setActiveOp}
+          />
         )}
         {activeTab === "sitefix" && (
           <SiteFixTab
@@ -305,22 +316,7 @@ export default function App() {
           />
         )}
         {activeTab === "settings" && (
-          <div className="flex flex-col gap-4">
-            <SettingsTab />
-            {/* Секция «Профили обхода» (16.11.26: вкладка «Профили обхода»
-                убрана) — плашка целиком живёт в «Настройках» снизу. */}
-            <ProfilesSection
-              profiles={profiles}
-              setProfiles={setProfiles}
-              config={config}
-              url={testingUrl}
-              setUrl={setTestingUrl}
-              isTesting={testingIsTesting}
-              setIsTesting={setTestingIsTesting}
-              activeOp={activeOp}
-              setActiveOp={setActiveOp}
-            />
-          </div>
+          <SettingsTab />
         )}
         {activeTab === "logs" && (
           <div className="h-full flex flex-col">
