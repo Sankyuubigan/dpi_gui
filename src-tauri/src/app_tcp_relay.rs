@@ -361,7 +361,20 @@ mod tests {
         let relay_addr = SocketAddr::from(([127, 0, 0, 1], relay.local_addr().expect("relay addr").port()));
         let client = TcpStream::connect(relay_addr).expect("client connect");
         client.set_read_timeout(Some(Duration::from_secs(15))).expect("client timeout");
-        let (stream, _peer) = relay.accept().expect("relay accept");
+        // Слушатель релея неблокирующий (как в serve): на Windows connect может
+        // вернуться раньше, чем соединение попадёт в очередь accept — ждём его
+        // коротким ретраем вместо хрупкого однократного вызова.
+        let mut accepted = None;
+        for _ in 0..200 {
+            match relay.accept() {
+                Ok(pair) => { accepted = Some(pair); break; }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("relay accept: {}", e),
+            }
+        }
+        let (stream, _peer) = accepted.expect("relay accept: соединение не пришло за 2с");
         stream.set_nonblocking(false).expect("accepted socket blocking");
 
         let pump_job = std::thread::spawn(move || {
