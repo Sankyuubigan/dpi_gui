@@ -265,6 +265,10 @@ pub struct LiveWinws {
     /// WinwsScope в process.rs).
     pub scope: String,
     pub profile: String,
+    /// Движок обхода ("zapret1" | "zapret2"); старый live_state.json без поля
+    /// читается как None → zapret1.
+    #[serde(default)]
+    pub engine: Option<String>,
     pub pid: u32,
     pub creation_time: u64,
 }
@@ -324,12 +328,21 @@ pub fn remove_instance(id: &str) {
     }
 }
 
-/// Запись winws (успешный spawn). `scope_name` — serde-имя WinwsScope.
-pub fn record_winws(scope_name: &str, profile: &str, pid: u32, creation_time: u64) {
+/// Запись winws (успешный spawn/усыновление). `scope_name` — serde-имя
+/// WinwsScope, `engine` — ССОТ движка (пишется в live_state для усыновления
+/// и решения о переиспользовании процесса DPI-каналом).
+pub fn record_winws(
+    scope_name: &str,
+    profile: &str,
+    engine: crate::winws_engine::WinwsEngine,
+    pid: u32,
+    creation_time: u64,
+) {
     let mut st = load_live_state();
     st.winws = Some(LiveWinws {
         scope: scope_name.to_string(),
         profile: profile.to_string(),
+        engine: Some(engine.as_str().to_string()),
         pid,
         creation_time,
     });
@@ -446,6 +459,12 @@ mod tests {
             "--filter-tcp=443".into(),
         ];
         assert!(cmdline_has_scoped_pool(&args));
+        // zapret2: тот же пул приходит через --wf-raw-part=.
+        let args2: Vec<String> = vec![
+            "--wf-raw-part=(tcp and srcport 38100-38355)".into(),
+            "--filter-tcp=443".into(),
+        ];
+        assert!(cmdline_has_scoped_pool(&args2));
         let legacy: Vec<String> = vec!["--hostlist=auto".into(), "--filter-tcp=80,443".into()];
         assert!(!cmdline_has_scoped_pool(&legacy));
     }
@@ -473,6 +492,7 @@ mod tests {
             winws: Some(LiveWinws {
                 scope: "bounded_direct_ports".into(),
                 profile: "1.9.1 - General (ALT11)".into(),
+                engine: Some("zapret1".into()),
                 pid: 35960,
                 creation_time: 999,
             }),
@@ -480,6 +500,19 @@ mod tests {
         let text = serde_json::to_string_pretty(&st).unwrap();
         let back: LiveState = serde_json::from_str(&text).unwrap();
         assert_eq!(back, st);
+
+        // Старый live_state.json без поля engine читается как None (→ zapret1).
+        let legacy: LiveWinws = serde_json::from_str(
+            r#"{"scope":"bounded_direct_ports","profile":"1.9.1 - General","pid":1,"creation_time":2}"#,
+        )
+        .expect("старый формат без engine");
+        assert_eq!(legacy.engine, None);
+        // Новый формат с движком zapret2 сохраняет значение.
+        let with_engine: LiveWinws = serde_json::from_str(
+            r#"{"scope":"bounded_direct_ports","profile":"2.0.0 - General","engine":"zapret2","pid":1,"creation_time":2}"#,
+        )
+        .expect("формат с engine");
+        assert_eq!(with_engine.engine.as_deref(), Some("zapret2"));
 
         // Отсутствующий winws сериализуется в null, битый JSON — пустой реестр.
         let empty = LiveState::default();

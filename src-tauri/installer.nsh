@@ -1,11 +1,12 @@
 ; NSIS installer hooks for DPI_GUI.
 ; Перед копированием/удалением файлов гасим запущенное приложение и обход,
-; иначе winws.exe и загруженная служба WinDivert держат bin/WinDivert64.sys
-; заблокированным и установщик падает с "Error opening file for writing".
+; иначе winws.exe/winws2.exe и загруженная служба WinDivert держат
+; bin/WinDivert64.sys заблокированным и установщик падает с "Error opening file for writing".
 
 !macro StopDpiGui
   DetailPrint "Останавливаем DPI_GUI и WinDivert..."
   nsExec::Exec 'taskkill /F /IM winws.exe /T'
+  nsExec::Exec 'taskkill /F /IM winws2.exe /T'
   nsExec::Exec 'taskkill /F /IM dpi_gui.exe /T'
   ; Останавливаем службу драйвера WinDivert (имя зависит от версии winws)
   nsExec::Exec 'sc stop WinDivert'

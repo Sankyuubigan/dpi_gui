@@ -143,11 +143,16 @@ pub fn ensure_directories_and_files() -> Result<(), std::io::Error> {
         fs::write(&config_path, serde_json::to_string_pretty(&default_config).unwrap())?;
     }
 
-    // Генерация базовых списков. IPSet списки убраны за ненадобностью.
+    // Генерация базовых списков. IPSet-логика в zapret1 не используется, но
+    // профилям zapret2 (2.0.0) нужны файлы: --template=i --ipset-exclude и
+    // секции IP Quic/IP TLS с --ipset= (21.12.26). Пустой файл winws2 грузит
+    // как «0 ip/subnets», отсутствие — ошибка запуска.
     let files_to_create = vec![
         ("list-general.txt", "# General domains to bypass\n"),
         ("list-google.txt", "# Google domains to bypass\n"),
         ("list-exclude.txt", "# Domains to EXCLUDE from bypass\n"),
+        ("ipset-all.txt", "# IPSet для профилей zapret2 (2.0.0). Пусто = не используется.\n"),
+        ("ipset-exclude.txt", "# IPSet-исключения для профилей zapret2 (2.0.0).\n"),
     ];
 
     for (filename, content) in files_to_create {
@@ -250,20 +255,35 @@ pub fn read_profiles() -> Result<Vec<serde_json::Value>, std::io::Error> {
             // дефолтные профили НИКОГДА не появлялись. Теперь: каждый дефолт,
             // имя которого отсутствует в пользовательском файле, дописывается
             // В КОНЕЦ; существующие профили (включая автопрофиль диагностики)
-            // не трогаются ни разом — совпавшие по имени пропускаются.
-            let has: std::collections::HashSet<String> = parsed
-                .iter()
-                .filter_map(|p| p["name"].as_str().map(|s| s.to_string()))
-                .collect();
+            // не трогаются без явной метки.
+            //
+            // Метка `preset` (21.12.26): продуктовые пресеты (2.0.0) несут
+            // версию preset; если в пользовательском файле у одноимённой
+            // записи метка другая — запись заменяется дефолтной (иначе
+            // исправленные args испорченной конвертации никогда не доедут:
+            // совпадение по имени прежний merge пропускал). Пользовательские
+            // профили без `preset` не перезаписываются никогда.
             let mut merged = parsed;
             let mut changed = false;
             for d in &default_profiles {
-                match d["name"].as_str() {
-                    Some(name) if !has.contains(name) => {
+                let Some(name) = d["name"].as_str() else { continue };
+                let preset = d.get("preset").and_then(|v| v.as_str());
+                match merged
+                    .iter_mut()
+                    .find(|p| p["name"].as_str() == Some(name))
+                {
+                    None => {
                         merged.push(d.clone());
                         changed = true;
                     }
-                    _ => {}
+                    Some(existing) => {
+                        if let Some(preset) = preset {
+                            if existing.get("preset").and_then(|v| v.as_str()) != Some(preset) {
+                                *existing = d.clone();
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
             if changed {
@@ -515,8 +535,9 @@ mod tests {
 
     #[test]
     fn profiles_default_json_valid_unique_and_bins_exist() {
-        // Корпус дефолтных профилей (включая добавленные 1.10.4): JSON валиден,
-        // имена уникальны, мусор конвертации отсутствует, все .bin существуют.
+        // Корпус дефолтных профилей (1.9.1/1.10.4 + 2.0.0 на winws2): JSON валиден,
+        // имена уникальны, мусор конвертации отсутствует, все .bin/lua существуют,
+        // движок профиля валиден, а zapret2-аргументы не несут диалекта winws1.
         let profiles: Vec<serde_json::Value> = serde_json::from_str(include_str!("../profiles_default.json"))
             .expect("profiles_default.json обязан быть валидным JSON-массивом");
         assert!(!profiles.is_empty(), "дефолтный набор профилей не пуст");
@@ -527,6 +548,41 @@ mod tests {
         assert_eq!(uniq.len(), names.len(), "имена профилей уникальны: {:?}", names);
 
         let bin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("bin");
+        let z2_dir = bin_dir.join("zapret2");
+        let z2_lua_dir = z2_dir.join("lua");
+        let z2_bin_dir = z2_dir.join("bin");
+
+        // Бандл zapret2 обязан быть полным: blobs.lua грузит .bin целиком пачкой
+        // и падает, если хоть один файл отсутствует (winws_engine::ensure_runtime
+        // копирует всё, поэтому проверяем источник).
+        let mut blob_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut blob_files: Vec<String> = Vec::new();
+        let blobs_lua = std::fs::read_to_string(z2_lua_dir.join("blobs.lua"))
+            .expect("bin/zapret2/lua/blobs.lua на месте");
+        for line in blobs_lua.lines() {
+            let Some((key, val)) = line.split_once('=') else { continue };
+            let Some(q1) = val.find('"') else { continue };
+            let Some(q2) = val[q1 + 1..].find('"') else { continue };
+            let file = &val[q1 + 1..q1 + 1 + q2];
+            if !file.ends_with(".bin") {
+                continue;
+            }
+            let key = key.trim();
+            assert!(!key.is_empty(), "ключ блоба пуст: {}", line);
+            blob_names.insert(key.to_string());
+            blob_files.push(file.to_string());
+            blob_names.insert(file.trim_end_matches(".bin").to_string());
+        }
+        assert_eq!(blob_files.len(), 27, "blobs.lua объявляет 27 блобов (найдено {})", blob_files.len());
+        for file in &blob_files {
+            let path = z2_bin_dir.join(file);
+            let meta = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("bin/zapret2/bin/{} отсутствует: {}", file, e));
+            assert!(meta.len() > 0, "bin/zapret2/bin/{} пустой", file);
+        }
+        // fake_default_tls — встроенный блоб самого winws2.
+        blob_names.insert("fake_default_tls".to_string());
+
         for p in &profiles {
             let name = p["name"].as_str().unwrap_or("?");
             let args = p["args"].as_str().unwrap_or_else(|| panic!("{}: args — строка", name));
@@ -534,6 +590,8 @@ mod tests {
             for bad in ["%", "^", "user.txt"] {
                 assert!(!args.contains(bad), "{}: остался мусор конвертации «{}»", name, bad);
             }
+            let engine = crate::winws_engine::WinwsEngine::from_profile(p)
+                .unwrap_or_else(|e| panic!("{}: некорректное поле engine: {}", name, e));
             for (idx, _) in args.match_indices(".bin") {
                 // Имя файла — от предыдущей кавычки/пробела/равно до конца «.bin».
                 let end = idx + ".bin".len();
@@ -546,6 +604,72 @@ mod tests {
                 let path = bin_dir.join(rel);
                 assert!(path.exists(), "{}: файл {} отсутствует в bin/", name, start);
             }
+
+            if engine != crate::winws_engine::WinwsEngine::Zapret2 {
+                continue;
+            }
+
+            // --- Контракт zapret2-профиля (winws2 не понимает диалект winws1) ---
+            // `--template=`, `--import=`, `--ipset*` — НЕ winws1-эксклюзив: это
+            // штатные флаги winws2 (Flowseal 2.0.0 строит на них фильтры i/h),
+            // поэтому они разрешены (правка 21.12.26 после живой сверки).
+            for bad in ["--dpi-desync", "--wf-tcp=", "--wf-udp=", "--wf-raw="] {
+                assert!(
+                    !args.contains(bad),
+                    "{}: zapret2-профиль не должен нести winws1-флаг «{}»",
+                    name, bad
+                );
+            }
+            let tokens = shlex::split(args).unwrap_or_else(|| panic!("{}: аргументы парсятся", name));
+
+            // lua-файлы из --lua-init=@"{LUA_DIR}/x.lua" обязаны существовать в бандле;
+            // inline --lua-init="NAME=код" объявляет блоб/переменную прямо в профиле.
+            let mut inline_defs: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for tok in &tokens {
+                if let Some(rest) = tok.strip_prefix("--lua-init=@") {
+                    let file = rest.rsplit('/').next().unwrap_or(rest);
+                    assert!(
+                        z2_lua_dir.join(file).exists(),
+                        "{}: lua-файл {} отсутствует в bin/zapret2/lua/",
+                        name, file
+                    );
+                } else if let Some(rest) = tok.strip_prefix("--lua-init=") {
+                    if let Some((var, _)) = rest.split_once('=') {
+                        inline_defs.insert(var.trim().to_string());
+                    }
+                } else if let Some(rest) = tok.strip_prefix("--blob=") {
+                    if let Some((var, _)) = rest.split_once(':') {
+                        inline_defs.insert(var.trim().to_string());
+                    }
+                }
+            }
+
+            // Ссылки blob=/seqovl_pattern= обязаны резолвиться: blobs.lua ∪ inline ∪ builtin.
+            for tok in &tokens {
+                for field in ["blob=", "seqovl_pattern="] {
+                    let mut from = 0;
+                    while let Some(pos) = tok[from..].find(field) {
+                        let start = from + pos + field.len();
+                        let raw: String = tok[start..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !raw.is_empty() && !raw.starts_with("0x") {
+                            assert!(
+                                blob_names.contains(&raw) || inline_defs.contains(&raw),
+                                "{}: ссылка на неизвестный блоб «{}»",
+                                name, raw
+                            );
+                        }
+                        from = start;
+                    }
+                }
+            }
+            assert!(
+                args.contains("--wf-tcp-out=") || args.contains("--wf-udp-out="),
+                "{}: zapret2-профиль обязан задавать sniff-область --wf-*-out",
+                name
+            );
         }
     }
 
@@ -608,6 +732,90 @@ mod tests {
         .expect("profiles.json остаётся валидным JSON");
         assert_eq!(reread, merged, "файл совпадает с результатом merge");
         assert!(default_names.contains(&"1.10.4 - General (ALT12)"), "новый профиль в дефолтах");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_profiles_replaces_stale_preset_entries() {
+        // Метка `preset` (21.12.26): одноимённая пользовательская запись с
+        // ЧУЖИМ preset заменяется дефолтной (лечит испорченную конвертацию
+        // 2.0.0), но профиль без `preset` (юзерский или старый 1.9.1)
+        // не перезаписывается, даже если имя совпадает с дефолтом.
+        let _guard = ENV_LOCK.lock().expect("ENV_LOCK");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время системное")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dpi_gui_profiles_preset_{}", unique));
+        std::fs::create_dir_all(&dir).expect("создание временной папки");
+
+        let defaults: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../profiles_default.json")).expect("дефолтный JSON");
+        let preset_default = defaults
+            .iter()
+            .find(|p| p.get("preset").is_some())
+            .expect("в дефолтах есть preset-профиль 2.0.0");
+        let plain_default = defaults
+            .iter()
+            .find(|p| p.get("preset").is_none())
+            .expect("в дефолтах есть профиль без preset (1.9.1)");
+
+        // Старая установка: испорченная 2.0.0-запись с прежней меткой r1 и
+        // юзерская правка 1.9.1-профиля (без preset, args изменены руками).
+        let mut old_file = vec![
+            serde_json::json!({
+                "name": preset_default["name"],
+                "preset": "flowseal-2.0.0-r1",
+                "args": "--lua-desync=broken-conversion"
+            }),
+            serde_json::json!({
+                "name": plain_default["name"],
+                "args": "--hostlist=\"C:/my/list.txt\" --dpi-desync=fake"
+            }),
+        ];
+        std::fs::write(
+            dir.join("profiles.json"),
+            serde_json::to_string_pretty(&old_file).expect("сериализация старого файла"),
+        )
+        .expect("запись profiles.json");
+
+        std::env::set_var("DPI_GUI_APP_DIR", &dir);
+        let merged = read_profiles().expect("read_profiles без ошибок");
+        std::env::remove_var("DPI_GUI_APP_DIR");
+
+        let migrated = merged
+            .iter()
+            .find(|p| p["name"] == preset_default["name"])
+            .expect("preset-профиль на месте");
+        assert_eq!(
+            migrated, preset_default,
+            "устаревшая запись preset «{}» заменена дефолтной",
+            preset_default["name"]
+        );
+        let untouched = merged
+            .iter()
+            .find(|p| p["name"] == plain_default["name"])
+            .expect("профиль без preset на месте");
+        assert_eq!(
+            untouched["args"], "--hostlist=\"C:/my/list.txt\" --dpi-desync=fake",
+            "профиль без `preset` не перезаписывается"
+        );
+        assert!(
+            merged
+                .iter()
+                .find(|p| p["name"] == plain_default["name"])
+                .and_then(|p| p.get("preset"))
+                .is_none(),
+            "миграция не дописывает preset юзерской записи"
+        );
+
+        // Повторный вызов идемпотентен.
+        std::env::set_var("DPI_GUI_APP_DIR", &dir);
+        let merged2 = read_profiles().expect("повторный read_profiles без ошибок");
+        std::env::remove_var("DPI_GUI_APP_DIR");
+        assert_eq!(merged2, merged, "повторный вызов ничего не меняет");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

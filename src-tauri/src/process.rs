@@ -7,7 +7,10 @@ use std::thread;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 use crate::config;
+use crate::winws_engine::WinwsEngine;
 
+/// Имя exe движка zapret1 (корень бандла bin/ и runtime/). Zapret2 живёт в
+/// изолированной папке zapret2/ — см. winws_engine.rs (ССОТ движков).
 const WINWS_EXE: &str = "winws.exe";
 // Флаг для скрытия окна консоли в Windows
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -102,18 +105,17 @@ pub fn runtime_file(rel: &str) -> Result<PathBuf, String> {
     Ok(dst)
 }
 
-/// Runtime-копия winws одним набором: DLL грузит драйвер из своей папки —
-/// winws.exe, WinDivert64.sys и WinDivert.dll обязаны лежать рядом.
+/// Runtime-копия winws (zapret1) одним набором: DLL грузит драйвер из своей
+/// папки — winws.exe, WinDivert64.sys и WinDivert.dll обязаны лежать рядом.
+/// Для zapret2 — `WinwsEngine::Zapret2.ensure_runtime()` (изолированный
+/// runtime/zapret2/ с lua/ и bin/).
 pub fn runtime_winws() -> Result<PathBuf, String> {
     // cygwin1.dll — winws.exe собран под cygwin (PE-импорт cygwin1.dll,
     // 80 функций: cygwin_detach_dll, cygwin_internal…). Без неё winws падает
     // с 0xC0000135 (STATUS_DLL_NOT_FOUND) на свежей машине, где Psiphon/AWG
     // ни разу не запускались (cygwin1.dll клал только runtime_aether).
     // Инцидент 24.11.26 (машина zongo): «система не обнаружила cygwin1.dll».
-    for rel in [WINWS_EXE, "cygwin1.dll", "WinDivert64.sys", "WinDivert.dll"] {
-        runtime_file(rel)?;
-    }
-    Ok(runtime_dir().join(WINWS_EXE))
+    WinwsEngine::Zapret1.ensure_runtime()
 }
 
 /// Режим резолва аргументов winws. `Hostlist` — обычный обход по доменным
@@ -144,6 +146,11 @@ static WINWS_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// GUI winws гасится только по совпадению (pid, creation_time) — защита от
 /// переиспользования PID. 0 = не установлен (Spawned эпохи до 09 / тесты).
 static WINWS_CHILD_CT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Движок текущего владельца (0 = zapret1, 1 = zapret2) и имя профиля.
+/// Нужны dpi_channel: переиспользовать живой scoped-процесс можно только при
+/// совпадении (engine, profile) целиком.
+static WINWS_ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static WINWS_PROFILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Текущий владелец winws как (pid, creation_time); pid=0 — владельца нет.
 pub fn owned_winws() -> (u32, u64) {
@@ -151,6 +158,27 @@ pub fn owned_winws() -> (u32, u64) {
         WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst),
         WINWS_CHILD_CT.load(std::sync::atomic::Ordering::SeqCst),
     )
+}
+
+pub fn owned_winws_engine() -> WinwsEngine {
+    match WINWS_ENGINE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => WinwsEngine::Zapret2,
+        _ => WinwsEngine::Zapret1,
+    }
+}
+
+pub fn owned_winws_profile() -> String {
+    WINWS_PROFILE.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+fn set_owned_winws_meta(engine: WinwsEngine, profile: &str) {
+    WINWS_ENGINE.store(
+        if engine == WinwsEngine::Zapret2 { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    if let Ok(mut slot) = WINWS_PROFILE.lock() {
+        *slot = profile.to_string();
+    }
 }
 
 fn set_owned_winws(pid: u32, ct: u64) {
@@ -161,6 +189,10 @@ fn set_owned_winws(pid: u32, ct: u64) {
 fn clear_owned_winws() {
     WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
     WINWS_CHILD_CT.store(0, std::sync::atomic::Ordering::SeqCst);
+    WINWS_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = WINWS_PROFILE.lock() {
+        slot.clear();
+    }
 }
 
 /// Serde-имя scope для live_state.json (совпадает с rename_all у enum выше:
@@ -195,10 +227,22 @@ pub fn winws_scope() -> WinwsScope {
 }
 
 
+/// Контекст резолва аргументов: пути бандла/списков/lua, движок и режим.
+/// Чистое ядро без AppHandle — юнит-тесты корпуса профилей гоняют его напрямую.
+struct ResolveCtx<'a> {
+    lists_dir: &'a str,
+    bin_dir: &'a str,
+    /// Абсолютный путь к runtime/zapret2/lua (пусто для zapret1).
+    lua_dir: &'a str,
+    dpi_bypass: bool,
+    engine: WinwsEngine,
+    mode: ResolveMode,
+}
+
 /// Чистое ядро resolve_args без AppHandle: плейсхолдеры → пути, ipset-аргументы
 /// вырезаются, после каждого пользовательского hostlist-аргумента дописывается
 /// дефолтный список. Возвращает итоговые аргументы и список вырезанных
-/// ipset-аргументов (вызывающая сторона логирует их при !quiet). Чистота нужна
+/// аргументов (вызывающая сторона логирует их при !quiet). Чистота нужна
 /// для юнит-теста корпуса профилей (PRP §5.4): AppHandle в тест не пробросить.
 fn resolve_args_core(
     raw_args_template: &str,
@@ -210,6 +254,7 @@ fn resolve_args_core(
     resolve_args_core_mode(raw_args_template, game_filter, lists_dir, bin_dir, dpi_bypass, ResolveMode::Hostlist)
 }
 
+/// Тонкая обёртка для zapret1 (существующие тесты/контракт не меняются).
 fn resolve_args_core_mode(
     raw_args_template: &str,
     game_filter: bool,
@@ -218,13 +263,57 @@ fn resolve_args_core_mode(
     dpi_bypass: bool,
     mode: ResolveMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    resolve_args_core_mode_for_engine(
+        raw_args_template, game_filter, lists_dir, bin_dir, "", dpi_bypass, WinwsEngine::Zapret1, mode,
+    )
+}
+
+/// Резолвер, знающий диалект движка. Различия:
+/// - `{LUA_DIR}` подставляется только для zapret2 (абсолютный runtime/zapret2/lua);
+/// - в AppPorts zapret1 добавляет `--wf-raw=<filter>` + `--wf-l3=ipv4` и режет
+///   все `--hostlist*`/`--ipset*`; zapret2 добавляет `--wf-raw-part=<filter>`
+///   (без wf-l3) и режет ТОЛЬКО packet-фильтры `--wf-*`, а хостлисты/ipset
+///   оставляет: в zapret2 они — часть стратегии (секции, `--import=h`,
+///   `--template=i`); вырезание ломало даже discord (живой прогон 21.12.26).
+fn resolve_args_core_mode_for_engine(
+    raw_args_template: &str,
+    game_filter: bool,
+    lists_dir: &str,
+    bin_dir: &str,
+    lua_dir: &str,
+    dpi_bypass: bool,
+    engine: WinwsEngine,
+    mode: ResolveMode,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    resolve_args_engine(
+        raw_args_template,
+        game_filter,
+        &ResolveCtx { lists_dir, bin_dir, lua_dir, dpi_bypass, engine, mode },
+    )
+}
+
+fn resolve_args_engine(
+    raw_args_template: &str,
+    game_filter: bool,
+    ctx: &ResolveCtx<'_>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let lists_dir = ctx.lists_dir;
+    let bin_dir = ctx.bin_dir;
+    let dpi_bypass = ctx.dpi_bypass;
+    let mode = ctx.mode;
     let game_ports = if game_filter { "1024-65535" } else { "12" };
 
-    let raw_args = raw_args_template
+    let mut raw_args = raw_args_template
         .replace("{LISTS_DIR}", lists_dir)
         .replace("{BIN_DIR}", bin_dir)
         .replace("{EXCLUDE_DIR}", lists_dir)
         .replace("{GAME_FILTER}", game_ports);
+    if raw_args.contains("{LUA_DIR}") {
+        if ctx.lua_dir.is_empty() {
+            return Err("плейсхолдер {LUA_DIR} допустим только для движка zapret2".to_string());
+        }
+        raw_args = raw_args.replace("{LUA_DIR}", ctx.lua_dir);
+    }
 
     let parsed_args = match shlex::split(&raw_args) {
         Some(a) => a,
@@ -246,27 +335,56 @@ fn resolve_args_core_mode(
     let channel_exclude_arg = format!("--hostlist-exclude={}/defaults/channel-exclude.txt", lists_dir);
 
     if mode == ResolveMode::AppPorts {
-        final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
-        final_args.push("--wf-l3=ipv4".into());
+        match ctx.engine {
+            WinwsEngine::Zapret1 => {
+                final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
+                final_args.push("--wf-l3=ipv4".into());
+            }
+            WinwsEngine::Zapret2 => {
+                // У winws2 нет --wf-l3; сужение sniff-области — --wf-raw-part.
+                final_args.push(format!("--wf-raw-part={}", crate::dpi_direct::windivert_raw_filter()));
+            }
+        }
     }
     for arg in parsed_args {
+        let is_scoped_wf = mode == ResolveMode::AppPorts
+            && (arg.starts_with("--wf-tcp=")
+                || arg.starts_with("--wf-udp=")
+                || arg.starts_with("--wf-raw=")
+                || arg.starts_with("--wf-filter-lan")
+                || (ctx.engine == WinwsEngine::Zapret2
+                    && (arg.starts_with("--wf-tcp-out=")
+                        || arg.starts_with("--wf-udp-out=")
+                        || arg.starts_with("--wf-tcp-in=")
+                        || arg.starts_with("--wf-udp-in=")
+                        || arg.starts_with("--wf-raw-part="))));
+        let is_hostlist_stripped = match mode {
+            ResolveMode::Hostlist => false,
+            ResolveMode::AllTraffic => arg.starts_with("--hostlist"),
+            ResolveMode::AppPorts => match ctx.engine {
+                WinwsEngine::Zapret1 => arg.starts_with("--hostlist"),
+                // zapret2: файловые хостлисты НЕ режем (21.12.26, живой прогон):
+                // в zapret2 хостлисты — часть стратегии (секции + --import=h).
+                // Без них multisplit применялся ко всему TLS:443 и «2.0.0 - General»
+                // ломал даже discord (эталон Flowseal на том же стенде даёт 200).
+                WinwsEngine::Zapret2 => false,
+            },
+        };
         // Полный raw-filter сам исключает локальные адреса. Аргументы
         // --filter-tcp/--filter-udp — DESTINATION внутри профильных секций,
         // их нельзя терять при сужении SNIFF-области до direct source ports.
-        if mode != ResolveMode::Hostlist
-            && (arg.starts_with("--hostlist")
-                || (mode == ResolveMode::AppPorts
-                    && (arg.starts_with("--wf-tcp=")
-                        || arg.starts_with("--wf-udp=")
-                        || arg.starts_with("--wf-raw=")
-                        || arg.starts_with("--wf-filter-lan")))
-                ) {
+        if is_hostlist_stripped || is_scoped_wf {
             skipped_args.push(arg);
             continue;
         }
 
-        // Мы жестко вырезаем логику IPSet, чтобы не зависеть от лишних файлов
-        if arg.starts_with("--ipset=") || arg.starts_with("--ipset-exclude=") {
+        // zapret1: IPSet-логику жёстко вырезаем, чтобы не зависеть от лишних
+        // файлов. zapret2: ipset — часть стратегий 2.0.0 (--template=i,
+        // --ipset-exclude, секции IP Quic/IP TLS), без них профиль ведёт себя
+        // иначе (21.12.26, живой прогон). Файлы гарантирует config.rs.
+        if ctx.engine == WinwsEngine::Zapret1
+            && (arg.starts_with("--ipset=") || arg.starts_with("--ipset-exclude="))
+        {
             skipped_args.push(arg);
             continue;
         }
@@ -303,14 +421,33 @@ fn resolve_args_core_mode(
     Ok((final_args, skipped_args))
 }
 
+/// Абсолютный путь к runtime-папке lua движка (для zapret2 — runtime/zapret2/lua;
+/// для zapret1 пусто: плейсхолдер {LUA_DIR} ему запрещён).
+fn lua_dir_for(engine: WinwsEngine) -> String {
+    match engine {
+        WinwsEngine::Zapret1 => String::new(),
+        WinwsEngine::Zapret2 => engine
+            .runtime_dir()
+            .join("lua")
+            .to_string_lossy()
+            .replace("\\", "/"),
+    }
+}
+
 /// Строит итоговый список аргументов winws из шаблона (с плейсхолдерами).
 /// Вынесено отдельно, чтобы переиспользоваться и для запуска по имени профиля,
 /// и для запуска произвольного шаблона (диагностика).
 ///
 /// В тихом режиме (`quiet`) не сыпем служебные строки «ПРОПУСК АРГУМЕНТА» и
 /// «Итоговые аргументы», чтобы логи тестов/диагностики оставались чистыми.
-fn resolve_args(app: &AppHandle, raw_args_template: &str, game_filter: bool, quiet: bool) -> Result<Vec<String>, String> {
-    resolve_args_with_mode(app, raw_args_template, game_filter, quiet, ResolveMode::Hostlist)
+fn resolve_args(
+    app: &AppHandle,
+    raw_args_template: &str,
+    game_filter: bool,
+    quiet: bool,
+    engine: WinwsEngine,
+) -> Result<Vec<String>, String> {
+    resolve_args_with_mode(app, raw_args_template, game_filter, quiet, ResolveMode::Hostlist, engine)
 }
 
 fn resolve_args_with_mode(
@@ -319,16 +456,19 @@ fn resolve_args_with_mode(
     game_filter: bool,
     quiet: bool,
     mode: ResolveMode,
+    engine: WinwsEngine,
 ) -> Result<Vec<String>, String> {
     let app_dir = config::get_app_dir();
     let lists_dir = app_dir.join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
+    let lua_dir = lua_dir_for(engine);
 
     // Настройки hostlist/placeholders принадлежат выбранному DPI-профилю.
     // channel-exclude по-прежнему добавляется в resolve_args_core_mode только
     // для защиты адресов самих прокси-узлов, не для выборки сайтов в канал.
-    let (final_args, skipped_args) =
-        resolve_args_core_mode(raw_args_template, game_filter, &lists_dir, &bin_dir, true, mode)?;
+    let (final_args, skipped_args) = resolve_args_core_mode_for_engine(
+        raw_args_template, game_filter, &lists_dir, &bin_dir, &lua_dir, true, engine, mode,
+    )?;
 
     if !quiet {
         for arg in &skipped_args {
@@ -343,7 +483,14 @@ fn resolve_args_with_mode(
 /// Собственно запуск winws с готовым списком аргументов.
 static WINWS_LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: WinwsScope) -> Result<String, String> {
+fn spawn_winws(
+    app: &AppHandle,
+    final_args: Vec<String>,
+    quiet: bool,
+    scope: WinwsScope,
+    engine: WinwsEngine,
+    profile_name: &str,
+) -> Result<String, String> {
     let _guard = WINWS_LIFECYCLE.lock()
         .map_err(|_| "состояние процессов winws повреждено".to_string())?;
     let scoped_ports = scope == WinwsScope::BoundedDirectPorts;
@@ -356,14 +503,26 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
         }
         if is_winws_running() {
             // Своё усыновлённое — НЕ чужое (09): живой runtime-winws,
-            // уже записанный владельцем, усыновлён при init_app — просто
-            // переиспользуем его вместо отказа «другой winws».
+            // уже записанный владельцем, усыновлён при init_app — переиспользуем
+            // ТОЛЬКО при совпадении движка и профиля (иначе смена профиля на
+            // живом DPI-канале молча оставляла бы старый процесс).
             let (owner_pid, _) = owned_winws();
-            if owner_pid != 0 && owned_winws_is_running() && winws_scope() == WinwsScope::BoundedDirectPorts {
-                log::info!("[winws] scoped spawn: жив усыновлённый winws PID {} — переиспользую, не пересоздаю", owner_pid);
+            if owner_pid != 0
+                && owned_winws_is_running()
+                && winws_scope() == WinwsScope::BoundedDirectPorts
+                && owned_winws_engine() == engine
+                && owned_winws_profile() == profile_name
+            {
+                log::info!(
+                    "[winws] scoped spawn: жив усыновлённый {} PID {} (профиль «{}») — переиспользую, не пересоздаю",
+                    engine.exe_name(), owner_pid, profile_name
+                );
                 return Ok(format!("Переиспользован существующий scoped winws. PID: {}", owner_pid));
             }
-            return Err("обнаружен другой winws.exe; DPI не будет его останавливать".into());
+            return Err(format!(
+                "обнаружен другой {}; DPI не будет его останавливать",
+                engine.exe_name()
+            ));
         }
     } else {
         // Проверка под process-lock, не только в UI: legacy запуск не может
@@ -374,18 +533,18 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
         stop_winws_locked()?;
     }
     let _ = app.emit("log", "Старые процессы остановлены. Запускаем новый...".to_string());
-    let _ = app.emit("log", "Старые процессы остановлены. Запускаем новый...".to_string());
 
-    // Исполняется из runtime-копии (AppData/runtime), а не из бандла: живой
-    // обход не лочит winws.exe/WinDivert* — сборка/обновление не падают
-    // os error 32 (инцидент 22.11.26). Фейки в args — абсолютные пути
-    // (контракт resolve_args_core, тест corpus_fake_bin_paths_are_absolute),
-    // cwd на них не влияет.
-    let winws_path = runtime_winws()?;
+    // Исполняется из runtime-копии (AppData/runtime для zapret1,
+    // AppData/runtime/zapret2 для zapret2), а не из бандла: живой обход не
+    // лочит winws.exe/winws2.exe/WinDivert* — сборка/обновление не падают
+    // os error 32 (инцидент 22.11.26). Для zapret2 весь комплект (exe, DLL,
+    // lua/, bin/ с 27 блобами) синхронизируется ensure_runtime; current_dir =
+    // runtime/zapret2, чтобы blobs.lua нашёл блобы через "bin/" и "$EXEDIR/bin/".
+    let winws_path = engine.ensure_runtime()?;
 
     let mut child = Command::new(&winws_path)
         .args(&final_args)
-        .current_dir(runtime_dir())
+        .current_dir(engine.runtime_dir())
         .creation_flags(CREATE_NO_WINDOW) // Не показывать консоль!
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -399,8 +558,9 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
     std::thread::sleep(std::time::Duration::from_millis(200));
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!(
-            "winws запустился из {} но мгновенно упал (код {:?}). \
+            "{} запустился из {} но мгновенно упал (код {:?}). \
 Возможные причины: cygwin1.dll не найдена (антивирус?), кривой профиль, или WinDivert заблокирован.",
+            engine.exe_name(),
             winws_path.display(),
             status.code()
         ));
@@ -410,23 +570,42 @@ fn spawn_winws(app: &AppHandle, final_args: Vec<String>, quiet: bool, scope: Win
     let pid = child.id();
     let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
     set_owned_winws(pid, ct);
+    set_owned_winws_meta(engine, profile_name);
     // Реестр усыновления (09 Блок 1.3): следующая GUI найдёт этот winws по
     // точному runtime-пути и (pid, creation_time), даже если мы умрём по
-    // внешнему kill. Профиль здесь не знаем (spawn_winws вызывается из
-    // нескольких мест) — profile_name прокинут вызывающие в live_state.
-    crate::proc_own::record_winws(winws_scope_name(scope), "", pid, ct);
+    // внешнему kill. Профиль и движок пишутся в live_state — по ним
+    // dpi_channel решает, переиспользовать ли процесс.
+    crate::proc_own::record_winws(winws_scope_name(scope), profile_name, engine, pid, ct);
     let _ = app.emit("log", format!("Процесс запущен успешно. PID: {}", pid));
     // Аудит 07 (Q-аудит process.rs): фактическая командная строка winws в логе —
     // видно --wf-raw scoped-фильтр/профиль и отсутствие потерянных --filter-*.
-    log::info!("[winws] scope={:?} args={}", if scoped_ports { "BoundedDirectPorts" } else { "Legacy" }, final_args.join(" "));
+    log::info!(
+        "[winws] engine={} exe={} scope={:?} profile=\"{}\" args={}",
+        engine.as_str(),
+        engine.exe_name(),
+        if scoped_ports { "BoundedDirectPorts" } else { "Legacy" },
+        profile_name,
+        final_args.join(" ")
+    );
 
     // Автомонитор блокировок (PRP «21.10.26»): фоновый sniff-детектор.
     // Запускается только для обычного (не-тихого) запуска — тихий режим
     // используется тестами профилей и диагностикой, чтобы не плодить ложные детекции.
+    // Для zapret2 отключён честно: фильтр фейков (fake_payloads.rs) понимает
+    // только аргументы zapret1, без него монитор давал бы фантомные блокировки.
     // Ошибка Err уже несёт свой префикс «[Автомонитор]» — не дублируем его в логе.
     if !quiet && !scoped_ports {
-        if let Err(e) = crate::domain_monitor::start_domain_monitor(app.clone(), &final_args) {
-            let _ = app.emit("log", e);
+        match engine {
+            WinwsEngine::Zapret1 => {
+                if let Err(e) = crate::domain_monitor::start_domain_monitor(app.clone(), &final_args) {
+                    let _ = app.emit("log", e);
+                }
+            }
+            WinwsEngine::Zapret2 => {
+                let notice = "[Автомонитор] Для движка zapret2 отключён (фильтр фейков пока поддерживает только zapret1)";
+                let _ = app.emit("log", notice.to_string());
+                log::info!("{}", notice);
+            }
         }
     }
 
@@ -475,10 +654,12 @@ fn start_winws_inner(app: AppHandle, profile_name: &str, game_filter: bool, quie
 
     let profile = profiles.iter().find(|p| p["name"] == profile_name)
         .ok_or("Профиль не найден")?;
+    let engine = WinwsEngine::from_profile(profile)
+        .map_err(|e| format!("Профиль «{}»: {}", profile_name, e))?;
 
     let args_template = profile["args"].as_str().unwrap_or("");
-    let final_args = resolve_args(&app, args_template, game_filter, quiet)?;
-    spawn_winws(&app, final_args, quiet, WinwsScope::Hostlist)
+    let final_args = resolve_args(&app, args_template, game_filter, quiet, engine)?;
+    spawn_winws(&app, final_args, quiet, WinwsScope::Hostlist, engine, profile_name)
 }
 
 /// DPI-канал «всё подряд без доменов»: выбранный профиль применяется ко всему
@@ -487,18 +668,21 @@ pub fn start_winws_all_traffic(app: &AppHandle, profile_name: &str) -> Result<St
     let profiles = config::read_profiles().map_err(|e| e.to_string())?;
     let profile = profiles.iter().find(|p| p["name"] == profile_name)
         .ok_or("Профиль DPI не найден")?;
+    let engine = WinwsEngine::from_profile(profile)
+        .map_err(|e| format!("Профиль «{}»: {}", profile_name, e))?;
     let args_template = profile["args"].as_str().unwrap_or("");
     let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
+    let lua_dir = lua_dir_for(engine);
     // dpi_bypass=true: не аппендим списки; режим AllTraffic сам вырежет hostlist.
-    let (final_args, _) = resolve_args_core_mode(
-        args_template, true, &lists_dir, &bin_dir, true, ResolveMode::AllTraffic,
+    let (final_args, _) = resolve_args_core_mode_for_engine(
+        args_template, true, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AllTraffic,
     )?;
-    spawn_winws(app, final_args, false, WinwsScope::AllTraffic)
+    spawn_winws(app, final_args, false, WinwsScope::AllTraffic, engine, profile_name)
 }
 
 /// Per-app DPI: обычные портовые и hostlist-фильтры профиля не участвуют.
-/// wf-raw ограничивает только прямые исходящие сокеты нашего relay.
+/// wf-raw / wf-raw-part ограничивает только прямые исходящие сокеты нашего relay.
 pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<String, String> {
     // До остановки старого winws/прокси-релеев: занятый пул = чистый отказ
     // без каких-либо изменений работающего DPI/перехватов пользователя.
@@ -506,18 +690,33 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
     let profiles = config::read_profiles().map_err(|e| e.to_string())?;
     let profile = profiles.iter().find(|p| p["name"] == profile_name)
         .ok_or("Профиль DPI не найден")?;
+    let engine = WinwsEngine::from_profile(profile)
+        .map_err(|e| format!("Профиль «{}»: {}", profile_name, e))?;
     let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
-    let (final_args, _) = resolve_args_core_mode(
-        profile["args"].as_str().unwrap_or(""), true, &lists_dir, &bin_dir, true, ResolveMode::AppPorts,
+    let lua_dir = lua_dir_for(engine);
+    let (final_args, _) = resolve_args_core_mode_for_engine(
+        profile["args"].as_str().unwrap_or(""), true, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AppPorts,
     )?;
-    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts)
+    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name)
 }
 
-/// Тихий запуск произвольного шаблона аргументов (используется диагностикой).
+/// Тихий запуск произвольного шаблона аргументов (используется диагностикой;
+/// легаси-техники диагностики — всегда zapret1).
 pub fn start_winws_custom_quiet(app: AppHandle, raw_args_template: &str, game_filter: bool) -> Result<String, String> {
-    let final_args = resolve_args(&app, raw_args_template, game_filter, true)?;
-    spawn_winws(&app, final_args, true, WinwsScope::Hostlist)
+    start_winws_custom_quiet_for_engine(app, raw_args_template, game_filter, WinwsEngine::Zapret1)
+}
+
+/// Тихий запуск произвольного шаблона на выбранном движке (проверка клона
+/// 2.0.0-профиля в диагностике обязана идти под winws2, а не winws1).
+pub fn start_winws_custom_quiet_for_engine(
+    app: AppHandle,
+    raw_args_template: &str,
+    game_filter: bool,
+    engine: WinwsEngine,
+) -> Result<String, String> {
+    let final_args = resolve_args(&app, raw_args_template, game_filter, true, engine)?;
+    spawn_winws(&app, final_args, true, WinwsScope::Hostlist, engine, "")
 }
 
 pub fn stop_winws() -> Result<String, String> {
@@ -539,11 +738,14 @@ fn stop_winws_locked() -> Result<String, String> {
     // спеца 29.11.26) и новые хендлы не откроются.
     crate::app_capture::stop();
 
-    // Останавливаем скрыто, без моргания окон консоли
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", WINWS_EXE])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    // Останавливаем скрыто, без моргания окон консоли. Гасим exe ОБОИХ
+    // движков (winws.exe / winws2.exe): остановка обхода — общий жест.
+    for engine in WinwsEngine::ALL {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", engine.exe_name()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "WinDivert.exe"]) // На всякий случай
@@ -602,7 +804,11 @@ fn stop_winws_for_apps_locked() -> Result<String, String> {
         if ct != 0 {
             crate::proc_own::terminate_by_pid(pid, ct);
             if owned_winws_is_running() {
-                Some(format!("terminate по (pid={}, ct) не завершил winws", pid))
+                Some(format!(
+                    "terminate по (pid={}, ct) не завершил {}",
+                    pid,
+                    owned_winws_engine().exe_name()
+                ))
             } else {
                 None
             }
@@ -646,8 +852,8 @@ fn stop_windivert_when_unused() {
     let handles = crate::app_capture::WINDIVERT_HANDLES.load(std::sync::atomic::Ordering::SeqCst);
     if handles != 0 { return; }
     if is_winws_running() {
-        // Другой winws может пользоваться общей службой: scoped stop её не трогает.
-        log::warn!("[DPI] WinDivert оставлен: в системе есть другой winws.exe");
+        // Другой winws/winws2 может пользоваться общей службой: scoped stop её не трогает.
+        log::warn!("[DPI] WinDivert оставлен: в системе есть другой winws.exe/winws2.exe");
         return;
     }
     stop_windivert_services();
@@ -703,27 +909,26 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
     if is_winws_for_apps_running() || owned_winws().0 != 0 {
         return None;
     }
-    let expected_exe = runtime_dir().join(WINWS_EXE);
     let mut sys = System::new_all();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
-    let mut found: Option<(u32, Vec<String>)> = None;
+    let mut found: Option<(WinwsEngine, u32, Vec<String>)> = None;
     for process in sys.processes().values() {
+        let name = process.name().to_string_lossy();
+        let Some(engine) = WinwsEngine::engine_of_process_name(&name) else {
+            continue;
+        };
+        let expected_exe = engine.runtime_exe();
         if !crate::proc_own::exe_path_matches(process.exe(), &expected_exe) {
-            let is_winws = process
-                .name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(WINWS_EXE);
-            if is_winws {
-                log::info!(
-                    "[adopt] winws.exe PID {} пропущен: путь {} не совпадает с runtime {}",
-                    process.pid().as_u32(),
-                    process
-                        .exe()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<недоступен>".to_string()),
-                    expected_exe.display()
-                );
-            }
+            log::info!(
+                "[adopt] {} PID {} пропущен: путь {} не совпадает с runtime {}",
+                engine.exe_name(),
+                process.pid().as_u32(),
+                process
+                    .exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<недоступен>".to_string()),
+                expected_exe.display()
+            );
             continue;
         }
         let args: Vec<String> = process
@@ -731,10 +936,10 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        found = Some((process.pid().as_u32(), args));
+        found = Some((engine, process.pid().as_u32(), args));
         break;
     }
-    let (pid, args) = found?;
+    let (engine, pid, args) = found?;
     let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
 
     let live = crate::proc_own::load_live_state();
@@ -742,11 +947,21 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
         .winws
         .as_ref()
         .and_then(|w| winws_scope_from_name(&w.scope));
-    let live_profile = live
+    // Профиль из live_state принимаем только если он от того же движка
+    // (старый live_state без engine = zapret1): чужой профиль хуже пустого.
+    let live_engine_matches = live
         .winws
         .as_ref()
-        .map(|w| w.profile.clone())
-        .unwrap_or_default();
+        .map(|w| match w.engine.as_deref() {
+            None | Some("") => engine == WinwsEngine::Zapret1,
+            Some(name) => WinwsEngine::from_name(name).ok() == Some(engine),
+        })
+        .unwrap_or(false);
+    let live_profile = if live_engine_matches {
+        live.winws.as_ref().map(|w| w.profile.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let scope = if crate::proc_own::cmdline_has_scoped_pool(&args) {
         WinwsScope::BoundedDirectPorts
@@ -756,20 +971,25 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
 
     WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
     set_owned_winws(pid, ct);
-    crate::proc_own::record_winws(winws_scope_name(scope), &live_profile, pid, ct);
+    set_owned_winws_meta(engine, &live_profile);
+    crate::proc_own::record_winws(winws_scope_name(scope), &live_profile, engine, pid, ct);
     let _ = app.emit(
         "log",
         format!(
-            "[adopt] winws усыновлён (runtime PID {}, scope {}) — процесс НЕ перезапускался",
+            "[adopt] {} усыновлён (runtime PID {}, scope {}) — процесс НЕ перезапускался",
+            engine.exe_name(),
             pid,
             winws_scope_name(scope)
         ),
     );
     log::info!(
-        "[adopt] winws усыновлён: pid={} ct={} scope={} args={}",
+        "[adopt] {} усыновлён: pid={} ct={} engine={} scope={} profile=\"{}\" args={}",
+        engine.exe_name(),
         pid,
         ct,
+        engine.as_str(),
         winws_scope_name(scope),
+        live_profile,
         args.join(" ")
     );
     Some(pid)
@@ -827,17 +1047,18 @@ fn is_windivert_service_running() -> bool {
     false
 }
 
-/// Активен ли обход. Честность (core §2.2): обход — это живой процесс winws.exe,
-/// и НИЧЕГО больше. Драйвер-служба WinDivert может пережить смерть winws
-/// (упавшее приложение, не успевшая выгрузиться служба), но загруженный драйвер
-/// сам ничего не обходит — считать его активностью значит лгать в UI
-/// («ПРОЦЕСС АКТИВЕН» на мёртвом обходе). Имя сравниваем точно: substring-поиск
-/// ловил бы чужие процессы с «winws» внутри имени.
+/// Активен ли обход. Честность (core §2.2): обход — это живой процесс
+/// winws.exe или winws2.exe (движки zapret1/zapret2), и НИЧЕГО больше.
+/// Драйвер-служба WinDivert может пережить смерть процесса (упавшее
+/// приложение, не успевшая выгрузиться служба), но загруженный драйвер сам
+/// ничего не обходит — считать его активностью значит лгать в UI («ПРОЦЕСС
+/// АКТИВЕН» на мёртвом обходе). Имя сравниваем точно: substring-поиск ловил
+/// бы чужие процессы с «winws» внутри имени.
 pub fn is_winws_running() -> bool {
     let mut sys = System::new_all();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
     sys.processes().values().any(|process| {
-        process.name().to_string_lossy().to_lowercase() == WINWS_EXE
+        WinwsEngine::matches_process_name(&process.name().to_string_lossy())
     })
 }
 
@@ -853,10 +1074,11 @@ pub fn owned_winws_is_running() -> bool {
     if ct != 0 {
         return crate::proc_own::proc_alive(pid, ct);
     }
+    let expected = owned_winws_engine().exe_name();
     let mut sys = System::new_all();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
     sys.processes().get(&sysinfo::Pid::from_u32(pid)).is_some_and(|process| {
-        process.name().to_string_lossy().to_lowercase() == WINWS_EXE
+        process.name().to_string_lossy().eq_ignore_ascii_case(expected)
     })
 }
 
@@ -903,6 +1125,28 @@ mod tests {
         let args = p["args"].as_str().expect("args — строка");
         resolve_args_core(args, game_filter, "C:/fake/lists", "C:/fake/bin", true)
             .expect("resolve без ошибок")
+    }
+
+    /// resolve по ДВИЖКУ профиля: движок берётся из поля "engine" (ССОТ),
+    /// zapret2 получает абсолютный lua-каталог (как lua_dir_for в проде).
+    fn resolve_engine(
+        p: &serde_json::Value,
+        game_filter: bool,
+        dpi_bypass: bool,
+        mode: ResolveMode,
+    ) -> (Vec<String>, Vec<String>) {
+        let name = p["name"].as_str().unwrap_or("?");
+        let args = p["args"].as_str().expect("args — строка");
+        let engine = WinwsEngine::from_profile(p)
+            .unwrap_or_else(|e| panic!("{}: некорректное поле engine: {}", name, e));
+        let lua_dir = match engine {
+            WinwsEngine::Zapret1 => "",
+            WinwsEngine::Zapret2 => "C:/fake/runtime/zapret2/lua",
+        };
+        resolve_args_core_mode_for_engine(
+            args, game_filter, "C:/fake/lists", "C:/fake/bin", lua_dir, dpi_bypass, engine, mode,
+        )
+        .unwrap_or_else(|e| panic!("{}: resolve упал: {}", name, e))
     }
 
     /// Общий инвариант корпуса (PRP §5.4): после resolve_args_core у профиля
@@ -1027,18 +1271,40 @@ mod tests {
 
     #[test]
     fn whole_default_corpus_resolves() {
-        // Каждый дефолтный профиль обязан разрешаться без ошибок и мусора —
+        // Каждый дефолтный профиль обязан разрешаться БЕЗ ошибок и мусора —
         // защита от опечаток в будущих правках profiles_default.json.
+        // Движок берётся из профиля: zapret2 получает {LUA_DIR} и свой диалект.
         let profiles = default_profiles();
-        assert!(profiles.len() >= 23, "полный корпус на месте, найден {}", profiles.len());
+        assert!(profiles.len() >= 48, "полный корпус на месте, найден {}", profiles.len());
         for p in &profiles {
             let name = p["name"].as_str().unwrap_or("?");
-            let args = p["args"].as_str().expect("args строка");
-            let (final_args, _) =
-                resolve_args_core(args, true, "C:/fake/lists", "C:/fake/bin", true)
-                    .unwrap_or_else(|e| panic!("{}: resolve упал: {}", name, e));
+            let engine = WinwsEngine::from_profile(p)
+                .unwrap_or_else(|e| panic!("{}: некорректное поле engine: {}", name, e));
+            let (final_args, _) = resolve_engine(p, true, true, ResolveMode::Hostlist);
             let joined = final_args.join("\u{1}");
             assert!(!joined.contains('{'), "{}: остались плейсхолдеры", name);
+            assert!(!joined.contains('}'), "{}: остались плейсхолдеры", name);
+            if engine == WinwsEngine::Zapret2 {
+                // Конвертер не должен был протащить bat-синтаксис.
+                assert!(!joined.contains('%'), "{}: остался %VAR%", name);
+                assert!(!joined.contains('^'), "{}: остался перенос ^", name);
+                assert!(!joined.contains("-user.txt"), "{}: upstream user-список", name);
+                // --template/--import — штатная механика winws2 (фильтры i/h):
+                // профиль 2.0.0 обязан сохранять секции template/import
+                // (правка 21.12.26: без них ломается даже discord).
+                assert!(joined.contains("--template="), "{}: потеряна секция --template", name);
+                assert!(joined.contains("--import="), "{}: потеряна секция --import", name);
+                // Пути lua обязаны быть АБСОЛЮТНЫМИ (cwd=winws2 не гарантирует lua).
+                for arg in &final_args {
+                    if let Some(path) = arg.strip_prefix("--lua-init=@") {
+                        assert!(
+                            std::path::Path::new(path).is_absolute(),
+                            "{}: --lua-init путь обязан быть абсолютным: {}",
+                            name, arg
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1063,35 +1329,94 @@ mod tests {
 
     #[test]
     fn whole_default_corpus_scopes_to_direct_source_ports() {
-        for p in default_profiles() {
+        for p in &default_profiles() {
             let name = p["name"].as_str().unwrap_or("?");
             let args = p["args"].as_str().expect("args — строка");
-            let source_l7: Vec<String> = shlex::split(args).expect("корпусный профиль парсится")
-                .into_iter().filter(|arg| arg.starts_with("--filter-l7=")).collect();
+            let engine = WinwsEngine::from_profile(p)
+                .unwrap_or_else(|e| panic!("{}: engine: {}", name, e));
+            let source_tokens = shlex::split(&args.replace("{GAME_FILTER}", "1024-65535"))
+                .expect("корпусный профиль парсится");
+            let source_l7: Vec<String> = source_tokens.iter()
+                .filter(|arg| arg.starts_with("--filter-l7=")).cloned().collect();
+            // Доменные матчеры winws2 (--hostlist-domains / --hostlist-exclude-domains)
+            // scope-режим ОБЯЗАН сохранить: иначе YouTube WS применит wssize-правила
+            // ко всему TLS:443, а не только к googlevideo.com.
+            let source_domains: Vec<String> = source_tokens.iter()
+                .filter(|arg| arg.starts_with("--hostlist-domains=") || arg.starts_with("--hostlist-exclude-domains="))
+                .cloned().collect();
+
             for dpi_bypass in [true, false] {
-                let (final_args, skipped) = resolve_args_core_mode(
-                    args,
-                    true,
-                    "C:/fake/lists",
-                    "C:/fake/bin",
-                    dpi_bypass,
-                    ResolveMode::AppPorts,
-                ).unwrap_or_else(|e| panic!("{}: scoped resolve: {}", name, e));
-                assert_eq!(final_args.iter().filter(|a| a.starts_with("--wf-raw=")).count(), 1, "{}", name);
-                assert_eq!(final_args[0], format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
-                assert!(final_args.contains(&"--wf-l3=ipv4".to_string()), "{}: IPv4 scope", name);
-                for arg in &final_args {
-                    assert!(!arg.starts_with("--hostlist"), "{}: остался hostlist: {}", name, arg);
-                    assert!(!arg.starts_with("--wf-tcp=") && !arg.starts_with("--wf-udp="), "{}: прошлый packet filter: {}", name, arg);
-                    assert!(!arg.starts_with("--wf-raw=") || arg.as_str() == final_args[0].as_str(), "{}: старый raw filter", name);
-                    assert!(!arg.starts_with("--wf-filter-lan"), "{}: raw сам исключает private/LAN", name);
+                let (final_args, _skipped) = resolve_engine(p, true, dpi_bypass, ResolveMode::AppPorts);
+                match engine {
+                    WinwsEngine::Zapret1 => {
+                        assert_eq!(final_args.iter().filter(|a| a.starts_with("--wf-raw=")).count(), 1, "{}", name);
+                        assert_eq!(final_args[0], format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
+                        assert!(final_args.contains(&"--wf-l3=ipv4".to_string()), "{}: IPv4 scope", name);
+                        for arg in &final_args {
+                            assert!(!arg.starts_with("--hostlist"), "{}: остался hostlist: {}", name, arg);
+                            assert!(!arg.starts_with("--wf-tcp=") && !arg.starts_with("--wf-udp="), "{}: прошлый packet filter: {}", name, arg);
+                            assert!(!arg.starts_with("--wf-raw=") || arg.as_str() == final_args[0].as_str(), "{}: старый raw filter", name);
+                            assert!(!arg.starts_with("--wf-filter-lan"), "{}: raw сам исключает private/LAN", name);
+                        }
+                    }
+                    WinwsEngine::Zapret2 => {
+                        // winws2: ровно один --wf-raw-part, БЕЗ --wf-l3.
+                        assert_eq!(final_args.iter().filter(|a| a.starts_with("--wf-raw-part=")).count(), 1, "{}", name);
+                        assert_eq!(
+                            final_args[0],
+                            format!("--wf-raw-part={}", crate::dpi_direct::windivert_raw_filter()),
+                            "{}: scope-фильтр первым",
+                            name
+                        );
+                        assert!(!final_args.iter().any(|a| a.starts_with("--wf-l3")), "{}: у winws2 нет --wf-l3", name);
+                        for arg in &final_args {
+                            // Старые packet-фильтры режутся (их заменяет --wf-raw-part)...
+                            // Файловые hostlist/ipset zapret2 НЕ режутся (правка
+                            // 21.12.26: template i/h и их списки — часть стратегий
+                            // 2.0.0; без них ломается даже discord).
+                            assert!(
+                                !arg.starts_with("--wf-tcp=") && !arg.starts_with("--wf-udp=")
+                                    && !arg.starts_with("--wf-tcp-out=") && !arg.starts_with("--wf-udp-out=")
+                                    && !arg.starts_with("--wf-tcp-in=") && !arg.starts_with("--wf-udp-in="),
+                                "{}: прошлый packet filter: {}", name, arg
+                            );
+                            assert!(!arg.starts_with("--wf-raw="), "{}: старый raw filter", name);
+                            assert!(
+                                !arg.starts_with("--wf-raw-part=") || arg.as_str() == final_args[0].as_str(),
+                                "{}: лишний wf-raw-part", name
+                            );
+                            assert!(!arg.starts_with("--wf-filter-lan"), "{}: raw сам исключает private/LAN", name);
+                        }
+                        // ...а файловые списки/template/import сохраняются как в профиле.
+                        let norm = |t: &String| t.replace("{LISTS_DIR}", "C:/fake/lists")
+                            .replace("{EXCLUDE_DIR}", "C:/fake/lists");
+                        let is_kept = |arg: &String| arg.starts_with("--template=") || arg.starts_with("--import=")
+                            || arg.starts_with("--hostlist=") || arg.starts_with("--hostlist-exclude=")
+                            || arg.starts_with("--ipset=") || arg.starts_with("--ipset-exclude=");
+                        let source_templates: Vec<String> = source_tokens.iter()
+                            .filter(|arg| is_kept(arg))
+                            // dpi_bypass=false: Этап A штатно режет юзерские
+                            // --hostlist= list-general/list-google (см. resolve).
+                            .filter(|arg| dpi_bypass
+                                || !(arg.starts_with("--hostlist=")
+                                    && (arg.contains("list-general.txt") || arg.contains("list-google.txt"))))
+                            .map(&norm).collect();
+                        let actual_templates: Vec<String> = final_args.iter()
+                            .filter(|arg| is_kept(arg)).cloned().collect();
+                        assert_eq!(source_templates, actual_templates,
+                            "{}: template/import/hostlist/ipset обязаны сохраняться", name);
+                        // ...а доменные матчеры остаются один в один.
+                        let resolved_domains: Vec<String> = final_args.iter()
+                            .filter(|arg| arg.starts_with("--hostlist-domains=") || arg.starts_with("--hostlist-exclude-domains="))
+                            .cloned().collect();
+                        assert_eq!(source_domains, resolved_domains, "{}: доменные матчеры обязаны сохраняться", name);
+                    }
                 }
-                // Тестовый профиль корпуса содержит destination-фильтры внутри
-                // --new секций: скоуп НЕ имеет права их удалять.
+
+                // Destination-фильтры внутри --new секций scope НЕ имеет права удалять.
                 if args.contains("--filter-") {
-                    let destination: Vec<String> = shlex::split(&args.replace("{GAME_FILTER}", "1024-65535"))
-                        .expect("профиль").into_iter()
-                        .filter(|arg| arg.starts_with("--filter-tcp=") || arg.starts_with("--filter-udp=")).collect();
+                    let destination: Vec<String> = source_tokens.iter()
+                        .filter(|arg| arg.starts_with("--filter-tcp=") || arg.starts_with("--filter-udp=")).cloned().collect();
                     let actual: Vec<String> = final_args.iter()
                         .filter(|arg| arg.starts_with("--filter-tcp=") || arg.starts_with("--filter-udp=")).cloned().collect();
                     assert_eq!(destination, actual, "{}: destination фильтры секций", name);
@@ -1101,6 +1426,63 @@ mod tests {
                 assert_eq!(source_l7, resolved_l7, "{}: L7-фильтры должны сохраняться один в один", name);
             }
         }
+    }
+
+    #[test]
+    fn zapret2_youtube_ws_keeps_googlevideo_scope_in_app_ports() {
+        // Отдельный контракт YouTube WS: GooglevideoWS-секция привязана
+        // --hostlist-domains=googlevideo.com; после AppPorts-сужения она обязана
+        // остаться привязанной только к googlevideo (не «весь TLS:443»).
+        let profiles = default_profiles();
+        let ws = profiles.iter()
+            .find(|p| p["name"] == "2.0.0 - General (YouTube WS)")
+            .expect("профиль YouTube WS на месте");
+        let engine = WinwsEngine::from_profile(ws).expect("engine YouTube WS");
+        assert_eq!(engine, WinwsEngine::Zapret2);
+        for dpi_bypass in [true, false] {
+            let (final_args, _) = resolve_engine(ws, true, dpi_bypass, ResolveMode::AppPorts);
+            assert!(
+                final_args.contains(&"--hostlist-domains=googlevideo.com".to_string()),
+                "YouTube WS потерял доменную привязку при dpi_bypass={}: {:?}",
+                dpi_bypass,
+                final_args
+            );
+            assert!(final_args.contains(&"--wf-tcp-empty=1".to_string()), "опции WS потеряны");
+            assert!(final_args.contains(&"--ipcache-hostname=1".to_string()), "опции WS потеряны");
+            assert!(
+                final_args.iter().any(|a| a.ends_with("/wssize-retry.lua")),
+                "lua wssize-retry потерян: {:?}",
+                final_args
+            );
+            // Файловые хостлисты/ipset — часть стратегии 2.0.0 (template i/h),
+// scoped-режим их СОХРАНЯЕТ (правка 21.12.26: без них ломается обход).
+            assert!(final_args.iter().any(|a| a.starts_with("--hostlist-exclude=")), "файловый exclude потерян");
+            if dpi_bypass {
+                assert!(final_args.iter().any(|a| a.starts_with("--hostlist=")), "файловый hostlist потерян");
+            }
+            assert!(final_args.iter().any(|a| a.starts_with("--ipset")), "ipset потерян");
+            assert!(final_args.iter().any(|a| a.starts_with("--template=")), "template потерян");
+            assert!(final_args.iter().any(|a| a.starts_with("--import=")), "import потерян");
+            assert!(!final_args.iter().any(|a| a.starts_with("--wf-l3")), "у winws2 нет --wf-l3");
+        }
+    }
+
+    #[test]
+    fn lua_dir_placeholder_is_rejected_for_zapret1() {
+        // {LUA_DIR} принадлежит диалекту zapret2; winws1 не знает lua-движка
+        // и не должен молча подставить пустой путь.
+        let err = resolve_args_core_mode_for_engine(
+            "--lua-init=@\"{LUA_DIR}/blobs.lua\" --wf-tcp-out=443",
+            false,
+            "C:/fake/lists",
+            "C:/fake/bin",
+            "",
+            true,
+            WinwsEngine::Zapret1,
+            ResolveMode::Hostlist,
+        )
+        .expect_err("zapret1 с {LUA_DIR} обязан быть ошибкой");
+        assert!(err.contains("zapret2"), "ошибка называет движок-владельца: {}", err);
     }
 
     #[test]
@@ -1125,15 +1507,14 @@ mod tests {
         // Контракт resolve_args_core (PRP 07.11.26): путь к каждому .bin-фейку
         // после подстановки {BIN_DIR} обязан быть АБСОЛЮТНЫМ. Относительный
         // путь делает запуск winws и монитор фейков зависимыми от CWD
-        // процесса (мина «фейк не прочитан: os error 2»).
+        // процесса (мина «фейк не прочитан: os error 2»). Zapret2-профили
+        // .bin-фейков в аргументах не несут (блобы грузит blobs.lua), но
+        // прогоняются тем же контрактом.
         let profiles = default_profiles();
         for game_filter in [true, false] {
             for p in &profiles {
                 let name = p["name"].as_str().unwrap_or("?");
-                let args = p["args"].as_str().expect("args строка");
-                let (final_args, _) =
-                    resolve_args_core(args, game_filter, "C:/fake/lists", "C:/fake/bin", true)
-                        .unwrap_or_else(|e| panic!("{} (gf={}): resolve упал: {}", name, game_filter, e));
+                let (final_args, _) = resolve_engine(p, game_filter, true, ResolveMode::Hostlist);
                 for arg in &final_args {
                     if !arg.contains(".bin") {
                         continue;

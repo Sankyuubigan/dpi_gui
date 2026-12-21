@@ -289,14 +289,21 @@ pub fn run_diagnostics(app: AppHandle, blocked_url: String, game_filter: bool) -
         let src = user_profiles.iter().find(|p| p["name"] == work.name);
         if let Some(src) = src {
             let src_args = src["args"].as_str().unwrap_or("").to_string();
+            // Клон 2.0.0-профиля обязан сохранить движок и проверяться под
+            // winws2 (иначе Lua-аргументы уехали бы в старый winws.exe).
+            let src_engine = crate::winws_engine::WinwsEngine::from_profile(src).unwrap_or_default();
             if let Some((cname, cargs)) =
-                diagnostics_report::clone_profile(&work.name, &src_args, &lists_dir, &bin_dir)
+                diagnostics_report::clone_profile(&work.name, &src_args, &lists_dir, &bin_dir, src_engine)
             {
                 let _ = std::fs::write(
                     app_dir.join("lists").join("diag-autoprofile.txt"),
                     format!("{}\n", domain),
                 );
-                if config::append_profile(serde_json::json!({ "name": cname, "args": cargs })).is_ok() {
+                let mut clone_json = serde_json::json!({ "name": cname, "args": cargs });
+                if src_engine == crate::winws_engine::WinwsEngine::Zapret2 {
+                    clone_json["engine"] = serde_json::json!("zapret2");
+                }
+                if config::append_profile(clone_json).is_ok() {
                     profile_saved = true;
                     log(format!("[Диагностика] Авто-профиль (клон '{}') сохранён.", work.name));
                 }
@@ -304,7 +311,7 @@ pub fn run_diagnostics(app: AppHandle, blocked_url: String, game_filter: bool) -
                 thread::sleep(Duration::from_millis(500));
                 ensure_active()?;
                 verified = try_catch("verify_clone", &app, || {
-                    match process::start_winws_custom_quiet(app.clone(), &cargs, game_filter) {
+                    match process::start_winws_custom_quiet_for_engine(app.clone(), &cargs, game_filter, src_engine) {
                         Ok(_) => {
                             thread::sleep(Duration::from_secs(3));
                             let r = diagnostics_probe::http_classify(&format!("https://{}/", domain));

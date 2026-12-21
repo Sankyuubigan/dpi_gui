@@ -13,14 +13,48 @@ use crate::win_divert;
 
 const RECV_BUF: usize = 0xFFFF;
 
+/// WinDivert NETWORK может не открыться СРАЗУ после жёсткой гибели прошлой
+/// GUI: её хендл закрылся аварийно, драйвер в этот момент выгружается, и
+/// WinDivertOpen отдаёт 433 (ERROR_NO_SUCH_DEVICE — устройства ещё нет) или
+/// 654 (ERROR_DRIVER_FAILED_PRIOR_UNLOAD). Это гонка выгрузки, не сломанный
+/// конфиг (живой кейс 21.12.26: 433 через 3с после taskkill GUI, следующий
+/// запуск открыл драйвер штатно). Несколько коротких повторов лечат гонку
+/// без убийства живого обхода.
+const OPEN_RETRY_CODES: [u32; 2] = [433, 654];
+const OPEN_ATTEMPTS: u32 = 8;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+fn open_network_handle_with_retry(
+    filter: &str,
+) -> Result<win_divert::CaptureHandle, win_divert::WinDivertError> {
+    let mut attempt = 1;
+    loop {
+        match win_divert::open_capture_handle_with_priority(
+            filter, win_divert::APP_ROUTE_PRIORITY,
+        ) {
+            Ok(handle) => return Ok(handle),
+            Err(err) => {
+                let retryable = OPEN_RETRY_CODES.contains(&err.code);
+                if !retryable || attempt >= OPEN_ATTEMPTS {
+                    return Err(err);
+                }
+                log::warn!(
+                    "[AppRouting] WinDivert NETWORK не открылся (код {}) — драйвер ещё выгружается, повтор {}/{} через {}мс",
+                    err.code, attempt, OPEN_ATTEMPTS - 1, OPEN_RETRY_DELAY.as_millis()
+                );
+                attempt += 1;
+                std::thread::sleep(OPEN_RETRY_DELAY);
+            }
+        }
+    }
+}
+
 pub fn run(
     health: Arc<crate::app_capture::DispatcherHealth>,
     ready: Option<SyncSender<Result<usize, String>>>,
 ) -> Result<(), String> {
     let filter = app_capture::network_filter();
-    let handle = match win_divert::open_capture_handle_with_priority(
-        &filter, win_divert::APP_ROUTE_PRIORITY,
-    ) {
+    let handle = match open_network_handle_with_retry(&filter) {
         Ok(handle) => handle,
         Err(e) => {
             let message = format!("WinDivert NETWORK открыть не удалось: {}", e);

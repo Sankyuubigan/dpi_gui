@@ -170,8 +170,19 @@ pub fn clone_profile(
     src_args: &str,
     lists_dir: &str,
     bin_dir: &str,
+    engine: crate::winws_engine::WinwsEngine,
 ) -> Option<(String, String)> {
     let diag_host = format!("{}/diag-autoprofile.txt", lists_dir);
+    let name = format!("Авто-профиль (clone: {})", src_name);
+
+    // Для zapret2 нельзя дописывать zapret1-синтаксис (--new --filter-tcp=... --dpi-desync=...):
+    // такой гибрид невалиден для winws2. Клон = исходный профиль, у которого общий
+    // хостлист заменён на диагностический файл с тестовым доменом.
+    if engine == crate::winws_engine::WinwsEngine::Zapret2 {
+        let args = src_args.replace("{LISTS_DIR}/list-general.txt", &diag_host);
+        return Some((name, args));
+    }
+
     let bin_str = bin_dir.replace("\\", "/");
 
     // Вытаскиваем первый --dpi-desync=... из исходного профиля
@@ -187,7 +198,6 @@ pub fn clone_profile(
             )
         });
 
-    let name = format!("Авто-профиль (clone: {})", src_name);
     let args = format!(
         "{} --new --filter-tcp=443 --hostlist=\"{}\" --dpi-desync={}",
         src_args, diag_host, desync

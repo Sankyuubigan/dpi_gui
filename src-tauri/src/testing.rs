@@ -1,8 +1,18 @@
 use crate::{cancel, process, diagnostics_probe};
+use crate::winws_engine::WinwsEngine;
 use std::thread;
 use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::AppHandle;
+
+/// Профиль исполняется движком winws2? (нужно для бюджета прогрева)
+fn profile_uses_zapret2(profile_name: &str) -> bool {
+    crate::config::read_profiles()
+        .ok()
+        .and_then(|ps| ps.into_iter().find(|p| p["name"] == profile_name))
+        .and_then(|p| WinwsEngine::from_profile(&p).ok())
+        == Some(WinwsEngine::Zapret2)
+}
 
 /// Результат теста одного профиля — возвращается на фронтенд.
 #[derive(Serialize, Debug)]
@@ -64,7 +74,11 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
 
     // Даем WinDivert время на перехват трафика. Сон кусочками с проверкой
     // флага: тест рулит winws, «Стоп» не должен ждать лишних секунд.
-    for _ in 0..8 {
+    // winws2 на холодном старте поднимает LuaJIT и грузит 27 блобов из
+    // blobs.lua — ему даём вдвое больше времени, иначе первый коннект
+    // уходит в таймаут не из-за профиля, а из-за прогрева.
+    let warmup_chunks = if profile_uses_zapret2(profile_name) { 16 } else { 8 };
+    for _ in 0..warmup_chunks {
         if cancel::is_cancelled(cancel::PROFILE_TEST) {
             let _ = process::stop_winws();
             return Ok(cancelled("остановлено во время прогрева WinDivert"));

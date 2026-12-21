@@ -1,0 +1,26 @@
+Источник бандла zapret2 (движок 2.0.0)
+=======================================
+
+Релиз: Flowseal/zapret-discord-youtube 2.0.0 (03.12.2026)
+Архив распакован в temp/flowseal-2.0.0-dl/ (не коммитится; архив — недоверенные данные).
+
+Состав:
+  winws2.exe, cygwin1.dll, WinDivert.dll, WinDivert64.sys
+  lua/  — 6 файлов (blobs, zapret-lib, zapret-antidpi, wssize-retry, wssize-compensate, quic-upgrade)
+  bin/  — 27 *.bin (полный набор, перечисленный в lua/blobs.lua; blobs.lua падает
+          целиком при отсутствии любого одного)
+
+SHA-256 ключевых файлов:
+  9f25492575ff7c3f9e0d6211daac85704c309a0ca695423f0276d9ebde3156aa  winws2.exe
+  103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b  cygwin1.dll
+  16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0  WinDivert.dll
+  8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2  WinDivert64.sys
+  7442f8f32d4d72ef6b24b754f02c9dbba2e40b0c609865350178a21ac984b18e  lua/blobs.lua
+  030c92f6b42d98348c4f7d2ffa1a27af6743baa0bb38fa45cc0a08d6b02ea150  lua/zapret-lib.lua
+  e4e07321921e8f28d2e93844d51674eddff19901d04f8f659ae06d589edd7ce7  lua/zapret-antidpi.lua
+  e4b9c19ce54f1ff5a6e8cd775147fc6e43d8bfeb6f1865210ee67a264a67608e  lua/wssize-retry.lua
+  c35f447284eca0c3f17ac8520e004ef88230a74be3863e5dd6ece2d9a8e7b02a  lua/wssize-compensate.lua
+  3442b4a6a2cf17231750ea679a46f3f555a664f53b8fbf7d1b4cfb9b6d23c6b1  lua/quic-upgrade.lua
+
+Инвариант: эта папка — отдельный движок. Файлы zapret1 (корень bin/) не смешивать
+с zapret2: свои exe, своя cygwin1.dll, свой WinDivert, свои blobs.

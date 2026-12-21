@@ -20,6 +20,9 @@ mod dpi_socks_framing;
 mod dpi_socks_tests;
 mod dpi_channel;
 mod dpi_probe;
+// ССОТ движков обхода (zapret1/winws.exe, zapret2/winws2.exe): имена exe,
+// изоляция бандла/runtime, строгий парсинг поля "engine" профиля.
+mod winws_engine;
 mod process;
 mod analyzer;
 mod analyzer_probe;

@@ -254,14 +254,37 @@ fn clean_failed_start(state: &mut DpiRuntime, prepared: Option<Arc<DpiSocksServe
     remember_error(state, errors.join("; "))
 }
 
+/// Движок профиля DPI из profiles.json (ССОТ — WinwsEngine::from_profile;
+/// неизвестное значение engine = честная ошибка).
+fn profile_engine(profile: &str) -> Result<crate::winws_engine::WinwsEngine, String> {
+    let profiles = crate::config::read_profiles().map_err(|e| e.to_string())?;
+    let p = profiles
+        .iter()
+        .find(|p| p["name"] == profile)
+        .ok_or_else(|| format!("Профиль DPI «{}» не найден", profile))?;
+    crate::winws_engine::WinwsEngine::from_profile(p)
+        .map_err(|e| format!("Профиль «{}»: {}", profile, e))
+}
+
 /// Запись профиля DPI в live_state (09): усыновление scoped-winws сохраняет
-/// имя профиля, чтобы restore_on_startup поднял listener без пересоздания
-/// процесса обхода.
+/// имя профиля и движок, чтобы restore_on_startup поднял listener без
+/// пересоздания процесса обхода. Пишем ФАКТИЧЕСКИЙ владелец процесса
+/// (owned profile/engine), а не желаемый — иначе live_state лгал бы при
+/// усыновлении старого процесса с другим профилем.
 fn record_dpi_livewinws(profile: &str) {
     let (pid, ct) = crate::process::owned_winws();
-    if pid != 0 {
-        crate::proc_own::record_winws("bounded_direct_ports", profile, pid, ct);
+    if pid == 0 {
+        return;
     }
+    let owned_profile = crate::process::owned_winws_profile();
+    let actual_profile = if owned_profile.is_empty() { profile } else { owned_profile.as_str() };
+    crate::proc_own::record_winws(
+        "bounded_direct_ports",
+        actual_profile,
+        crate::process::owned_winws_engine(),
+        pid,
+        ct,
+    );
 }
 
 /// Start/restart с одинаковым listener: он не пересоздаётся и не теряет сессии.
@@ -289,6 +312,9 @@ fn start_with_port_and_profile(
     app: &tauri::AppHandle, port: u16, profile: &str, caller: &str,
 ) -> Result<(), String> {
     crate::channels::validate_port(crate::channels::DPI, port)?;
+    // Движок целевого профиля проверяем ДО любых изменений listener/процесса:
+    // неизвестный engine — честный отказ, а не запуск старого winws.exe.
+    let target_engine = profile_engine(profile)?;
     let mut state = runtime()?;
     if state.phase == DpiPhase::StopFailed {
         // Предыдущий stop не завершён: сначала дожмём его (идемпотентно),
@@ -370,14 +396,22 @@ fn start_with_port_and_profile(
     }
 
     // Усыновлённый scoped-winws (09): живой обход НЕ пересоздаём — только
-    // поднимаем в-процес­сные сокеты (7903 + pool) поверх него. spawn_winws
-    // scoped-путь сам переиспользует усыновлённого, но здесь честно не
-    // дёргаем start, если scope уже BoundedDirectPorts.
+    // поднимаем в-процес­сные сокеты (7903 + pool) поверх него. Но только
+    // если цель совпадает с живым процессом (движок И профиль) или это
+    // restore: смена профиля на живом DPI-канале обязана перезапустить
+    // процесс (иначе под новым именем работал бы старый движок/стратегия).
+    let same_live_target = crate::process::owned_winws_engine() == target_engine
+        && crate::process::owned_winws_profile() == profile;
     let adopted_scoped = crate::process::winws_scope() == crate::process::WinwsScope::BoundedDirectPorts
-        && crate::process::is_winws_for_apps_running();
+        && crate::process::is_winws_for_apps_running()
+        && (caller == "restore" || same_live_target);
     let started = if adopted_scoped {
         crate::dpi_direct::ensure_source_port_pool().map_err(|e| e)?;
-        log::info!("[DPI] reuse усыновлённого scoped winws (процесс не пересоздаётся)");
+        log::info!(
+            "[DPI] reuse усыновлённого scoped {} (процесс не пересоздаётся, caller={})",
+            crate::process::owned_winws_engine().exe_name(),
+            caller
+        );
         Ok("scoped winws усыновлён".to_string())
     } else {
         crate::process::start_winws_for_apps(app, profile)
@@ -412,11 +446,6 @@ fn start_with_port_and_profile(
             ));
         }
     }
-    if crate::channels::intercept_enabled(crate::channels::DPI) {
-        if let Err(error) = crate::app_capture::start_channel(crate::channels::DPI) {
-            return Err(clean_failed_start(&mut state, prepared, error));
-        }
-    }
     let server = state.server.clone().expect("живой listener установлен");
     if !server.is_alive() {
         return Err(clean_failed_start(
@@ -431,6 +460,24 @@ fn start_with_port_and_profile(
     // live_state (09): профиль усыновлённого/запущенного scoped winws —
     // следующая GUI поднимет 7903 поверх него без пересоздания процесса.
     record_dpi_livewinws(profile);
+    if crate::channels::intercept_enabled(crate::channels::DPI) {
+        if let Err(error) = crate::app_capture::start_channel(crate::channels::DPI) {
+            if adopted_scoped {
+                // Усыновлённый (не нами запущенный) обход не рвём из-за сбоя
+                // in-process перехвата: winws жив и обслуживает scoped-пул,
+                // SOCKS5 7903 слушает. Прежний путь clean_failed_start звал
+                // stop_winws_for_apps и клал рабочий обход (кейс 21.12.26:
+                // WinDivertOpen 433 сразу после жёстко убитой прошлой GUI).
+                let message = format!(
+                    "перехват программ не включён (обход и SOCKS5 работают): {}", error,
+                );
+                state.last_error = Some(message.clone());
+                log::warn!("[DPI] {}", message);
+                return Err(message);
+            }
+            return Err(clean_failed_start(&mut state, prepared, error));
+        }
+    }
     Ok(())
 }
 
