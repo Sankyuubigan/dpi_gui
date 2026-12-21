@@ -69,6 +69,8 @@ mod proc_own;
 mod paid_countries;
 // Импорт HAPP/URI-подписок в платный канал (20.12.26): чистый парсер/генератор.
 mod subscription;
+// HAPP-диплинки happ://crypt* (расшифровка URL) и тело AES-128-GCM (21.12.26).
+mod happ_crypt;
 #[cfg(test)]
 mod subscription_tests;
 mod reserve;

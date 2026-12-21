@@ -481,8 +481,13 @@ pub fn validate_subscription_url(raw: &str) -> Result<url::Url, String> {
         .map_err(|e| format!("ссылка подписки некорректна: {}", e))?;
     if u.scheme() != "http" && u.scheme() != "https" {
         return Err(format!(
-            "поддерживаются только http/https-ссылки, получено «{}»",
-            u.scheme()
+            "поддерживаются только http/https-ссылки, получено «{}»{}",
+            u.scheme(),
+            if u.scheme() == "happ" {
+                " (зашифрованную happ://crypt… ссылку вставляй как есть — она расшифруется при добавлении)"
+            } else {
+                ""
+            }
         ));
     }
     if u.host_str().map(|h| h.is_empty()).unwrap_or(true) {
@@ -492,6 +497,8 @@ pub fn validate_subscription_url(raw: &str) -> Result<url::Url, String> {
 }
 
 /// Скачать тело подписки: таймаут, лимит размера, честная ошибка статуса.
+/// Тело может быть зашифровано AES-128-GCM (HAPP `Encrypt-Tag` + `?key=keyNN`)
+/// — тогда расшифровываем; ключи и формат — `happ_crypt`.
 fn fetch_subscription(raw_url: &str) -> Result<String, String> {
     let u = validate_subscription_url(raw_url)?;
     let masked = mask_subscription_url(raw_url);
@@ -501,6 +508,10 @@ fn fetch_subscription(raw_url: &str) -> Result<String, String> {
         .user_agent("HAPP/2.14.0")
         .build()
         .map_err(|e| format!("не создать HTTP-клиент: {}", e))?;
+    let key_param: Option<String> = u
+        .query_pairs()
+        .find(|(k, _)| k == "key")
+        .map(|(_, v)| v.into_owned());
     let resp = client
         .get(u)
         .send()
@@ -509,6 +520,14 @@ fn fetch_subscription(raw_url: &str) -> Result<String, String> {
     if !status.is_success() {
         return Err(format!("подписка {} ответила HTTP {}", masked, status.as_u16()));
     }
+    // Заголовок читаем до потребления тела (Encrypt-Tag: base64 GCM-тега).
+    let encrypt_tag: Option<String> = resp
+        .headers()
+        .get("encrypt-tag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     if let Some(len) = resp.content_length() {
         if len > SUBSCRIPTION_MAX_BYTES {
             return Err(format!(
@@ -524,11 +543,21 @@ fn fetch_subscription(raw_url: &str) -> Result<String, String> {
         .map_err(|e| format!("не прочитать ответ подписки {}: {}", masked, e))?;
     if buf.len() as u64 > SUBSCRIPTION_MAX_BYTES {
         return Err(format!(
-            "ответ подписки {} превысил лимит {} байт",
+            "ответ подписки {} превысил лимит {}",
             masked, SUBSCRIPTION_MAX_BYTES
         ));
     }
-    String::from_utf8(buf).map_err(|_| format!("ответ подписки {} не в UTF-8", masked))
+    let body =
+        String::from_utf8(buf).map_err(|_| format!("ответ подписки {} не в UTF-8", masked))?;
+    match (encrypt_tag, key_param) {
+        (Some(tag), Some(key_id)) => crate::happ_crypt::decrypt_body(&key_id, &tag, &body)
+            .map_err(|e| format!("не расшифровать зашифрованное тело подписки {}: {}", masked, e)),
+        (Some(_), None) => Err(format!(
+            "тело подписки {} зашифровано (заголовок Encrypt-Tag), но в ссылке нет параметра key=…",
+            masked
+        )),
+        (None, _) => Ok(body),
+    }
 }
 
 /// Валидация профиля реальным ядром `mihomo -t -f <tmp>` до записи в реестр.
@@ -628,10 +657,14 @@ fn build_subscription_profile(raw_url: &str) -> Result<(crate::subscription::Pro
 }
 
 /// Добавить канал по ссылке подписки (HAPP / URI-список / YAML mihomo).
+/// Вход нормализуется (`happ_crypt`): `happ://crypt…` расшифровывается,
+/// `happ://add/…` разворачивается, ссылка без схемы дополняется `https://`.
+/// В реестр пишется расшифрованный https-URL — refresh работает без диплинка;
+/// в логи/`source` по-прежнему только маскированный вид.
 pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, String> {
-    let trimmed = raw_url.trim();
-    validate_subscription_url(trimmed)?;
-    let (build, masked) = build_subscription_profile(trimmed)?;
+    let trimmed = crate::happ_crypt::normalize_subscription_input(raw_url)?;
+    validate_subscription_url(&trimmed)?;
+    let (build, masked) = build_subscription_profile(&trimmed)?;
     let mut reg = read_registry();
     let display_name = subscription_display_name(&reg);
     let file = subscription_unique_file();
@@ -701,6 +734,9 @@ pub fn paid_subscription_refresh(file_id: &str, app: &AppHandle) -> Result<Value
         let name = entry["name"].as_str().unwrap_or(file_id).to_string();
         (name, url)
     };
+    // Записанные ранее URL — https, но нормализация идемпотентна и подстрахует
+    // записи, сохранённые до появления happ://-поддержки.
+    let url = crate::happ_crypt::normalize_subscription_input(&url)?;
     let (build, masked) = build_subscription_profile(&url)?;
     write_profile_atomic(file_id, &build.yaml)?;
     let ts = now_unix();

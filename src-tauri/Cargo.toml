@@ -57,3 +57,10 @@ native-tls = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
 getrandom = "0.2"
 base64 = "0.22"
+# HAPP-ссылки happ://crypt* и тело подписки AES-128-GCM (21.12.26): ключи Happ
+# из публичного happ-sub (url-keys.json / gen1.rs). Версии — как у upstream.
+rsa = "0.9"
+chacha20poly1305 = "0.10"
+
+[dev-dependencies]
+rand = "0.8"
