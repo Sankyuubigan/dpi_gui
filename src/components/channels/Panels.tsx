@@ -71,18 +71,18 @@ function PaidPanel({ p }: { p: any }) {
 
       <div className="mt-2 flex items-center gap-2 flex-wrap">
         <input
-          type="url"
+          type="text"
           value={subUrl || ""}
           onChange={(e) => onSubUrl(e.target.value)}
-          placeholder="https://… ссылка подписки HAPP"
+          placeholder="https://… или happ://crypt… ссылка подписки HAPP"
           disabled={subBusy || listBusy}
-          title="HAPP/v2ray-подписка (base64-список URI) или готовый YAML mihomo"
+          title="Ссылка подписки: https://…, happ://add/… или зашифрованная happ://crypt… (base64-список URI) либо готовый YAML mihomo"
           className="flex-1 min-w-[240px] border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 text-xs disabled:opacity-60"
         />
         <button
           onClick={onAddSubscription}
           disabled={subBusy || listBusy || !(subUrl || "").trim()}
-          title="Скачать подписку, сконвертировать в профиль mihomo и добавить в список"
+          title="Скачать подписку (happ://crypt… расшифруется автоматически), сконвертировать в профиль mihomo и добавить в список"
           className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white font-semibold"
         >
           {subBusy ? <Loader2 size={12} className="animate-spin" /> : <Link2 size={12} />}
