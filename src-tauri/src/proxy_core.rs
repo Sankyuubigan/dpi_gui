@@ -127,18 +127,45 @@ fn ensure_exit_watcher(app: &AppHandle) {
     });
 }
 
-/// Канал-владелец текущего warp_ops гарда (мульти-инстанс): порт/API-порт берутся
-/// по нему, а не по primary. Последний включённый warp-тип «забирает» гард.
-pub static GUARD_OWNER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Владельцы warp_ops-гардов (мульти-инстанс): порт/API-порт гарда берётся по
+/// владельцу, а не по primary. В мульти-ячейках у каждой warp-типа ячейки свой
+/// гард, поэтому это СПИСОК (каждый включённый warp-тип добавляет себя).
+pub static GUARD_OWNERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn guard_owner_set(id: &str) {
-    if let Ok(mut g) = GUARD_OWNER.lock() {
-        *g = id.to_string();
+pub fn guard_owner_add(id: &str) {
+    if let Ok(mut g) = GUARD_OWNERS.lock() {
+        if !g.iter().any(|x| x == id) {
+            g.push(id.to_string());
+        }
     }
 }
 
+pub fn guard_owner_remove(id: &str) {
+    if let Ok(mut g) = GUARD_OWNERS.lock() {
+        g.retain(|x| x != id);
+    }
+}
+
+pub fn guard_owner_clear() {
+    if let Ok(mut g) = GUARD_OWNERS.lock() {
+        g.clear();
+    }
+}
+
+/// Совместимость (легаси channel_set): гард одного владельца.
+pub fn guard_owner_set(id: &str) {
+    if let Ok(mut g) = GUARD_OWNERS.lock() {
+        *g = vec![id.to_string()];
+    }
+}
+
+/// Первый владелец (легаси-статусы) или пустая строка.
 pub fn guard_owner_id() -> String {
-    GUARD_OWNER.lock().map(|g| g.clone()).unwrap_or_default()
+    GUARD_OWNERS
+        .lock()
+        .ok()
+        .and_then(|g| g.first().cloned())
+        .unwrap_or_default()
 }
 
 /// Порт инстанса канала по id (None = инстанс не поднят).
@@ -212,6 +239,18 @@ fn read_registry() -> Value {
             .unwrap_or_else(|_| json!({"profiles": [], "active": ""})),
         Err(_) => json!({"profiles": [], "active": ""}),
     }
+}
+
+/// Есть ли профиль с таким id файла в реестре и на диске (ячейка paid).
+pub fn paid_profile_exists(file_id: &str) -> bool {
+    let file_id = file_id.trim();
+    if file_id.is_empty() || file_id.starts_with("__") {
+        return false;
+    }
+    let reg = read_registry();
+    let Some(profiles) = reg["profiles"].as_array() else { return false };
+    let found = profiles.iter().any(|p| p["file"].as_str() == Some(file_id));
+    found && profiles_dir().join(file_id).is_file()
 }
 
 /// Id канала WireGuard в реестре (креды глобальные — запись одна).
@@ -295,16 +334,36 @@ fn single_paid_yaml(reg: &Value) -> Option<String> {
     if found.len() == 1 { found.into_iter().next() } else { None }
 }
 
-/// Если выбор платного профиля пуст, а yaml в реестре ровно один — засеять
-/// channels.json paid_profile этим файлом. Существующий выбор не трогаем.
+/// Если yaml в реестре ровно один, а привязки paid нет — засеять её этим
+/// файлом (v2: ячейка paid с config.paid_profile; нет ячейки — создаём её).
+/// Существующие привязки не трогаем.
 fn paid_profile_seed_single_selection() {
-    let mut st = crate::channels::load_state();
-    if !st["paid_profile"].as_str().unwrap_or("").trim().is_empty() {
+    let Some(file) = single_paid_yaml(&read_registry()) else {
+        return;
+    };
+    let st = crate::channels::load_state();
+    let paid_ids: Vec<String> = crate::channels::instance_ids(&st)
+        .into_iter()
+        .filter(|id| {
+            crate::channels::instance_kind_in(&st, id).as_deref() == Some(crate::channels::PAID)
+        })
+        .collect();
+    if paid_ids.is_empty() {
+        let _ = crate::channels::add_instance(
+            crate::channels::PAID,
+            crate::channels::title_of(crate::channels::PAID),
+            json!({ "paid_profile": file }),
+        );
         return;
     }
-    if let Some(file) = single_paid_yaml(&read_registry()) {
-        st["paid_profile"] = json!(file);
-        let _ = crate::channels::save_state(&st);
+    for id in paid_ids {
+        if crate::channels::instance_config_in(&st, &id, "paid_profile")
+            .trim()
+            .is_empty()
+        {
+            let _ = crate::channels::bind_config(&id, "paid_profile", &file);
+            return;
+        }
     }
 }
 
@@ -432,6 +491,15 @@ pub fn paid_profile_add(src: &str, app: &AppHandle) -> Result<Value, String> {
 /// Удаление канала по его id (имени файла в реестре): файл + запись. Если
 /// удалили активный — активным честно становится первый оставшийся (или никого).
 pub fn paid_profile_delete(file_id: &str, app: &AppHandle) -> Result<Value, String> {
+    // Защита мульти-ячеек: профиль, привязанный к живой/настроенной ячейке,
+    // не удаляем — иначе ячейка станет мёртвой без явного решения юзера.
+    let used = crate::channels::instances_using_paid_profile(file_id);
+    if !used.is_empty() {
+        return Err(format!(
+            "профиль используется ячейками: {} — отвяжи их (смени профиль или удали ячейки)",
+            used.join(", ")
+        ));
+    }
     let reg = read_registry();
     let profiles = reg["profiles"].as_array().ok_or("Реестр каналов повреждён")?;
     let found = profiles.iter()
@@ -1139,6 +1207,8 @@ pub fn status() -> serde_json::Value {
             .map(|(id, i)| {
                 json!({
                     "id": id,
+                    "kind": crate::channels::instance_kind(id).unwrap_or_default(),
+                    "name": crate::channels::instance_name(id),
                     "mode": i.mode,
                     "port": i.port,
                     "api_port": i.api_port,
@@ -1153,6 +1223,8 @@ pub fn status() -> serde_json::Value {
     // заданное юзером); «off» и незнакомый id — честная пустота.
     let mode_name = if mode.is_empty() {
         String::new()
+    } else if let Some(iid) = mode.strip_prefix("inst:") {
+        crate::channels::instance_name(iid)
     } else {
         entry_name_by_file(&read_registry(), &mode).unwrap_or_else(|| mode.clone())
     };
@@ -1240,15 +1312,31 @@ pub fn has_live_proxy_instance() -> bool {
 /// API-порт платного инстанса (paid_countries/reserve): если платный не поднят —
 /// честно боевой 9097, чтобы методы не падали раньше проверки port_alive.
 pub fn paid_api_port() -> u16 {
-    CHANNEL
-        .lock()
-        .map(|g| {
-            g.instances
-                .get(crate::channels::PAID)
-                .map(|i| i.api_port)
-                .unwrap_or(API_PORT)
-        })
-        .unwrap_or(API_PORT)
+    match CHANNEL.lock() {
+        Ok(g) => g
+            .instances
+            .get(crate::channels::PAID)
+            .map(|i| i.api_port)
+            .or_else(|| {
+                g.instances
+                    .iter()
+                    .find(|(id, _)| {
+                        crate::channels::instance_kind(id).as_deref()
+                            == Some(crate::channels::PAID)
+                    })
+                    .map(|(_, i)| i.api_port)
+            })
+            .unwrap_or(API_PORT),
+        Err(_) => API_PORT,
+    }
+}
+
+/// API-порт платной ячейки по id: сначала живой инстанс, потом реестр
+/// (порт+1200), иначе каноничный paid_api_port (честный фолбэк как раньше).
+pub fn paid_api_port_for(id: &str) -> u16 {
+    instance_api_port(id)
+        .or_else(|| crate::channels::port_of(id).map(crate::channels::api_port))
+        .unwrap_or_else(paid_api_port)
 }
 
 fn emit_log(app: &AppHandle, msg: String) {
@@ -1477,7 +1565,10 @@ fn kill_mihomo_any() {
 /// Остановка канала (без убийства по имени — только наш процесс). Для «off».
 fn stop_channel(app: Option<&AppHandle>) -> bool {
     GUARD_ON.store(false, Ordering::SeqCst);
+    crate::reserve::stop_all_guards();
+    crate::warp_ops::stop_all_guards();
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    guard_owner_clear();
     crate::psiphon::stop_sidecar(); // sidecar Psiphon умирает вместе с каналом
     let had_child = if let Ok(mut g) = CHANNEL.lock() {
         let had = !g.instances.is_empty();
@@ -1509,7 +1600,10 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
 /// канала — это stop_instance/stop_channel, а не этот путь.
 pub fn shutdown_for_exit() {
     GUARD_ON.store(false, Ordering::SeqCst);
+    crate::reserve::stop_all_guards();
+    crate::warp_ops::stop_all_guards();
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    guard_owner_clear();
     let mut stopped_psiphon = false;
     if let Ok(mut g) = CHANNEL.lock() {
         if let Some(mut inst) = g.instances.remove(crate::channels::PSIPHON) {
@@ -1549,7 +1643,7 @@ fn patch_instance_ports(text: &str, port: u16, api_port: u16) -> String {
 /// Каталог инстанса: изолированный cache.db и копии провайдеров (mihomo ищет
 /// proxy-providers относительно -d). Два ядра на одном -d = конфликт cache.db
 /// (bbolt держит эксклюзивную блокировку) — каталог на канал обязателен.
-fn instance_dir(id: &str) -> PathBuf {
+pub(crate) fn instance_dir(id: &str) -> PathBuf {
     proxy_dir().join("instances").join(id)
 }
 
@@ -1755,6 +1849,13 @@ pub(crate) fn patch_paid_yaml_tree(text: &str) -> Result<String, String> {
 /// до файловой системы), плюс канал обязан быть в реестре юзера — чужой
 /// файл не патчим.
 fn generate_paid_config(src_file: &str) -> Result<PathBuf, String> {
+    generate_paid_config_for(crate::channels::PAID, src_file)
+}
+
+/// Патч yaml-канала юзера в конфиг КОНКРЕТНОЙ ячейки paid: у каждой ячейки
+/// свой paid.yaml в её instance-каталоге (instances/<id>/), ячейки не делят
+/// один файл. Источник — id канала из реестра (см. патч-защита выше).
+fn generate_paid_config_for(instance_id: &str, src_file: &str) -> Result<PathBuf, String> {
     if src_file.contains('\\') || src_file.contains('/') || src_file.contains("..") {
         return Err(format!("Недопустимый id канала: «{}»", src_file));
     }
@@ -1762,9 +1863,8 @@ fn generate_paid_config(src_file: &str) -> Result<PathBuf, String> {
     if entry_name_by_file(&reg, src_file).is_none() {
         return Err(format!("Канал «{}» не найден в списке — добавь его заново", src_file));
     }
-    let dir = proxy_dir();
     let src_path = profiles_dir().join(src_file);
-    let out_path = dir.join("paid.yaml");
+    let out_path = instance_dir(instance_id).join("paid.yaml");
     let text = std::fs::read_to_string(&src_path)
         .map_err(|e| format!("не прочитать {}: {}", src_path.display(), e))?;
 
@@ -1780,10 +1880,15 @@ fn generate_paid_config(src_file: &str) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
-/// Проверка запасного конфига: файл и ключевые поля (порты, WG-сервер).
+/// Проверка запасного конфига каноничной ячейки (легаси-путь).
 fn validate_reserve_config() -> Result<PathBuf, String> {
-    let path = proxy_dir().join("reserve_profile.yaml");
-    let text = std::fs::read_to_string(&path)
+    validate_reserve_config_at(&proxy_dir().join("reserve_profile.yaml"))
+}
+
+/// Проверка запасного конфига ячейки: файл и ключевые поля (порты, WG-сервер).
+/// У мульти-ячейки WG свой reserve.yaml в её instance-каталоге.
+fn validate_reserve_config_at(path: &std::path::Path) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string(path)
         .map_err(|_| format!("Нет запасного профиля {} — положи валидированный шаблон в эту папку", path.display()))?;
     if !text.contains(&format!("mixed-port: {}", PROXY_PORT)) {
         return Err(format!("{}: ожидался mixed-port: {} — файл не тот?", path.display(), PROXY_PORT));
@@ -1791,7 +1896,7 @@ fn validate_reserve_config() -> Result<PathBuf, String> {
     if !text.contains("type: wireguard") {
         return Err(format!("{}: нет wireguard outbound — запасной канал без WG невозможен", path.display()));
     }
-    Ok(path)
+    Ok(path.to_path_buf())
 }
 
 /// Основной инстанс для легаси-полей (status/active_channel_id/channel_mode).
@@ -1929,7 +2034,7 @@ pub fn adopt_live_instances(app: &AppHandle) {
             );
             continue;
         };
-        if crate::channels::descriptor(&id).is_none() || id == crate::channels::DPI {
+        if crate::channels::instance_kind(&id).is_none() || id == crate::channels::DPI {
             emit_log(
                 app,
                 format!(
@@ -1951,13 +2056,15 @@ pub fn adopt_live_instances(app: &AppHandle) {
             _ => match ports_from_instance_yaml(&id) {
                 Some(pair) => pair,
                 None => {
-                    let p = crate::channels::default_port(&id);
+                    let p = crate::channels::port_of(&id)
+                        .unwrap_or_else(|| crate::channels::default_port(&id));
                     (p, crate::channels::api_port(p))
                 }
             },
         };
         if port == 0 {
-            port = crate::channels::default_port(&id);
+            port = crate::channels::port_of(&id)
+                .unwrap_or_else(|| crate::channels::default_port(&id));
         }
         if api_port == 0 {
             api_port = crate::channels::api_port(port);
@@ -2033,20 +2140,21 @@ pub fn adopt_live_instances(app: &AppHandle) {
         }
     }
 
-    // Гарды здоровья — как при обычном включении (по владельцу).
+    // Гарды здоровья — как при обычном включении (по KIND ячейки).
     for id in &adopted {
-        match id.as_str() {
+        let kind = crate::channels::instance_kind(id).unwrap_or_default();
+        match kind.as_str() {
             crate::channels::WG => {
-                crate::reserve::start_guard(app.clone());
+                crate::reserve::start_guard_for(app.clone(), id);
             }
             crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
             | crate::channels::PSIPHON => {
-                guard_owner_set(id);
-                crate::warp_ops::start_guard(app.clone());
+                guard_owner_add(id);
+                crate::warp_ops::start_guard_for(app.clone(), id);
                 // Psiphon: aether-sidecar прошлая GUI унесла kill-on-close'ом
-                // (TreeChild, осознанно — см. psiphon.rs); mihomo усыновлён,
+                // (TreeChild, psiphon.rs); mihomo усыновлён,
                 // поднимаем НОВЫЙ sidecar, иначе порт жив, а туннеля нет.
-                if id == crate::channels::PSIPHON {
+                if kind == crate::channels::PSIPHON {
                     if let Err(e) = crate::psiphon::start_sidecar(app) {
                         emit_log(app, format!("[adopt] psiphon sidecar не поднялся: {}", e));
                     }
@@ -2061,15 +2169,12 @@ pub fn adopt_live_instances(app: &AppHandle) {
     // тем же локом транзакций, что и channels::enable.
     if let Ok(_tx) = crate::channels::channel_config_tx() {
         let mut st = crate::channels::load_state();
-        for channel in crate::channels::CHANNELS {
-            if channel.id == crate::channels::DPI {
+        for iid in crate::channels::instance_ids(&st) {
+            if iid == crate::channels::DPI {
                 continue;
             }
-            let on = adopted.iter().any(|id| id == channel.id);
-            if let Some(entry) = st
-                .get_mut("channels")
-                .and_then(|c| c.get_mut(channel.id))
-            {
+            let on = adopted.iter().any(|a| *a == iid);
+            if let Some(entry) = st.get_mut("instances").and_then(|m| m.get_mut(&iid)) {
                 entry["enabled"] = json!(on);
             }
         }
@@ -2092,28 +2197,25 @@ pub fn adopt_live_instances(app: &AppHandle) {
     }
 }
 
-/// Mode усыновлённого инстанса: live_state.mode → имя платного профиля из
-/// channels.json (paid) → `__<id>__`.
+/// Mode усыновлённого инстанса: live_state.mode → привязка ячейки из реестра
+/// (mode_for_instance: paid → профиль, остальные → "__<id>__").
 fn mode_for_adopted(id: &str, live: Option<&crate::proc_own::LiveInstance>) -> String {
     if let Some(row) = live {
         if !row.mode.is_empty() {
             return row.mode.clone();
         }
     }
-    if id == crate::channels::PAID {
-        let st = crate::channels::load_state();
-        let profile = st
-            .get("paid_profile")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if !profile.is_empty() {
-            return profile;
+    match crate::channels::instance_kind(id) {
+        Some(kind) => {
+            let mode = mode_for_instance(id, &kind);
+            if mode.is_empty() {
+                format!("__{}__", id)
+            } else {
+                mode
+            }
         }
-        return String::new();
+        None => format!("__{}__", id),
     }
-    format!("__{}__", id)
 }
 
 /// Переключение канала. mode — id из реестра юзера: «off», «__wg__»
@@ -2414,6 +2516,25 @@ pub fn refresh_channel_exclude() -> Result<usize, String> {
     refresh_channel_exclude_from(&[])
 }
 
+/// Один конфиг из нескольких не прочитан — остальные всё равно применяем;
+/// для единственного живого канала ошибка остаётся честной.
+fn return_if_single(
+    live: &[String],
+    id: &str,
+    path: &std::path::Path,
+    e: &std::io::Error,
+) -> Result<(), String> {
+    if live.len() == 1 {
+        return Err(format!(
+            "конфиг канала «{}» не прочитан ({}): {}",
+            id,
+            path.display(),
+            e
+        ));
+    }
+    Ok(())
+}
+
 fn refresh_channel_exclude_from(fresh_nodes: &[String]) -> Result<usize, String> {
     // Мульти-инстанс: union адресов свежего конфига и всех живых каналов,
     // иначе включение следующего канала снимает защиту нод предыдущего.
@@ -2423,24 +2544,37 @@ fn refresh_channel_exclude_from(fresh_nodes: &[String]) -> Result<usize, String>
     }
     let mut nodes = fresh_nodes.to_vec();
     for id in &live {
-        let path = if id == WG_CHANNEL_ID {
-            crate::reserve::reserve_profile_path()
-        } else {
-            instance_dir(id).join("instance.yaml")
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                for d in crate::channel_endpoints::node_domains_from_yaml(&text) {
-                    if !nodes.contains(&d) {
-                        nodes.push(d);
+        // У каждой ячейки (включая WG) рабочий конфиг — instance.yaml в её
+        // каталоге (start_mihomo пишет его перед спавном). Фолбэк — источник
+        // WG-ячейки: рабочий файл мог ещё не записаться.
+        let path = instance_dir(id).join("instance.yaml");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let kind = crate::channels::instance_kind(id).unwrap_or_default();
+                if kind == crate::channels::WG {
+                    let src = if id == crate::channels::WG {
+                        crate::reserve::reserve_profile_path()
+                    } else {
+                        instance_dir(id).join("reserve.yaml")
+                    };
+                    match std::fs::read_to_string(&src) {
+                        Ok(t) => Some(t),
+                        Err(e2) => {
+                            return_if_single(&live, id, &src, &e2)?;
+                            None
+                        }
                     }
+                } else {
+                    return_if_single(&live, id, &path, &e)?;
+                    None
                 }
             }
-            Err(e) => {
-                // Один конфиг из нескольких не прочитан — остальные всё равно
-                // применяем; для одиночного канала ошибка остаётся честной.
-                if live.len() == 1 {
-                    return Err(format!("конфиг канала не прочитан ({}): {}", path.display(), e));
+        };
+        if let Some(text) = text {
+            for d in crate::channel_endpoints::node_domains_from_yaml(&text) {
+                if !nodes.contains(&d) {
+                    nodes.push(d);
                 }
             }
         }
@@ -2456,6 +2590,16 @@ fn mark_active_channel(file_id: &str) {
     let _ = write_registry(&reg);
 }
 
+
+/// Mode-строка ячейки по контракту v2: множественные (paid/wg/pawg) —
+/// `inst:<id>`; одиночные — `__<kind>__`.
+fn mode_for_instance(id: &str, kind: &str) -> String {
+    if crate::channels::is_multi(kind) {
+        format!("inst:{}", id)
+    } else {
+        format!("__{}__", kind)
+    }
+}
 
 /// Живая конфигурация канала для restart_instance: mode-строка инстанса.
 /// По id: встроенный тип = "__<id>__", paid = «__paid__» не бывает — paid инстанс
@@ -2479,35 +2623,41 @@ fn instance_mode(id: &str) -> Option<String> {
 pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     let mode = instance_mode(id)
         .ok_or_else(|| format!("инстанс «{}» не поднят — рестарт невозможен", id))?;
-    match id {
+    let kind = crate::channels::instance_kind(id)
+        .ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    // Вид решает генератор (мульти-ячейки: у каждой свои креды/профиль).
+    let st = crate::channels::load_state();
+    let config_path = match kind.as_str() {
         crate::channels::WG => {
-            crate::reserve::generate_reserve_config()?;
+            // Связка ячейки: креды из config.wg_creds → reserve.yaml ячейки.
+            let creds = crate::channels::instance_config_in(&st, id, "wg_creds");
+            let out = instance_dir(id).join("reserve.yaml");
+            crate::reserve::generate_reserve_config_for(&creds, &out)?;
+            validate_reserve_config_at(&out)?
         }
         crate::channels::WARP => {
             crate::warp::generate_warp_config()?;
+            crate::warp::validate_warp_config()?
         }
         crate::channels::AWG => {
             crate::awg_config::generate_awg_config()?;
+            crate::awg_config::validate_awg_config()?
         }
         crate::channels::PAWG => {
-            crate::awg_config::generate_pawg_config()?;
+            let creds = crate::channels::instance_config_in(&st, id, "wg_creds");
+            let out = instance_dir(id).join("pawg.yaml");
+            crate::awg_config::generate_pawg_config_for(&creds, &out)?;
+            crate::awg_config::validate_pawg_config_at(&out)?
         }
         crate::channels::PSIPHON => {
             crate::psiphon::generate_psiphon_config()?;
+            crate::psiphon::validate_psiphon_config()?
         }
         crate::channels::PAID => {
-            generate_paid_config(&mode)?;
+            let prof = crate::channels::instance_config_in(&st, id, "paid_profile");
+            generate_paid_config_for(id, &prof)?
         }
         _ => return Err(format!("неизвестный канал «{}»", id)),
-    }
-    let config_path = match id {
-        crate::channels::WG => validate_reserve_config()?,
-        crate::channels::WARP => crate::warp::validate_warp_config()?,
-        crate::channels::AWG => crate::awg_config::validate_awg_config()?,
-        crate::channels::PAWG => crate::awg_config::validate_pawg_config()?,
-        crate::channels::PSIPHON => crate::psiphon::validate_psiphon_config()?,
-        crate::channels::PAID => proxy_dir().join("paid.yaml"),
-        _ => unreachable!(),
     };
     let (port, api_port) = match (instance_port(id), instance_api_port(id)) {
         (Some(p), Some(a)) => (p, a),
@@ -2549,12 +2699,19 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     if id == crate::channels::PSIPHON {
         crate::psiphon::stop_sidecar();
     }
-    // Гард канала не должен крутиться впустую: wg-гард ligado к wg, warp-гард — к владельцу.
-    if id == crate::channels::WG {
-        GUARD_ON.store(false, Ordering::SeqCst);
+    // Гард канала не должен крутиться впустую: wg-гард привязан к своей
+    // wg-ячейке, warp-гарды — к своим ячейкам (мульти-инстанс: гасим по kind).
+    let kind = crate::channels::instance_kind(id).unwrap_or_default();
+    if kind == crate::channels::WG {
+        crate::reserve::stop_guard_for(id);
     }
-    if id == guard_owner_id() {
-        crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    if matches!(
+        kind.as_str(),
+        crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
+            | crate::channels::PSIPHON
+    ) {
+        guard_owner_remove(id);
+        crate::warp_ops::stop_guard_for(id);
     }
     if let Err(e) = refresh_channel_exclude() {
         emit_log(app, format!("[ROUTING] channel-exclude после выключения «{}» не пересобран: {}", id, e));
@@ -2574,70 +2731,49 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
     if !on {
         return stop_instance(app, id);
     }
-    // Гейты ДО любых убийств (тот же набор, что в channel_set).
-    match id {
-        crate::channels::WG => {
-            if !crate::reserve::has_wg_creds() {
-                return Err("Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»".into());
-            }
-            if !crate::warp::has_warp_account() {
-                return Err("Нет WARP-учётки для PMASQUE — зарегистрируй WARP-канал (1 клик) на вкладке «Канал»".into());
-            }
-        }
-        crate::channels::WARP => {
-            if !crate::warp::has_warp_account() {
-                return Err("Нет WARP-учётки — зарегистрируйся (1 клик) или импортируй wgcf .conf на вкладке «Канал»".into());
-            }
-        }
-        crate::channels::AWG => {
-            if !crate::awg::has_account() {
-                return Err("Нет AWG-учётки — нажми «Зарегистрировать» в карточке канала".into());
-            }
-        }
-        crate::channels::PAWG => {
-            if !crate::awg::has_account() || crate::reserve::load_creds().is_none() {
-                return Err("Proton-over-AWG требует AWG-учётку и WG-креды Proton (Запасной канал)".into());
-            }
-        }
-        crate::channels::PSIPHON => {
-            if !crate::warp::has_warp_account() {
-                return Err("Psiphon-канал ходит через WARP masque — сначала зарегистрируй WARP-канал (1 клик)".into());
+    // Гейты ДО любых убийств. SSOT готовности типа — channels::readiness
+    // (та же функция, что рисует ready/ready_error в state() и фильтре списка).
+    let kind = crate::channels::instance_kind(id)
+        .ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    let st_cfg = crate::channels::load_state();
+    let inst_cfg = st_cfg
+        .get("instances")
+        .and_then(|m| m.get(id))
+        .and_then(|i| i.get("config"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    crate::channels::readiness(&kind, &inst_cfg)?;
+    if kind == crate::channels::DPI {
+        crate::dpi_channel::selected_profile()?;
+        crate::channels::validate_port(
+            crate::channels::DPI,
+            crate::channels::port_for_mode(crate::dpi_channel::DPI_CHANNEL_ID),
+        )?;
+        crate::dpi_direct::ensure_source_port_pool()?;
+        if crate::channels::intercept_enabled(crate::channels::DPI) {
+            // Правила нужны только дополнительному перехвату, не явному SOCKS5.
+            if !crate::app_routing::has_enabled_rules_for(crate::channels::DPI) {
+                return Err("для DPI-перехвата добавь и включи правило программы в карточке DPI".into());
             }
         }
-        crate::channels::PAID => {
-            let st = crate::channels::load_state();
-            let prof = st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if prof.is_empty() {
-                return Err("платному каналу нужен профиль — импортируй .yaml и выбери его".into());
-            }
-        }
-        crate::channels::DPI => {
-            crate::dpi_channel::selected_profile()?;
-            crate::channels::validate_port(
-                crate::channels::DPI,
-                crate::channels::port_for_mode(crate::dpi_channel::DPI_CHANNEL_ID),
-            )?;
-            crate::dpi_direct::ensure_source_port_pool()?;
-            if crate::channels::intercept_enabled(crate::channels::DPI) {
-                // Правила нужны только дополнительному перехвату, не явному SOCKS5.
-                if !crate::app_routing::has_enabled_rules_for(crate::channels::DPI) {
-                    return Err("для DPI-перехвата добавь и включи правило программы в карточке DPI".into());
-                }
-            }
-        }
-        _ => return Err(format!("неизвестный канал «{}»", id)),
     }
 
-    let mode = if id == crate::channels::PAID {
-        let st = crate::channels::load_state();
-        st.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+    // mode: v2-контракт — мульти `inst:<id>`, одиночные `__<kind>__`.
+    let mode = mode_for_instance(id, &kind);
+    // Токен для легаси-реестра paid_profiles.active (как до v2: "__<id>__"
+    // для не-paid, имя профиля для paid).
+    let active_token = if kind == crate::channels::PAID {
+        crate::channels::instance_config_in(&st_cfg, id, "paid_profile")
     } else {
         format!("__{}__", id)
     };
-    let (port, api_port) = if id == crate::channels::DPI {
-        (crate::channels::port_for_mode(&mode), 0)
+    // Порт — по id ячейки из реестра (у каждой ячейки свой; id_of_mode тут
+    // не годится: две paid-ячейки могут делить один профиль-файл).
+    let (port, api_port) = if kind == crate::channels::DPI {
+        (crate::channels::port_for_mode(crate::dpi_channel::DPI_CHANNEL_ID), 0)
     } else {
-        let p = crate::channels::port_for_mode(&mode);
+        let p = crate::channels::port_of(id)
+            .ok_or_else(|| format!("порт ячейки «{}» не назначен — пересоздай канал", id))?;
         (p, crate::channels::api_port(p))
     };
 
@@ -2668,7 +2804,10 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
             if let Some(inst) = g.instances.get_mut(id) {
                 let alive = inst.proc.is_alive();
                 if alive && inst.port == port && port_alive(port) {
-                    if inst.mode == mode || inst.mode.is_empty() {
+                    let same = inst.mode == mode
+                        || inst.mode.is_empty()
+                        || crate::channels::id_of_mode(&inst.mode, "") == id;
+                    if same {
                         already_live = true;
                     } else {
                         inst.proc.terminate();
@@ -2679,7 +2818,7 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
         if already_live {
             set_primary(id, &mode);
-            mark_active_channel(&mode);
+            mark_active_channel(&active_token);
             emit_log(app, format!("[Канал] «{}» уже жив на порту {} — перезапуск не нужен.", id, port));
             return Ok(format!("Канал «{}» уже включён (порт {}).", id, port));
         }
@@ -2697,7 +2836,7 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         let profile = crate::dpi_channel::selected_profile()?;
         crate::dpi_channel::start(app)?;
         set_primary(crate::channels::DPI, &mode);
-        mark_active_channel(&mode);
+        mark_active_channel(&active_token);
         emit_log(app, format!("[DPI] Канал «{}» включён (профиль «{}»). {}", crate::dpi_channel::DPI_CHANNEL_NAME, profile, crate::dpi_channel::DPI_STATUS_NOTE));
         return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
     }
@@ -2729,10 +2868,14 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         flush_dns();
     }
 
-    let config_path = match id {
+    // Конфиг — по KIND ячейки и её привязке (креды/профиль), у мульти-ячеек
+    // свои файлы в instance-каталоге.
+    let config_path = match kind.as_str() {
         crate::channels::WG => {
-            crate::reserve::generate_reserve_config()?;
-            validate_reserve_config()?
+            let creds = crate::channels::instance_config_in(&st_cfg, id, "wg_creds");
+            let out = instance_dir(id).join("reserve.yaml");
+            crate::reserve::generate_reserve_config_for(&creds, &out)?;
+            validate_reserve_config_at(&out)?
         }
         crate::channels::WARP => {
             crate::warp::generate_warp_config()?;
@@ -2743,14 +2886,19 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
             crate::awg_config::validate_awg_config()?
         }
         crate::channels::PAWG => {
-            crate::awg_config::generate_pawg_config()?;
-            crate::awg_config::validate_pawg_config()?
+            let creds = crate::channels::instance_config_in(&st_cfg, id, "wg_creds");
+            let out = instance_dir(id).join("pawg.yaml");
+            crate::awg_config::generate_pawg_config_for(&creds, &out)?;
+            crate::awg_config::validate_pawg_config_at(&out)?
         }
         crate::channels::PSIPHON => {
             crate::psiphon::generate_psiphon_config()?;
             crate::psiphon::validate_psiphon_config()?
         }
-        crate::channels::PAID => generate_paid_config(&mode)?,
+        crate::channels::PAID => {
+            let prof = crate::channels::instance_config_in(&st_cfg, id, "paid_profile");
+            generate_paid_config_for(id, &prof)?
+        }
         _ => unreachable!(),
     };
 
@@ -2770,22 +2918,22 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
     }
 
-    // Гарды — по владельцу инстанса.
-    match id {
+    // Гарды — по KIND ячейки (каждая warp-ячейка под своим гардом).
+    match kind.as_str() {
         crate::channels::WG => {
-            crate::reserve::start_guard(app.clone());
+            crate::reserve::start_guard_for(app.clone(), id);
             emit_log(app, "PMASQUE-канал: гард здоровья запущен (204×3 → рестарт).".into());
         }
         crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
         | crate::channels::PSIPHON => {
-            guard_owner_set(id);
-            crate::warp_ops::start_guard(app.clone());
+            guard_owner_add(id);
+            crate::warp_ops::start_guard_for(app.clone(), id);
             emit_log(app, "health-check туннеля запущен.".into());
         }
         _ => {}
     }
     set_primary(id, &mode);
-    mark_active_channel(&mode);
+    mark_active_channel(&active_token);
     Ok(format!("Канал «{}» включён (порт {}).", id, port))
 }
 
@@ -2921,6 +3069,103 @@ mod instance_ports_tests {
         assert!(!live_row_matches(&row, 1868, 133_000_000_000_000_000));
         assert!(!live_row_matches(&row, 70588, 133_000_000_000_000_001));
         assert!(!live_row_matches(&row, 70588, 0));
+    }
+}
+
+#[cfg(test)]
+mod multi_cell_tests {
+    use super::{generate_paid_config_for, instance_dir, mode_for_instance, validate_reserve_config_at};
+    use crate::channels;
+
+    /// Контракт v2: мульти-ячейки → `inst:<id>`, одиночные → `__<kind>__`,
+    /// и обратное отображение id_of_mode возвращает тот же id.
+    #[test]
+    fn mode_tokens_follow_v2_contract() {
+        assert_eq!(mode_for_instance("paid", "paid"), "inst:paid");
+        assert_eq!(mode_for_instance("paid-2", "paid"), "inst:paid-2");
+        assert_eq!(mode_for_instance("wg-2", "wg"), "inst:wg-2");
+        assert_eq!(mode_for_instance("pawg", "pawg"), "inst:pawg");
+        assert_eq!(mode_for_instance("dpi", "dpi"), "__dpi__");
+        assert_eq!(mode_for_instance("warp", "warp"), "__warp__");
+        assert_eq!(mode_for_instance("awg", "awg"), "__awg__");
+        assert_eq!(mode_for_instance("psiphon", "psiphon"), "__psiphon__");
+
+        assert_eq!(channels::id_of_mode("inst:paid-2", ""), "paid-2");
+        assert_eq!(channels::id_of_mode("inst:wg-2", ""), "wg-2");
+        assert_eq!(channels::id_of_mode("__warp__", ""), "warp");
+        assert_eq!(channels::id_of_mode("__dpi__", ""), "dpi");
+        for (id, kind) in [
+            ("paid-3", channels::PAID),
+            ("wg-2", channels::WG),
+            ("pawg-2", channels::PAWG),
+        ] {
+            let mode = mode_for_instance(id, kind);
+            assert_eq!(channels::id_of_mode(&mode, ""), id, "mode {}", mode);
+        }
+    }
+
+    /// У каждой ячейки свой каталог конфигов (не делят один proxy/paid.yaml).
+    #[test]
+    fn instance_dirs_are_per_cell() {
+        let a = instance_dir("paid");
+        let b = instance_dir("paid-2");
+        assert_ne!(a, b);
+        assert!(a.ends_with(std::path::Path::new("instances").join("paid")));
+        assert!(b.ends_with(std::path::Path::new("instances").join("paid-2")));
+    }
+
+    /// Валидатор запасного конфига ячейки: проверяет mixed-port и wireguard
+    /// outbound, отсутствие/чужой порт — честная ошибка (без запуска mihomo).
+    #[test]
+    fn validate_reserve_config_at_checks_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "dpi_gui_reserve_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("reserve.yaml");
+        std::fs::write(
+            &good,
+            format!(
+                "mixed-port: {}\nproxies:\n  - name: p\n    type: wireguard\n",
+                super::PROXY_PORT
+            ),
+        )
+        .unwrap();
+        assert_eq!(validate_reserve_config_at(&good).unwrap(), good);
+
+        let no_wg = dir.join("no_wg.yaml");
+        std::fs::write(&no_wg, format!("mixed-port: {}\n", super::PROXY_PORT)).unwrap();
+        assert!(validate_reserve_config_at(&no_wg).is_err());
+
+        let bad_port = dir.join("bad_port.yaml");
+        std::fs::write(&bad_port, "mixed-port: 1234\nproxies:\n  - type: wireguard\n").unwrap();
+        assert!(validate_reserve_config_at(&bad_port).is_err());
+
+        assert!(validate_reserve_config_at(&dir.join("missing.yaml")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Патч платного профиля: path traversal/неизвестный профиль — ошибка
+    /// до любых записей в instance-каталог.
+    #[test]
+    fn paid_config_rejects_bad_or_unknown_profile() {
+        assert!(generate_paid_config_for("paid-2", "../evil.yaml").is_err());
+        assert!(generate_paid_config_for("paid-2", "a/b.yaml").is_err());
+        assert!(generate_paid_config_for("paid-2", "..").is_err());
+        assert!(generate_paid_config_for("paid-2", "no_such_profile_xyz.yaml").is_err());
+    }
+
+    /// API-порт paid-ячейки: реестр ячейки (порт+1200) как фолбэк без ядра.
+    #[test]
+    fn paid_api_port_for_registry_fallback() {
+        // id, которого нет в реестре: port_of → None → фолбэк канона (>= API_PORT).
+        let p = super::paid_api_port_for("__no_such_paid_cell__");
+        assert!(p >= 9000, "должен вернуться боевой/канонический API-порт: {}", p);
     }
 }
 

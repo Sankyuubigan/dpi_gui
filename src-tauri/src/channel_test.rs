@@ -77,6 +77,53 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Путь боевого конфига ТИПА канала (одиночные типы делят файл на весь тип).
+fn kind_profile_path(kind: &str) -> Option<PathBuf> {
+    let dir = proxy_core::proxy_dir();
+    Some(match kind {
+        crate::channels::WG => dir.join("reserve_profile.yaml"),
+        crate::channels::WARP => dir.join("warp_profile.yaml"),
+        crate::channels::AWG => dir.join("awg_profile.yaml"),
+        crate::channels::PAWG => dir.join("pawg_profile.yaml"),
+        crate::channels::PSIPHON => dir.join("psiphon_profile.yaml"),
+        _ => return None,
+    })
+}
+
+/// Цель теста: ячейка v2 (id + kind) или легаси-токен (`__wg__` / имя
+/// yaml-файла платного профиля из старого реестра).
+enum TestTarget {
+    Cell { id: String, kind: String },
+    Legacy { kind: String, token: String },
+}
+
+impl TestTarget {
+    fn kind(&self) -> &str {
+        match self {
+            TestTarget::Cell { kind, .. } => kind,
+            TestTarget::Legacy { kind, .. } => kind,
+        }
+    }
+}
+
+fn resolve_test_target(id: &str) -> TestTarget {
+    if let Some(kind) = id.strip_prefix("__").and_then(|s| s.strip_suffix("__")) {
+        if crate::channels::descriptor(kind).is_some() {
+            return TestTarget::Legacy { kind: kind.to_string(), token: id.to_string() };
+        }
+    }
+    let st = crate::channels::load_state();
+    let esc = id.replace('~', "~0").replace('/', "~1");
+    if let Some(kind) = st
+        .pointer(&format!("/instances/{}/kind", esc))
+        .and_then(|v| v.as_str())
+    {
+        return TestTarget::Cell { id: id.to_string(), kind: kind.to_string() };
+    }
+    // Легаси: имя файла платного профиля из реестра.
+    TestTarget::Legacy { kind: crate::channels::PAID.to_string(), token: id.to_string() }
+}
+
 /// Путь боевого конфига канала; для платных — None (собирается из профиля
 /// юзера через patch_paid_yaml_tree). Файла нет → честная ошибка с причиной
 /// (не учётки/кредов — канал настроить нельзя, тестировать нечего).
@@ -84,47 +131,54 @@ fn combat_config_path(id: &str) -> Result<Option<PathBuf>, String> {
     if id.contains('\\') || id.contains('/') || id.contains("..") {
         return Err(format!("Недопустимый id канала: «{}»", id));
     }
-    let dir = proxy_core::proxy_dir();
-    let p = match id {
-        "__wg__" => Some(dir.join("reserve_profile.yaml")),
-        "__warp__" => Some(dir.join("warp_profile.yaml")),
-        "__awg__" => Some(dir.join("awg_profile.yaml")),
-        "__pawg__" => Some(dir.join("pawg_profile.yaml")),
-        "__psiphon__" => Some(dir.join("psiphon_profile.yaml")),
-        _ => None,
-    };
-    if let Some(p) = &p {
-        if !p.exists() {
-            return Err(format!(
-                "конфиг канала не собран ({} отсутствует) — для канала нет учётки/кредов",
-                p.display()
-            ));
+    // Легаси-токен «__<kind>__» → файл типа (paid/dpi токенами не бывают).
+    if let Some(kind) = id.strip_prefix("__").and_then(|s| s.strip_suffix("__")) {
+        if crate::channels::descriptor(kind).is_some() {
+            let p = kind_profile_path(kind)
+                .ok_or_else(|| format!("Недопустимый id канала: «{}»", id))?;
+            if !p.exists() {
+                return Err(format!(
+                    "конфиг канала не собран ({} отсутствует) — для канала нет учётки/кредов",
+                    p.display()
+                ));
+            }
+            return Ok(Some(p));
         }
     }
-    Ok(p)
+    Ok(None)
 }
 
 /// Текст тестового конфига: боевые порты → тестовые (7897→7920, 9097→9120;
 /// psiphon: +10818→10828, 7901→7921). Платный проходит через патчдерево
 /// (TUN off, fake-ip, порты канала) — как в бою, но с тестовыми портами.
-fn test_config_text(id: &str, combat_text: &str) -> Result<String, String> {
-    let base = if id.starts_with("__") {
-        combat_text.to_string()
-    } else {
+fn test_config_text_for(kind: &str, combat_text: &str) -> Result<String, String> {
+    let base = if kind == crate::channels::PAID {
         proxy_core::patch_paid_yaml_tree(combat_text)?
+    } else {
+        combat_text.to_string()
     };
     let mut t = base.replace("7897", "7920").replace("9097", "9120");
-    if id == "__psiphon__" {
+    if kind == crate::channels::PSIPHON {
         t = t.replace("10818", "10828").replace("7901", "7921");
     }
     Ok(t)
 }
 
-fn write_test_config(id: &str, combat_text: &str) -> Result<PathBuf, String> {
+/// Легаси-обёртка для тестов: kind выводится из старого токена.
+fn test_config_text(id: &str, combat_text: &str) -> Result<String, String> {
+    let kind = id
+        .strip_prefix("__")
+        .and_then(|s| s.strip_suffix("__"))
+        .map(String::from)
+        .unwrap_or_else(|| crate::channels::PAID.to_string());
+    test_config_text_for(&kind, combat_text)
+}
+
+fn write_test_config(id: &str, kind: &str, combat_text: &str) -> Result<PathBuf, String> {
     let dir = test_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
-    let text = test_config_text(id, combat_text)?;
+    let text = test_config_text_for(kind, combat_text)?;
     let text = prepend_echo_rules(&text)?;
     let file = if id.ends_with(".yaml") { id.to_string() } else { format!("{}.yaml", id) };
     let path = dir.join(file);
@@ -756,24 +810,52 @@ fn warmup_channel(port: u16) -> Probe {
 /// psiphon). Тестовые процессы гасятся KillOnDrop'ом при любом выходе.
 pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
     let t0 = Instant::now();
-    let reg = proxy_core::paid_profiles_list();
-    let name = reg["profiles"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|p| p["file"].as_str() == Some(id))
-                .and_then(|p| p["name"].as_str())
-        })
-        .unwrap_or(id)
-        .to_string();
+    if id.contains('\\') || id.contains('/') || id.contains("..") {
+        return Err(format!("Недопустимый id канала: «{}»", id));
+    }
+    let target = resolve_test_target(id);
+    let kind = target.kind().to_string();
+    if kind == crate::channels::DPI {
+        return Err("DPI-канал не работает через mihomo — его проверяет диагностика обхода".into());
+    }
 
     // «Активный» = включён ПРЯМО СЕЙЧАС (живой CHANNEL.mode), а не «последний
     // выбранный» из persisted-реестра: после рестарта приложения движок не
     // поднят, реестр всё ещё помечал канал активным — тест шёл на боевой порт
     // и ложно отдавал «МЁРТВ» (инцидент 22.11.26). Неактивный канал тестируется
     // на стенде, как все остальные.
-    let active = proxy_core::channel_mode() == id;
-    let port = if active { proxy_core::PROXY_PORT } else { TEST_MIXED_PORT };
+    let live_id = crate::channels::id_of_live_mode();
+    let (name, active) = match &target {
+        TestTarget::Cell { id, .. } => {
+            let n = crate::channels::instance_name(id);
+            let name = if n.is_empty() { id.clone() } else { n };
+            (name, !live_id.is_empty() && live_id == *id)
+        }
+        TestTarget::Legacy { kind, token } => {
+            let active = if kind == crate::channels::PAID {
+                !live_id.is_empty()
+                    && crate::channels::instance_config(&live_id, "paid_profile") == *token
+            } else {
+                live_id == *kind
+            };
+            let reg = proxy_core::paid_profiles_list();
+            let name = reg["profiles"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|p| p["file"].as_str() == Some(token.as_str()))
+                        .and_then(|p| p["name"].as_str())
+                })
+                .unwrap_or(token.as_str())
+                .to_string();
+            (name, active)
+        }
+    };
+    let port = if active {
+        proxy_core::instance_port(&live_id).unwrap_or(proxy_core::PROXY_PORT)
+    } else {
+        TEST_MIXED_PORT
+    };
     emit_log(app, format!("[Тест каналов] «{}»: старт{}...", name,
         if active { " (активный, боевой порт)" } else { " (тестовый стенд)" }));
 
@@ -784,22 +866,63 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
     // 10061 (порт закрылся) → ложные «МЁРТВ» на живых каналах (инцидент 21.11.26).
     let mut child: Option<KillOnDrop> = None;
     if !active {
-        let combat_path = combat_config_path(id)?;
-        let combat_text = match &combat_path {
-            Some(p) => std::fs::read_to_string(p)
-                .map_err(|e| format!("не прочитать {}: {}", p.display(), e))?,
-            None => {
-                // Платный: исходник юзера в paid_profiles/ (личное, в AppData).
-                let src = proxy_core::proxy_dir().join("paid_profiles").join(id);
-                std::fs::read_to_string(&src)
-                    .map_err(|e| format!("не прочитать {}: {}", src.display(), e))?
-            }
+        // Боевой конфиг: у мульти-ячейки свой файл в её instance-каталоге
+        // (генерим при отсутствии — как при включении, только в её каталог);
+        // одиночные типы делят файл типа; платный собирается из профиля юзера.
+        let combat_text = match &target {
+            TestTarget::Cell { id, kind } => match kind.as_str() {
+                crate::channels::PAID => {
+                    let file = crate::channels::instance_config(id, "paid_profile");
+                    let src = proxy_core::proxy_dir().join("paid_profiles").join(&file);
+                    std::fs::read_to_string(&src)
+                        .map_err(|e| format!("не прочитать {}: {}", src.display(), e))?
+                }
+                crate::channels::WG | crate::channels::PAWG => {
+                    let creds = crate::channels::instance_config(id, "wg_creds");
+                    let out = proxy_core::instance_dir(id).join(if kind == crate::channels::WG {
+                        "reserve.yaml"
+                    } else {
+                        "pawg.yaml"
+                    });
+                    if kind == crate::channels::WG {
+                        crate::reserve::generate_reserve_config_for(&creds, &out)
+                    } else {
+                        crate::awg_config::generate_pawg_config_for(&creds, &out)
+                    }
+                    .map_err(|e| format!("конфиг ячейки «{}» не собран: {}", id, e))?;
+                    std::fs::read_to_string(&out)
+                        .map_err(|e| format!("не прочитать {}: {}", out.display(), e))?
+                }
+                _ => {
+                    let p = kind_profile_path(kind).ok_or_else(|| {
+                        format!("у канала «{}» нет mihomo-конфига для теста", kind)
+                    })?;
+                    if !p.exists() {
+                        return Err(format!(
+                            "конфиг канала не собран ({} отсутствует) — для канала нет учётки/кредов",
+                            p.display()
+                        ));
+                    }
+                    std::fs::read_to_string(&p)
+                        .map_err(|e| format!("не прочитать {}: {}", p.display(), e))?
+                }
+            },
+            TestTarget::Legacy { token, .. } => match combat_config_path(token)? {
+                Some(p) => std::fs::read_to_string(&p)
+                    .map_err(|e| format!("не прочитать {}: {}", p.display(), e))?,
+                None => {
+                    // Платный: исходник юзера в paid_profiles/ (личное, в AppData).
+                    let src = proxy_core::proxy_dir().join("paid_profiles").join(token);
+                    std::fs::read_to_string(&src)
+                        .map_err(|e| format!("не прочитать {}: {}", src.display(), e))?
+                }
+            },
         };
-        let cfg = write_test_config(id, &combat_text)?;
+        let cfg = write_test_config(id, &kind, &combat_text)?;
         let mut c = spawn_test_mihomo(&cfg)?;
         wait_port(port, &mut c, PORT_WAIT)?;
         // Psiphon-стенд: aether (upstream = тестовый WARP-listener mihomo).
-        if id == "__psiphon__" {
+        if kind == crate::channels::PSIPHON {
             let cwd = config::get_app_dir().join("psiphon_test");
             let aether_proc = crate::psiphon::spawn_aether(
                 &format!("http://127.0.0.1:{}", TEST_LISTENER_PORT),
@@ -864,15 +987,26 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
 /// Ошибка одного канала — строка-ошибка в его результате, тест остальных
 /// продолжается (юзер должен увидеть весь список, а не первый упавший).
 pub fn channel_test_all(app: &AppHandle) -> Result<Vec<Value>, String> {
-    let reg = proxy_core::paid_profiles_list();
-    let ids: Vec<String> = reg["profiles"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| p["file"].as_str().map(String::from))
-                .collect()
+    // v2: тестируем ячейки каналов (готовые или включённые), DPI не тестируем
+    // (у него нет mihomo). Старый прогон по платным профилям реестра — легаси.
+    let st = crate::channels::load_state();
+    let ids: Vec<String> = crate::channels::instance_ids(&st)
+        .into_iter()
+        .filter(|id| {
+            let kind = crate::channels::instance_kind_in(&st, id).unwrap_or_default();
+            if kind == crate::channels::DPI {
+                return false;
+            }
+            let cfg = st
+                .pointer(&format!(
+                    "/instances/{}/config",
+                    id.replace('~', "~0").replace('/', "~1")
+                ))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            crate::channels::readiness(&kind, &cfg).is_ok() || crate::channels::enabled(id)
         })
-        .unwrap_or_default();
+        .collect();
     let mut results = Vec::new();
     for id in &ids {
         let _ = app.emit("channel-test-progress", json!({ "id": id, "state": "running" }));
@@ -1096,7 +1230,11 @@ mod live {
                 })?
             }
         };
-        let cfg = write_test_config(id, &combat_text)?;
+        let kind = id
+            .strip_prefix("__")
+            .and_then(|s| s.strip_suffix("__"))
+            .unwrap_or(crate::channels::PAID);
+        let cfg = write_test_config(id, kind, &combat_text)?;
         // Паттерн ИСПРАВЛЕННОГО test_channel: child живёт до конца функции
         // (после проб), а не до конца if-блока.
         let mut child = spawn_test_mihomo(&cfg)?;
@@ -1181,7 +1319,8 @@ mod live {
             .expect("путь psiphon-профиля")
             .expect("psiphon-профиль есть");
         let combat_text = std::fs::read_to_string(&p).expect("прочитать профиль");
-        let cfg = write_test_config("__psiphon__", &combat_text).expect("тест-конфиг");
+        let cfg = write_test_config("__psiphon__", crate::channels::PSIPHON, &combat_text)
+            .expect("тест-конфиг");
         let mut child = spawn_test_mihomo(&cfg).expect("тестовый mihomo");
         wait_port(TEST_MIXED_PORT, &mut child, PORT_WAIT).expect("порт 7920");
         let before = count_proc("psiphon-tunnel-core.exe");
@@ -1229,7 +1368,8 @@ mod live {
             .expect("путь psiphon-профиля")
             .expect("psiphon-профиль есть");
         let combat_text = std::fs::read_to_string(&p).expect("прочитать профиль");
-        let cfg = write_test_config("__psiphon__", &combat_text).expect("тест-конфиг");
+        let cfg = write_test_config("__psiphon__", crate::channels::PSIPHON, &combat_text)
+            .expect("тест-конфиг");
         let mut child = spawn_test_mihomo(&cfg).expect("тестовый mihomo");
         wait_port(TEST_MIXED_PORT, &mut child, PORT_WAIT).expect("порт 7920");
         let cwd = config::get_app_dir().join("psiphon_test");

@@ -801,14 +801,15 @@ fn join_bounded(join: std::thread::JoinHandle<()>, what: &str) -> Result<(), Str
     join.join().map_err(|_| format!("{}: поток завершился panic", what))
 }
 
-/// Relay-порт канала: RELAY_PORT + индекс в channels::CHANNELS (paid=58000,
-/// wg=58002, warp=58003, awg=58004, pawg=58005, psiphon=58006; dpi порта нет).
+/// Relay-порт по стабильному слоту ячейки: RELAY_PORT + slot (0..31).
+/// Канонические слоты 0..6 сохраняют прежние порты 58000..58006.
+pub fn relay_port_for_slot(slot: u16) -> u16 {
+    RELAY_PORT + slot.min(crate::channels::MAX_SLOTS - 1)
+}
+
+/// Relay-порт канала (ячейки): слот берётся из реестра channels.json.
 pub fn relay_port_for(channel: &str) -> u16 {
-    let idx = crate::channels::CHANNELS
-        .iter()
-        .position(|d| d.id == channel)
-        .unwrap_or(0) as u16;
-    RELAY_PORT + idx
+    crate::channels::relay_port_of(channel)
 }
 
 /// Живой CaptureState канала (None = перехват канала выключен).
@@ -1037,12 +1038,12 @@ pub fn start_persisted_except(exclude: &str) {
         Ok(g) => g,
         Err(e) => { log::warn!("[AppRouting] capture lifecycle mutex повреждён: {}", e); return; }
     };
-    for channel in crate::channels::CHANNELS {
-        if channel.id == exclude || !crate::channels::intercept_enabled(channel.id) {
+    for channel in crate::channels::instance_ids(&crate::channels::load_state()) {
+        if channel == exclude || !crate::channels::intercept_enabled(&channel) {
             continue;
         }
-        if let Err(e) = start_channel_inner(channel.id) {
-            log::warn!("[AppRouting] не восстановить перехват «{}»: {}", channel.id, e);
+        if let Err(e) = start_channel_inner(&channel) {
+            log::warn!("[AppRouting] не восстановить перехват «{}»: {}", channel, e);
         }
     }
 }
@@ -1168,10 +1169,12 @@ fn stop_inner() {
 /// Compat: старый вызов start() без канала = старт ПЕРВОГО канала с правилами
 /// (легаси-вызовы). Новый UI зовёт start_channel(id) напрямую.
 pub fn start() -> Result<bool, String> {
-    let candidate = crate::channels::CHANNELS
-        .iter()
-        .find(|d| d.supports_intercept && crate::app_routing::has_enabled_rules_for(d.id))
-        .map(|d| d.id.to_string());
+    let candidate = crate::channels::instance_ids(&crate::channels::load_state())
+        .into_iter()
+        .find(|id| {
+            crate::channels::descriptor_of(id).is_some_and(|d| d.supports_intercept)
+                && crate::app_routing::has_enabled_rules_for(id)
+        });
     match candidate {
         Some(id) => start_channel(&id),
         None => Ok(false),

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
-import { Globe, FlaskConical, Loader2, RotateCcw } from "lucide-react";
+import { Globe, FlaskConical, Loader2, RotateCcw, Plus, MoreVertical, Pencil, Trash2, X, FileUp } from "lucide-react";
 import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
 import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
@@ -65,6 +65,16 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     setSelectedId(id);
     try { localStorage.setItem("dpi_channel_selected", id); } catch { /* noop */ }
   };
+  // v2: список видимых ячеек — одиночные всегда (иначе не зарегистрировать WARP/AWG),
+  // мульти-ячейка видна, если настроена/включена/работает. Незнакомый id → live/первая.
+  const cards: Card[] = chState?.channels || [];
+  const visibleCards = cards.filter((c) => !c.multi || Boolean(c.configured || c.enabled || c.running || c.ready));
+  const liveId: string = chState?.live_id || "";
+  const liveCard: Card | undefined = cards.find((c) => c.id === liveId);
+  const selectedCard = visibleCards.find((c) => c.id === selectedId)
+    || visibleCards.find((c) => c.id === liveId)
+    || visibleCards[0];
+  const pacInstance: string = chState?.pac_instance ?? chState?.pac_channel ?? "";
   // Учётки (статусы без приватных полей).
   const [creds, setCreds] = useState<any>({ present: false });
   const [warp, setWarp] = useState<any>({ present: false });
@@ -72,12 +82,25 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const [awg, setAwg] = useState<any>({ has_account: false, pawg_available: false });
   const [awgBusy, setAwgBusy] = useState(false);
   const [psiphon, setPsiphon] = useState<any>({ installed: false, running: false, ready: false });
-  // Страна выхода платного канала: SSOT — живой REST mihomo.
-  const [paidSel, setPaidSel] = useState<any>(null);
+  // Страна выхода платной ячейки: SSOT — живой REST mihomo; состояние на каждую ячейку.
+  const [paidBy, setPaidBy] = useState<Record<string, any>>({});
   const [paidSelBusy, setPaidSelBusy] = useState(false);
-  const [paidHealth, setPaidHealth] = useState<Record<string, any>>({});
+  const [paidHealthBy, setPaidHealthBy] = useState<Record<string, Record<string, any>>>({});
   const [paidHealthBusy, setPaidHealthBusy] = useState(false);
   const paidHealthKeyRef = useRef("");
+  // Мульти-ячейки: мастер «+ Добавить канал», переименование и меню ячейки.
+  const [wizard, setWizard] = useState<null | {
+    step: "type" | "name" | "config";
+    kind: string;
+    name: string;
+    paidFile: string;
+    credsId: string;
+    busy: boolean;
+    error: string;
+  }>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [menuId, setMenuId] = useState<string | null>(null);
   // Честные catch поллингов: одно сообщение на переход в ошибку, не каждые 3с.
   const statusErrRef = useRef(false);
   const routesErrRef = useRef(false);
@@ -148,37 +171,42 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Список стран платного канала: раз в 5с, пока платный канал включён.
+  // Список стран платной ячейки: раз в 5с, пока ВЫБРАННАЯ платная ячейка включена.
   useEffect(() => {
-    if (chState?.live_id !== "paid") {
-      setPaidSel(null);
+    const sc = selectedCard;
+    if (!sc || sc.kind !== "paid") return;
+    const id = sc.id;
+    if (!sc.running) {
+      setPaidBy((m) => (m[id] ? { ...m, [id]: null } : m));
       return;
     }
     let stop = false;
     const refresh = () => {
-      invoke("paid_countries_list")
-        .then((s) => { if (!stop) setPaidSel(s); })
-        .catch((e: any) => { if (!stop) setPaidSel({ available: false, reason: String(e) }); });
+      invoke("paid_countries_list", { channelId: id })
+        .then((s) => { if (!stop) setPaidBy((m) => ({ ...m, [id]: s })); })
+        .catch((e: any) => { if (!stop) setPaidBy((m) => ({ ...m, [id]: { available: false, reason: String(e) } })); });
     };
     refresh();
     const t = setInterval(refresh, 5000);
     return () => { stop = true; clearInterval(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chState?.live_id]);
+  }, [selectedCard?.id, selectedCard?.kind, selectedCard?.running]);
 
-  // Живость стран — живые пробы, поэтому один раз на «канал включён».
+  // Живость стран — живые пробы, поэтому один раз на «ячейка включена».
   useEffect(() => {
-    if (!paidSel?.available) {
-      setPaidHealth({});
+    const sc = selectedCard;
+    if (!sc || sc.kind !== "paid") return;
+    const sel = paidBy[sc.id];
+    if (!sel?.available) {
       paidHealthKeyRef.current = "";
       return;
     }
-    const key = `${chState?.live_id || ""}:${ch?.running ? "up" : "down"}`;
+    const key = `${sc.id}:${sc.running ? "up" : "down"}`;
     if (paidHealthKeyRef.current === key) return;
     paidHealthKeyRef.current = key;
-    void checkPaidHealth();
+    void checkPaidHealth(sc.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paidSel?.available, chState?.live_id, ch?.running]);
+  }, [selectedCard?.id, selectedCard?.kind, selectedCard?.running, paidBy[selectedCard?.id || ""]?.available]);
 
   async function safeConfirm(msg: string): Promise<boolean> {
     try { return await tauriConfirm(msg); }
@@ -206,41 +234,30 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const hasWarpAccount = Boolean(warp?.present);
   const hasAwgAccount = Boolean(awg?.has_account);
   const mode = ch?.mode || "off";
-  const liveId: string = chState?.live_id || "";
-  const liveCard: Card | undefined = (chState?.channels || []).find((c: Card) => c.id === liveId);
 
   const titleFor = (id: string): string => {
     if (!id || id === "off") return "Выкл";
-    return ((chState?.channels || []) as Card[]).find((c) => c.id === id)?.title || id;
+    return cards.find((c) => c.id === id)?.title || id;
   };
 
-  // Что мешает включению (честная подсказка вместо серой кнопки без причины).
-  const missingFor = (id: string): string => {
-    switch (id) {
-      case "paid": return chState?.paid_profile ? "" : "выбери профиль подписки в карточке";
-      case "dpi": return (config?.dpiProfile || "").trim() ? "" : "выбери DPI-профиль в карточке";
-      case "wg": return hasCreds ? (hasWarpAccount ? "" : "нужна WARP-учётка (карточка WARP)") : "импортируй WireGuard .conf в карточке";
-      case "warp": return hasWarpAccount ? "" : "нажми «Зарегистрировать» в карточке";
-      case "awg": return hasAwgAccount ? "" : "нажми «Зарегистрировать» в карточке";
-      case "pawg": return hasAwgAccount ? (awg?.pawg_available ? "" : "нужны WG-креды Proton") : "нужна AWG-учётка";
-      case "psiphon": return hasWarpAccount ? (psiphon?.installed ? "" : "aether.exe не найден в бандле") : "нужна WARP-учётка";
-      default: return "";
-    }
-  };
+  // Что мешает включению — SSOT бэкенда (channels::readiness): карточка несёт ready/ready_error.
+  const missingFor = (c: Card): string =>
+    c.ready === false ? (c.ready_error || "канал не готов") : "";
 
-  const testKeyFor = (id: string): string =>
-    id === "paid" ? (chState?.paid_profile || "") : `__${id}__`;
+  // Бэкенд channel_test_one/all принимает id ячейки (и легаси-токены для совместимости).
+  const testKeyFor = (id: string): string => id;
 
-  // Страны платного канала: живые — по пингу, непроверенные — ниже, мёртвые — в конце.
-  const paidCountriesSorted = ((paidSel?.countries || []) as any[])
-    .slice()
-    .sort((a: any, b: any) => {
-      const ra = paidHealth[a.name];
-      const rb = paidHealth[b.name];
-      const pa = ra ? (ra.alive ? ra.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
-      const pb = rb ? (rb.alive ? rb.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
-      return pa - pb;
-    });
+  // Страны платной ячейки: живые — по пингу, непроверенные — ниже, мёртвые — в конце.
+  const sortedCountries = (sel: any, health: Record<string, any>) =>
+    ((sel?.countries || []) as any[])
+      .slice()
+      .sort((a: any, b: any) => {
+        const ra = health[a.name];
+        const rb = health[b.name];
+        const pa = ra ? (ra.alive ? ra.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
+        const pb = rb ? (rb.alive ? rb.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
+        return pa - pb;
+      });
 
   // ==== Действия ====
   const enableChannel = async (id: string, on: boolean) => {
@@ -326,23 +343,43 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const selectPaidProfile = async (file: string) => {
+  // Привязка конфига ячейки (v2): paid_profile / wg_creds. Применяется при следующем включении.
+  const bindCellConfig = async (id: string, key: string, value: string, okMsg: string) => {
     try {
-      const st: any = await invoke("channel_select_paid_profile", { profile: file });
+      const st: any = await invoke("channel_bind_config", { id, key, value });
       if (st?.error) throw st.error;
       setChState(st);
-      logMsg(file ? `Канал: платный профиль → «${file}».` : "Канал: платный профиль не выбран.");
+      logMsg(okMsg);
     } catch (e: any) {
-      logMsg(`Канал: профиль не выбран — ${e}`);
+      logMsg(`Канал: конфиг не привязан — ${e}`);
     }
   };
 
-  const selectPaidCountry = async (name: string) => {
-    if (!name) return;
+  const bindPaidProfile = async (id: string, file: string) => {
+    if (!file) {
+      logMsg("Канал: пустой профиль ячейке не подходит — выбери .yaml или подписку.");
+      return;
+    }
+    await bindCellConfig(
+      id, "paid_profile", file,
+      `Канал: «${titleFor(id)}» → профиль «${file}». Применится при следующем включении.`,
+    );
+  };
+
+  const bindWgCreds = async (id: string, credsId: string) => {
+    if (!credsId) return;
+    await bindCellConfig(
+      id, "wg_creds", credsId,
+      `Канал: «${titleFor(id)}» → WG-креды «${credsId}». Применится при следующем включении.`,
+    );
+  };
+
+  const selectPaidCountry = async (channelId: string, name: string) => {
+    if (!channelId || !name) return;
     setPaidSelBusy(true);
     try {
-      const st: any = await invoke("paid_country_select", { name });
-      setPaidSel(st);
+      const st: any = await invoke("paid_country_select", { channelId, name });
+      setPaidBy((m) => ({ ...m, [channelId]: st }));
       logMsg(`Канал: страна выхода → ${st?.node || name}`);
     } catch (e: any) {
       logMsg(`Канал: не удалось сменить страну — ${e}`);
@@ -351,11 +388,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const checkPaidHealth = async () => {
+  const checkPaidHealth = async (channelId: string) => {
     setPaidHealthBusy(true);
     try {
-      const r: any = await invoke("paid_countries_health");
-      setPaidHealth(r?.delays || {});
+      const r: any = await invoke("paid_countries_health", { channelId });
+      setPaidHealthBy((m) => ({ ...m, [channelId]: r?.delays || {} }));
       const vals = Object.values(r?.delays || {}) as any[];
       const alive = vals.filter((v) => v?.alive).length;
       logMsg(`Канал: страны проверены — живых ${alive} из ${vals.length}`);
@@ -393,10 +430,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const retestOne = async (cardId: string) => {
     if (testCache.running) return;
     const key = testKeyFor(cardId);
-    if (!key) {
-      logMsg("Канал: сначала выбери профиль платного канала.");
-      return;
-    }
     testCacheSet({ results: { ...testCache.results, [key]: { running: true } } });
     logMsg("Канал: перетест одного канала...");
     try {
@@ -499,22 +532,34 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const importWgPick = async () => {
-    if (listBusy) return;
+  // Импорт .conf: без cellId — просто в реестр кредов; с cellId — сразу привязать к ячейке.
+  const importWgPick = async (cellId?: string, explicitName?: string): Promise<string> => {
+    if (listBusy) return "";
     const path = await open({
       multiple: false,
       filters: [{ name: "WireGuard конфигурация", extensions: ["conf"] }],
     });
-    if (!path) return;
+    if (!path) return "";
     setListBusy(true);
     logMsg("Канал: импортирую WireGuard .conf...");
     try {
-      const s: any = await invoke("wg_creds_import", { path: String(path) });
+      const args: any = { path: String(path) };
+      if (explicitName && explicitName.trim()) args.name = explicitName.trim();
+      const s: any = await invoke("wg_creds_import", args);
       setCreds(s);
       refreshRegistry();
       logMsg(`Канал: креды импортированы (${s.endpoint}).`);
+      const createdId = s?.created_id ? String(s.created_id) : "";
+      if (cellId && createdId) {
+        const st: any = await invoke("channel_bind_config", { id: cellId, key: "wg_creds", value: createdId });
+        if (st?.error) throw st.error;
+        setChState(st);
+        logMsg(`Канал: «${titleFor(cellId)}» → WG-креды «${s.name || createdId}». Применится при следующем включении.`);
+      }
+      return createdId;
     } catch (e: any) {
       logMsg(`Канал: не импортировать .conf: ${e}`);
+      return "";
     } finally {
       setListBusy(false);
     }
@@ -539,7 +584,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const warpAction = async (action: "register" | "reset") => {
     if (warpBusy) return;
     if (action === "reset") {
-      if (liveId === "warp" || liveId === "psiphon") {
+      if (liveCard?.kind === "warp" || liveCard?.kind === "psiphon") {
         logMsg("WARP: сначала выключи канал — сброс учётки при активном туннеле запрещён.");
         return;
       }
@@ -562,7 +607,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const awgAction = async (action: "register" | "rescan" | "reset") => {
     if (awgBusy) return;
     if (action === "reset") {
-      if (liveId === "awg" || liveId === "pawg") {
+      if (liveCard?.kind === "awg" || liveCard?.kind === "pawg") {
         logMsg("AWG: сначала выключи канал — сброс учётки при активном туннеле запрещён.");
         return;
       }
@@ -692,6 +737,88 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
+  // ==== Мульти-ячейки: мастер, переименование, удаление ====
+  const startRename = (c: Card) => {
+    setMenuId(null);
+    setRenamingId(c.id);
+    setRenameDraft(c.title);
+  };
+
+  const saveRename = async (id: string) => {
+    const name = renameDraft.trim();
+    if (!name) {
+      logMsg("Канал: имя ячейки не может быть пустым.");
+      return;
+    }
+    try {
+      const st: any = await invoke("channel_rename", { id, name });
+      if (st?.error) throw st.error;
+      setChState(st);
+      setRenamingId(null);
+      logMsg(`Канал: ячейка переименована → «${name}».`);
+    } catch (e: any) {
+      logMsg(`Канал: не переименовать ячейку — ${e}`);
+    }
+  };
+
+  const deleteCell = async (c: Card) => {
+    setMenuId(null);
+    if (!await safeConfirm(`Удалить ячейку «${c.title}»? Настройки и привязка ячейки удалятся; файлы профиля и кредов останутся.`)) return;
+    try {
+      const st: any = await invoke("channel_delete", { id: c.id });
+      if (st?.error) throw st.error;
+      setChState(st);
+      if (selectedId === c.id) pickChannel(st?.live_id || "");
+      logMsg(`Канал: ячейка «${c.title}» удалена.`);
+    } catch (e: any) {
+      logMsg(`Канал: не удалить ячейку — ${e}`);
+    }
+  };
+
+  const openWizard = () =>
+    setWizard({ step: "type", kind: "", name: "", paidFile: "", credsId: "", busy: false, error: "" });
+
+  const wizardImportWg = async () => {
+    if (!wizard || listBusy) return;
+    const createdId = await importWgPick(undefined, wizard.name);
+    if (createdId) {
+      setWizard((w) => w ? { ...w, credsId: createdId, error: "" } : w);
+    }
+  };
+
+  const createFromWizard = async () => {
+    if (!wizard) return;
+    const kind = wizard.kind;
+    const name = wizard.name.trim();
+    if (!kind || !name) {
+      setWizard((w) => w ? { ...w, error: "Укажи тип и имя ячейки." } : w);
+      return;
+    }
+    if (kind === "paid" && !wizard.paidFile) {
+      setWizard((w) => w ? { ...w, error: "Выбери профиль .yaml или подписку." } : w);
+      return;
+    }
+    if (kind !== "paid" && !wizard.credsId) {
+      setWizard((w) => w ? { ...w, error: "Импортируй .conf или выбери креды." } : w);
+      return;
+    }
+    const config = kind === "paid"
+      ? { paid_profile: wizard.paidFile }
+      : { wg_creds: wizard.credsId };
+    setWizard((w) => w ? { ...w, busy: true, error: "" } : w);
+    try {
+      const id: string = await invoke("channel_add", { kind, name, config });
+      setWizard(null);
+      pickChannel(id);
+      refreshRegistry();
+      const st: any = await invoke("channels_state");
+      setChState(st);
+      logMsg(`Канал: ячейка «${name}» добавлена.`);
+    } catch (e: any) {
+      setWizard((w) => w ? { ...w, busy: false, error: String(e) } : w);
+    }
+  };
+
   const cardCtx = (c: Card) => {
     const isLive = Boolean(c.running);
     const isDead = !isLive && (
@@ -703,9 +830,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       .filter(({ r }) => (r.channel || "") === c.id);
     // chState и ch опрашиваются НЕЗАВИСИМО: при ошибке channel_status ch=null,
     // а свежий chState ещё может говорить running=true. Функция обязана пережить null.
-    const liveNote = channelLiveNote(c.id, isLive && liveCard?.id === c.id ? ch : null);
+    const liveNote = channelLiveNote(c.kind, isLive && liveCard?.id === c.id ? ch : null);
+    const paidSelFor = c.kind === "paid" ? (paidBy[c.id] ?? null) : null;
+    const paidHealthFor = paidHealthBy[c.id] || {};
     return {
-      card: c, isLive, isDead, channelBusy, missing: missingFor(c.id), liveNote,
+      card: c, isLive, isDead, channelBusy, missing: missingFor(c), liveNote,
       interceptOn: Boolean((c as any).intercept),
       interceptRunning: Boolean((relay?.channels ?? []).find((x: any) => x.id === c.id)?.running),
       // Здоровье общего NETWORK-диспетчера (10-ответ Q8): флаг канала ≠ живой
@@ -726,24 +855,20 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       myRules, ruleDrafts,
 
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
-      onPaidProfile: selectPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
+      onPaidProfile: bindPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
       onAddSubscription: addSubscription, onRefreshSubscription: refreshSubscription,
       subUrl, onSubUrl: setSubUrl, subBusy, subError,
-      onImportWg: importWgPick, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
+      onImportWg: importWgPick, onBindWg: bindWgCreds, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
       onPaidCountry: selectPaidCountry, onPaidHealth: checkPaidHealth, onSaveDpi: saveDpiProfile,
       onDraft, onAddRule: addRule, onRemoveRule: removeRule, onToggleRule: toggleRule,
       chState, registry, config, profiles, creds, hasCreds, warp, hasWarpAccount, awg, awgBusy,
-      hasAwgAccount, psiphon, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
-      paidCountriesSorted,
+      hasAwgAccount, psiphon, listBusy, paidSel: paidSelFor, paidSelBusy, paidHealth: paidHealthFor, paidHealthBusy,
+      paidCountriesSorted: sortedCountries(paidSelFor, paidHealthFor),
     };
   };
 
-  const cards: Card[] = chState?.channels || [];
-  const selectedCard = cards.find((c) => c.id === selectedId)
-    || cards.find((c) => c.id === liveId)
-    || cards[0];
   const liveCards = cards.filter((c) => c.running);
-  const pacCard = cards.find((c) => c.id === chState?.pac_channel);
+  const pacCard = cards.find((c) => c.id === pacInstance);
   const relayActiveCh = (relay?.channels ?? []).filter((x: any) => x.running);
 
   const testResults = testCache.results;
@@ -806,9 +931,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
           </div>
         )}
 
-        {chState?.pac_channel && (
+        {pacInstance && (
           <p className="mt-1 text-xs text-gray-500">
-            PAC указывает на порт канала «{titleFor(chState.pac_channel)}». Пока канал не включён,
+            PAC указывает на порт канала «{titleFor(pacInstance)}». Пока канал не включён,
             браузеры через PAC не пойдут — это честное состояние, а не ошибка.
           </p>
         )}
@@ -872,56 +997,130 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         <div className="flex gap-4 items-start">
           {/* СЛЕВА: зелёная = канал жив, жёлтая = процесс мёртв, красная = выключен. */}
           <div className="w-64 shrink-0 flex flex-col gap-1.5">
-            {cards.map((c) => {
+            <button
+              onClick={openWizard}
+              className="flex items-center justify-center gap-1.5 w-full rounded-lg border border-dashed border-sky-300 px-3 py-2 text-sky-700 hover:bg-sky-50 text-sm font-semibold"
+            >
+              <Plus size={14} /> Добавить канал
+            </button>
+            {visibleCards.map((c) => {
               const p = cardCtx(c);
               const sel = selectedCard?.id === c.id;
               const tr = testCache.results[testKeyFor(c.id)];
               const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-red-500";
+              const openMenu = menuId === c.id;
               return (
-                <button
+                <div
                   key={c.id}
-                  onClick={() => pickChannel(c.id)}
-                  title={p.missing ? `Не готов: ${p.missing}` : c.title}
                   className={
-                    "text-left rounded-lg border px-3 py-2 transition-colors " +
+                    "relative rounded-lg border transition-colors " +
                     (sel
                       ? "bg-sky-50 border-sky-300 shadow-sm"
                       : "bg-white border-gray-100 hover:bg-gray-50")
                   }
                 >
-                  <span className="flex items-center gap-2">
-                    <CardIcon kind={c.kind} />
-                    <span className="font-semibold text-gray-800 text-sm flex-1 truncate">{c.title}</span>
-                    <TestStatusIcons r={tr} />
-                  </span>
-                  <span className="mt-1 flex items-center gap-1.5 text-xs flex-wrap">
-                    <span className={"w-2.5 h-2.5 rounded-full inline-block " + dot} />
-                    {p.isLive ? (
-                      <span className="text-green-700 font-semibold">
-                        {c.has_socks_port ? `вкл · порт ${p.livePort ?? c.port}` : "вкл · DPI-обход"}
+                  {renamingId === c.id ? (
+                    <div className="p-2 flex items-center gap-1">
+                      <input
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void saveRename(c.id);
+                          if (e.key === "Escape") setRenamingId(null);
+                        }}
+                        className="border rounded px-2 py-1 text-sm flex-1 min-w-0"
+                      />
+                      <button
+                        onClick={() => void saveRename(c.id)}
+                        className="px-2 py-1 rounded bg-sky-600 text-white text-xs font-semibold"
+                      >
+                        OK
+                      </button>
+                      <button
+                        onClick={() => setRenamingId(null)}
+                        title="Отменить"
+                        className="px-2 py-1 rounded border text-xs"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => pickChannel(c.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") pickChannel(c.id);
+                      }}
+                      title={p.missing ? `Не готов: ${p.missing}` : c.title}
+                      className="text-left px-3 py-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <CardIcon kind={c.kind} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block font-semibold text-gray-800 text-sm truncate">{c.title}</span>
+                          {c.multi && c.type_title && (
+                            <span className="block text-[11px] text-gray-500 truncate">{c.type_title}</span>
+                          )}
+                        </span>
+                        <TestStatusIcons r={tr} />
+                        {c.multi && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setMenuId(openMenu ? null : c.id); }}
+                            title="Переименовать или удалить ячейку"
+                            className="p-1 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+                          >
+                            <MoreVertical size={14} />
+                          </button>
+                        )}
                       </span>
-                    ) : p.isDead ? (
-                      <span className="text-amber-700 font-semibold">
-                        {c.kind === "dpi" && c.enabled
-                          ? "включён, но не запущен"
-                          : "процесс мёртв"}
+                      <span className="mt-1 flex items-center gap-1.5 text-xs flex-wrap">
+                        <span className={"w-2.5 h-2.5 rounded-full inline-block " + dot} />
+                        {p.isLive ? (
+                          <span className="text-green-700 font-semibold">
+                            {c.has_socks_port ? `вкл · порт ${p.livePort ?? c.port}` : "вкл · DPI-обход"}
+                          </span>
+                        ) : p.isDead ? (
+                          <span className="text-amber-700 font-semibold">
+                            {c.kind === "dpi" && c.enabled
+                              ? "включён, но не запущен"
+                              : "процесс мёртв"}
+                          </span>
+                        ) : (
+                          <span className="text-gray-500">
+                            выключен{c.has_socks_port ? ` · порт ${portDraft[c.id] ?? c.port}` : ""}
+                          </span>
+                        )}
+                        {c.has_socks_port && p.interceptRunning && (
+                          <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
+                        )}
+                        {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
+                          <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
+                        )}
+                        {pacInstance === c.id && (
+                          <span className="px-1.5 py-0 rounded bg-sky-100 text-sky-700 font-bold">PAC</span>
+                        )}
                       </span>
-                    ) : (
-                      <span className="text-gray-500">
-                        выключен{c.has_socks_port ? ` · порт ${portDraft[c.id] ?? c.port}` : ""}
-                      </span>
-                    )}
-                    {c.has_socks_port && p.interceptRunning && (
-                      <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
-                    )}
-                    {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
-                      <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
-                    )}
-                    {chState?.pac_channel === c.id && (
-                      <span className="px-1.5 py-0 rounded bg-sky-100 text-sky-700 font-bold">PAC</span>
-                    )}
-                  </span>
-                </button>
+                    </div>
+                  )}
+                  {openMenu && renamingId !== c.id && (
+                    <div className="absolute right-1 top-8 z-20 bg-white border border-gray-200 rounded-md shadow-lg py-1 text-xs min-w-[160px]">
+                      <button
+                        onClick={(e) => { e.stopPropagation(); startRename(c); }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-gray-50 flex items-center gap-1.5"
+                      >
+                        <Pencil size={12} /> Переименовать
+                      </button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); void deleteCell(c); }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-red-50 text-red-600 flex items-center gap-1.5"
+                      >
+                        <Trash2 size={12} /> Удалить ячейку
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -958,21 +1157,23 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-sm text-gray-600">Браузеры (PAC):</span>
           <select
-            value={chState?.pac_channel || ""}
+            value={pacInstance}
             onChange={(e) => selectPac(e.target.value)}
             title="Браузеры без расширения получают выбранный живой канал через proxy.pac, без фильтрации по доменам. Это не VPN: остальные программы выбираются правилами перехвата."
             className="border rounded-md px-2 py-1 bg-white text-gray-800 text-sm"
           >
             <option value="">выключен</option>
-            {cards.filter((c) => c.supports_pac).map((c) => (
-              <option key={c.id} value={c.id}>{c.title}</option>
+            {visibleCards.filter((c) => c.supports_pac).map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title}{c.multi && c.type_title ? ` (${c.type_title})` : ""}
+              </option>
             ))}
           </select>
         </div>
         <p className="mt-1 text-xs text-gray-500">
           PAC влияет только на браузеры и не включает канал сам. Это не VPN и не гарантия UDP/геоблока.
-          {chState?.pac_channel
-            ? ` Пока канал «${titleFor(chState.pac_channel)}» не включён, браузеры через PAC не пойдут.`
+          {pacInstance
+            ? ` Пока канал «${titleFor(pacInstance)}» не включён, браузеры через PAC не пойдут.`
             : ""}
         </p>
         <p className="mt-1 text-xs text-amber-700">
@@ -992,6 +1193,152 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
           Тест каналов
         </button>
       </div>
+
+      {wizard && (() => {
+        const yaml = ((registry?.profiles || []) as any[]).filter(
+          (e) => e.type === "yaml"
+            || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
+        );
+        const wgList = (creds?.creds || []) as any[];
+        const types = [
+          { kind: "paid", title: "Платный", hint: "профиль .yaml или подписка" },
+          { kind: "wg", title: "WG через WARP MASQUE", hint: "WireGuard .conf + WARP-учётка" },
+          { kind: "pawg", title: "AWG Proton WARP", hint: "WireGuard .conf + AWG-учётка" },
+        ];
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4"
+            onClick={() => setWizard(null)}
+          >
+            <div
+              className="bg-white rounded-xl shadow-xl w-full max-w-md p-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-bold text-gray-800">
+                  Новый канал — шаг {wizard.step === "type" ? "1/3 тип" : wizard.step === "name" ? "2/3 имя" : "3/3 конфиг"}
+                </h4>
+                <button
+                  onClick={() => setWizard(null)}
+                  title="Закрыть"
+                  className="p-1 rounded hover:bg-gray-100 text-gray-500"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              {wizard.step === "type" && (
+                <div className="mt-3 flex flex-col gap-2">
+                  {types.map((t) => (
+                    <button
+                      key={t.kind}
+                      onClick={() => setWizard((w) => w ? { ...w, kind: t.kind, step: "name" } : w)}
+                      className="text-left rounded-lg border border-gray-200 px-3 py-2 hover:border-sky-300 hover:bg-sky-50"
+                    >
+                      <span className="block font-semibold text-gray-800 text-sm">{t.title}</span>
+                      <span className="block text-xs text-gray-500">{t.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {wizard.step === "name" && (
+                <div className="mt-3 flex flex-col gap-2">
+                  <label className="text-xs text-gray-600">Имя ячейки (видно в списке слева; должно быть уникальным)</label>
+                  <input
+                    autoFocus
+                    value={wizard.name}
+                    onChange={(e) => setWizard((w) => w ? { ...w, name: e.target.value, error: "" } : w)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && wizard.name.trim()) {
+                        setWizard((w) => w ? { ...w, step: "config" } : w);
+                      }
+                    }}
+                    placeholder="Например: Proton NL"
+                    className="border rounded px-2 py-1.5 text-sm"
+                  />
+                  {wizard.error && <p className="text-xs text-red-600">{wizard.error}</p>}
+                  <div className="flex justify-between gap-2">
+                    <button
+                      onClick={() => setWizard((w) => w ? { ...w, step: "type" } : w)}
+                      className="px-3 py-1 rounded border text-sm"
+                    >
+                      Назад
+                    </button>
+                    <button
+                      disabled={!wizard.name.trim()}
+                      onClick={() => setWizard((w) => w ? { ...w, step: "config", error: "" } : w)}
+                      className="px-3 py-1 rounded bg-sky-600 text-white text-sm font-semibold disabled:bg-gray-300"
+                    >
+                      Далее
+                    </button>
+                  </div>
+                </div>
+              )}
+              {wizard.step === "config" && (
+                <div className="mt-3 flex flex-col gap-2 text-sm">
+                  {wizard.kind === "paid" ? (
+                    <>
+                      <label className="text-xs text-gray-600">Профиль подписки для этой ячейки:</label>
+                      <select
+                        value={wizard.paidFile}
+                        onChange={(e) => setWizard((w) => w ? { ...w, paidFile: e.target.value, error: "" } : w)}
+                        className="border rounded px-2 py-1.5"
+                      >
+                        <option value="">— выбери профиль —</option>
+                        {yaml.map((e) => (
+                          <option key={e.file} value={e.file}>{e.name}</option>
+                        ))}
+                      </select>
+                      {yaml.length === 0 && (
+                        <p className="text-xs text-amber-700">
+                          Профилей ещё нет: добавь .yaml или подписку в панели существующей платной
+                          ячейки и повтори.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <label className="text-xs text-gray-600">WireGuard-креды для этой ячейки:</label>
+                      <select
+                        value={wizard.credsId}
+                        onChange={(e) => setWizard((w) => w ? { ...w, credsId: e.target.value, error: "" } : w)}
+                        className="border rounded px-2 py-1.5"
+                      >
+                        <option value="">— выбери или импортируй —</option>
+                        {wgList.map((c: any) => (
+                          <option key={c.id} value={c.id}>{c.name} · {c.endpoint}</option>
+                        ))}
+                      </select>
+                      <button
+                        onClick={() => void wizardImportWg()}
+                        disabled={listBusy}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold text-sm"
+                      >
+                        <FileUp size={12} /> Импортировать .conf
+                      </button>
+                    </>
+                  )}
+                  {wizard.error && <p className="text-xs text-red-600 break-words">{wizard.error}</p>}
+                  <div className="flex justify-between gap-2">
+                    <button
+                      onClick={() => setWizard((w) => w ? { ...w, step: "name" } : w)}
+                      className="px-3 py-1 rounded border text-sm"
+                    >
+                      Назад
+                    </button>
+                    <button
+                      onClick={() => void createFromWizard()}
+                      disabled={wizard.busy}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-sm font-semibold"
+                    >
+                      {wizard.busy && <Loader2 size={12} className="animate-spin" />} Создать
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

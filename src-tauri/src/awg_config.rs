@@ -171,16 +171,27 @@ pub fn generate_awg_config() -> Result<PathBuf, String> {
 /// Конфиг Proton-over-AWG → proxy_dir/pawg_profile.yaml. Требует и AWG-учётку
 /// (такси-слой), и WG-креды Proton (туннель).
 pub fn generate_pawg_config() -> Result<PathBuf, String> {
+    let creds_id = crate::reserve::creds_ids()
+        .into_iter()
+        .find(|id| crate::reserve::has_wg_creds_id(id))
+        .ok_or_else(|| String::from("Нет WG-кредов Proton — сначала настрой Запасной канал"))?;
+    generate_pawg_config_for(&creds_id, &proxy_core::proxy_dir().join("pawg_profile.yaml"))
+}
+
+/// Конфиг PAWG-ячейки: AWG-учётка общая (такси-слой) + конкретные WG-креды
+/// Proton по id записи реестра. Файл кладётся в `proxy/instances/<id>/pawg.yaml`
+/// — ячейки не перетирают конфиги друг друга.
+pub fn generate_pawg_config_for(creds_id: &str, out_path: &std::path::Path) -> Result<PathBuf, String> {
     let account = crate::awg::load_account()
         .ok_or_else(|| String::from("Нет AWG-учётки — Proton-over-AWG строится поверх AWG-канала"))?;
-    let creds = crate::reserve::load_creds()
-        .ok_or_else(|| String::from("Нет WG-кредов Proton — сначала настрой Запасной канал"))?;
+    let creds = crate::reserve::load_creds_by_id(creds_id)
+        .ok_or_else(|| format!("WG-креды «{}» не найдены — выбери другую запись или импортируй .conf", creds_id))?;
     let endpoints = crate::awg::current_endpoints()?;
     let block = build_proxies_block(&endpoints, &account, Some(&creds))?;
     let tpl = include_str!("../defaults/awg_template.yaml");
     let n = endpoints.len().min(MAX_AWG_ENDPOINTS);
     let text = assemble(tpl, &block, &group_members(n), "PROTON")?;
-    write_profile(proxy_core::proxy_dir().join("pawg_profile.yaml"), &text)
+    write_profile(out_path.to_path_buf(), &text)
 }
 
 fn write_profile(path: PathBuf, text: &str) -> Result<PathBuf, String> {
@@ -205,7 +216,12 @@ pub fn validate_awg_config() -> Result<PathBuf, String> {
 
 /// Текстовый гейт pawg-конфига: то же + dialer-proxy и PROTON-outbound.
 pub fn validate_pawg_config() -> Result<PathBuf, String> {
-    let path = proxy_core::proxy_dir().join("pawg_profile.yaml");
+    validate_pawg_config_at(&proxy_core::proxy_dir().join("pawg_profile.yaml"))
+}
+
+/// Текстовый гейт pawg-конфига по конкретному пути (конфиг ячейки).
+pub fn validate_pawg_config_at(path: &std::path::Path) -> Result<PathBuf, String> {
+    let path = path.to_path_buf();
     let text = std::fs::read_to_string(&path)
         .map_err(|_| format!("Нет pawg-профиля {} — сгенерируй конфиг канала", path.display()))?;
     check_awg_text(&path.display().to_string(), &text, true)?;

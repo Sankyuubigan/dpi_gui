@@ -11,6 +11,7 @@
 use std::os::windows::process::CommandExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::json;
@@ -379,18 +380,29 @@ pub fn warp_setup(
     }
 }
 
-// ---------- Health-гард туннеля ----------
+// ---------- Health-гард туннеля (per-instance) ----------
 
 static GUARD_RESTARTING: AtomicBool = AtomicBool::new(false);
+/// Гарды по id ячеек (warp/awg/pawg/psiphon): у каждой свой цикл и свой порт.
+/// Pawg-ячеек может быть несколько (разные WG-креды) — каждая под своим гардом.
+static GUARD_ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Trace-проба ЧЕРЕЗ наш порт (ревью спеца п.3): правило
+fn owner_active(id: &str) -> bool {
+    GUARD_ACTIVE
+        .lock()
+        .map(|a| a.iter().any(|x| x == id))
+        .unwrap_or(false)
+}
+
+/// Trace-проба ЧЕРЕЗ порт конкретного инстанса (ревью спеца п.3): правило
 /// www.cloudflare.com→WARP гоняет запрос через туннель; warp=on отличает
 /// живой туннель от ложного «сеть работает» (запрос ушёл DIRECT'ом).
-fn trace_probe() -> Result<(String, String), String> {
-    // Порт гарда = порт инстанса КАНАЛА-ВЛАДЕЛЬЦА гарда (мульти-инстанс):
-    // trace обязан идти через туннель именно этого канала, боевой 7897 тут
-    // может принадлежать другому каналу юзера.
-    let port = crate::proxy_core::instance_port(&crate::proxy_core::guard_owner_id())
+fn trace_probe_for(instance_id: &str) -> Result<(String, String), String> {
+    // Порт гарда = порт инстанса-владельца гарда (мульти-инстанс): trace
+    // обязан идти через туннель именно этого канала, боевой 7897 тут может
+    // принадлежать другому каналу юзера.
+    let port = crate::proxy_core::instance_port(instance_id)
+        .or_else(|| crate::channels::port_of(instance_id))
         .unwrap_or(crate::proxy_core::PROXY_PORT);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -415,10 +427,7 @@ fn trace_probe() -> Result<(String, String), String> {
 /// ноду не меняет. Перебираем живые ноды обоих провайдеров: PUT /proxies/TR →
 /// delay-проба WARP-аутбаунда (CONNECT-IP реально поднимается — нода годится).
 /// Первая удачная остаётся текущей TR; ни одной живой — Ok(None).
-fn rotate_tr_node() -> Result<Option<String>, String> {
-    // API-порт инстанса warp (TR-группа живёт в его ядре), боевой как фолбэк.
-    let api_port = crate::proxy_core::instance_api_port(crate::channels::WARP)
-        .unwrap_or(crate::proxy_core::API_PORT);
+fn rotate_tr_node(api_port: u16) -> Result<Option<String>, String> {
     let api = format!("http://127.0.0.1:{}", api_port);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -468,31 +477,36 @@ fn rotate_tr_node() -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Каналы под общим trace-гардом (первое правило rules гоняет пробу через
-/// туннель канала). Критерий здоровья по каналу:
+/// Каналы под trace-гардом (первое правило rules гоняет пробу через туннель
+/// канала). Критерий здоровья по ТИПУ (kind) ячейки:
 ///  - WARP/AWG: warp=on (оба — WARP-туннели: masque и AWG поверх тех же ключей);
 ///  - PAWG/PSIPHON: выход НЕ RU (Proton=NL / Psiphon=DE — warp-метки на чужих
 ///    выходах нет; честный критерий = гео сменилось).
-const GUARD_CHANNELS: [&str; 4] = [
-    crate::proxy_core::WARP_CHANNEL_ID,
-    crate::proxy_core::AWG_CHANNEL_ID,
-    crate::proxy_core::PAWG_CHANNEL_ID,
-    crate::proxy_core::PSIPHON_CHANNEL_ID,
-];
+/// Kind, а не mode-токен: в мульти-ячейках id = «warp»/«awg-2»/…, а старые
+/// mode-константы "__warp__" канальными id больше не бывают.
+fn guard_kind_ok(kind: &str) -> bool {
+    matches!(
+        kind,
+        crate::channels::WARP
+            | crate::channels::AWG
+            | crate::channels::PAWG
+            | crate::channels::PSIPHON
+    )
+}
 
-fn guard_log_tag(ch: &str) -> &'static str {
-    match ch {
-        crate::proxy_core::AWG_CHANNEL_ID => "[AWG]",
-        crate::proxy_core::PAWG_CHANNEL_ID => "[PAWG]",
-        crate::proxy_core::PSIPHON_CHANNEL_ID => "[PSIPHON]",
+fn guard_log_tag(kind: &str) -> &'static str {
+    match kind {
+        crate::channels::AWG => "[AWG]",
+        crate::channels::PAWG => "[PAWG]",
+        crate::channels::PSIPHON => "[PSIPHON]",
         _ => "[WARP]",
     }
 }
 
-/// Канал жив? Критерий по типу канала (см. GUARD_CHANNELS); Err = причина.
-fn probe_healthy(ch: &str, warp: &str, loc: &str) -> Result<(String, String), String> {
-    match ch {
-        crate::proxy_core::WARP_CHANNEL_ID | crate::proxy_core::AWG_CHANNEL_ID => {
+/// Канал жив? Критерий по типу канала (см. guard_kind_ok); Err = причина.
+fn probe_healthy(kind: &str, warp: &str, loc: &str) -> Result<(String, String), String> {
+    match kind {
+        crate::channels::WARP | crate::channels::AWG => {
             if warp == "on" {
                 Ok((warp.to_string(), loc.to_string()))
             } else {
@@ -510,46 +524,82 @@ fn probe_healthy(ch: &str, warp: &str, loc: &str) -> Result<(String, String), St
     }
 }
 
-/// Старт health-гарда канала (вызывается channel_set("__warp__"/"__awg__"/
-/// "__pawg__"/"__psiphon__") после успешного старта mihomo; критерий — см.
-/// probe_healthy). reserve-гард (204-проба) здесь НЕ запускается: его
-/// generate_204 уходит DIRECT и всегда «зелёный» при мёртвом туннеле.
-pub fn start_guard(app: AppHandle) {
+/// Старт health-гарда конкретной ячейки (вызывается channel_enable_id после
+/// успешного старта mihomo; критерий — см. probe_healthy). reserve-гард
+/// (204-проба) здесь НЕ запускается: его generate_204 уходит DIRECT и всегда
+/// «зелёный» при мёртвом туннеле.
+pub fn start_guard_for(app: AppHandle, instance_id: &str) {
+    let id = instance_id.to_string();
+    let already = match GUARD_ACTIVE.lock() {
+        Ok(mut a) => {
+            if a.iter().any(|x| *x == id) {
+                true
+            } else {
+                a.push(id.clone());
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if already {
+        return;
+    }
     crate::warp::WARP_GUARD_ON.store(true, Ordering::SeqCst);
-    crate::warp::guard_reset_fails();
-    std::thread::spawn(move || guard_loop(app));
+    std::thread::spawn(move || guard_loop_for(app, id));
 }
 
-fn guard_loop(app: AppHandle) {
+/// Остановить гард конкретной ячейки. WARP_GUARD_ON гасим только когда живых
+/// гардов не осталось — она общая для всех trace-гардов.
+pub fn stop_guard_for(instance_id: &str) {
+    if let Ok(mut a) = GUARD_ACTIVE.lock() {
+        a.retain(|x| x != instance_id);
+    }
+    let empty = GUARD_ACTIVE.lock().map(|a| a.is_empty()).unwrap_or(true);
+    if empty {
+        crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Погасить все trace-гарды (полная остановка прокси/выход из приложения).
+pub fn stop_all_guards() {
+    if let Ok(mut a) = GUARD_ACTIVE.lock() {
+        a.clear();
+    }
+    crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+}
+
+/// Совместимость (легаси channel_set): гард канала-владельца из GUARD_OWNER.
+pub fn start_guard(app: AppHandle) {
+    let owner = crate::proxy_core::guard_owner_id();
+    if owner.is_empty() {
+        return;
+    }
+    start_guard_for(app, &owner);
+}
+
+fn guard_loop_for(app: AppHandle, id: String) {
     loop {
-        if !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
+        // Гард живёт, пока ячейка в активном списке и общий флаг поднят.
+        if !owner_active(&id) || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
             break;
         }
-        // Канал гарда = владелец (GUARD_OWNER). Мульти-инстанс: primary может
-        // быть другим каналом юзера — активный id тут больше не источник правды.
-        let owner = crate::proxy_core::guard_owner_id();
-        let ch = if crate::proxy_core::instance_port(&owner).is_some() {
-            owner
-        } else {
-            crate::proxy_core::active_channel_id()
-        };
-        if !GUARD_CHANNELS.contains(&ch.as_str()) {
+        // Вид ячейки берём из реестра (SSOT kind); порт — у конкретного
+        // инстанса: primary может быть другим каналом юзера.
+        let kind = crate::channels::instance_kind(&id).unwrap_or_default();
+        if !guard_kind_ok(&kind) || crate::proxy_core::instance_port(&id).is_none() {
             break;
         }
-        let tag = guard_log_tag(&ch);
+        let tag = guard_log_tag(&kind);
         // warp=on для WARP/AWG обязателен (ревью спеца п.3): проба, ушедшая
         // DIRECT'ом — мёртвый/залипший туннель, успехом считать НЕЛЬЗЯ.
-        let probe = match trace_probe() {
-            Ok((warp, loc)) => probe_healthy(&ch, &warp, &loc),
+        let probe = match trace_probe_for(&id) {
+            Ok((warp, loc)) => probe_healthy(&kind, &warp, &loc),
             Err(e) => Err(e),
         };
         match probe {
             Ok((warp, loc)) => {
                 crate::warp::health_update(&warp, &loc, true, "", 0);
-                if loc == "RU"
-                    && (ch == crate::proxy_core::WARP_CHANNEL_ID
-                        || ch == crate::proxy_core::AWG_CHANNEL_ID)
-                {
+                if loc == "RU" && (kind == crate::channels::WARP || kind == crate::channels::AWG) {
                     emit_log(
                         &app,
                         format!("{} туннель жив, но egress RU — гео на этом провайдере не сменится (честно, не «успех»)", tag),
@@ -577,12 +627,15 @@ fn guard_loop(app: AppHandle) {
                     // TR-ротация — только у WARP (masque с нодой-такси TR: медленные
                     // VPS не поднимают MASQUE за 8с, рестарт ядра это не лечит —
                     // нужна другая нода). У AWG/pawg/psiphon такси нет — сразу рестарт.
-                    let rotated = if ch == crate::proxy_core::WARP_CHANNEL_ID {
+                    let rotated = if kind == crate::channels::WARP {
                         emit_log(
                             &app,
                             format!("{} три неудачи подряд — ротирую ноду-такси TR (PUT /proxies/TR + delay-проба WARP)", tag),
                         );
-                        match rotate_tr_node() {
+                        let api_port = crate::proxy_core::instance_api_port(&id)
+                            .or_else(|| crate::channels::port_of(&id).map(crate::channels::api_port))
+                            .unwrap_or(crate::proxy_core::API_PORT);
+                        match rotate_tr_node(api_port) {
                             Ok(Some(node)) => {
                                 emit_log(
                                     &app,
@@ -615,14 +668,16 @@ fn guard_loop(app: AppHandle) {
                         false
                     };
                     if !rotated {
-                        match crate::proxy_core::restart_instance(&app, &ch) {
+                        match crate::proxy_core::restart_instance(&app, &id) {
                             Ok(msg) => emit_log(&app, format!("{} канал перезапущен: {}", tag, msg)),
                             Err(err) => emit_log(&app, format!("{} перезапуск не удался: {}", tag, err)),
                         }
                         GUARD_RESTARTING.store(false, Ordering::SeqCst);
-                        // Перезапуск поднял НОВЫЙ гард (start_guard в channel_set) —
-                        // этот поток завершается, чтобы не дублировать пробы.
-                        return;
+                        // Перезапуск гасит СТАРЫЙ гард и поднимает НОВЫЙ — но
+                        // под тем же id: старый поток уже не существует (мы в нём),
+                        // новый не стартует (id уже в GUARD_ACTIVE), этот цикл
+                        // продолжает пробы. Гард restart_instance-а НЕ вызывает
+                        // start_guard_for — рестарт ядра ничего не меняет в гардах.
                     }
                 }
             }
@@ -630,13 +685,20 @@ fn guard_loop(app: AppHandle) {
         // Интервал 45–60с (ревью спеца п.3); спим порциями по 1с, чтобы
         // выключение канала замечалось почти мгновенно.
         for _ in 0..50 {
-            if !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
+            if !owner_active(&id) || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    // Снимаем себя из активного списка; общий флаг гасим, если гардов не осталось.
+    if let Ok(mut a) = GUARD_ACTIVE.lock() {
+        a.retain(|x| *x != id);
+    }
+    let empty = GUARD_ACTIVE.lock().map(|a| a.is_empty()).unwrap_or(true);
+    if empty {
+        crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -741,5 +803,36 @@ mod temp_args_tests {
         let err = extract_desync_from_profile_tokens(&tokens, BIN, LISTS)
             .expect_err("многосекционный без TCP:443 обязан быть ошибкой");
         assert!(err.contains("TCP:443"));
+    }
+}
+
+#[cfg(test)]
+mod guard_registry_tests {
+    /// Шаг 6 PRP «мульти-ячейки»: гард per-instance — учёт по id ячейки;
+    /// остановка/удаление одной ячейки не гасит гард чужой. Сам guard_loop
+    /// требует AppHandle и живых портов — здесь покрыт реестр владельцев.
+    use super::{owner_active, stop_all_guards, stop_guard_for, GUARD_ACTIVE};
+
+    #[test]
+    fn guard_owners_tracked_per_instance() {
+        stop_all_guards();
+        {
+            let mut a = GUARD_ACTIVE.lock().expect("GUARD_ACTIVE");
+            a.push(String::from("warp"));
+            a.push(String::from("pawg-2"));
+        }
+        assert!(owner_active("warp"));
+        assert!(owner_active("pawg-2"));
+        stop_guard_for("pawg-2");
+        assert!(
+            !owner_active("pawg-2"),
+            "остановка pawg-2 не должна гасить гард чужой ячейки"
+        );
+        assert!(owner_active("warp"), "гард живой ячейки обязан остаться");
+        // Полная остановка гасит всех; дедупликацию id делает start_guard_for
+        // (здесь её не проверить без AppHandle — ревью: push только под !already).
+        stop_all_guards();
+        assert!(!owner_active("warp"));
+        assert!(!owner_active("pawg-2"));
     }
 }

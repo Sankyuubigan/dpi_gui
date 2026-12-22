@@ -101,6 +101,12 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // Чужого/остаточного WinDivert не трогаем, пока жив усыновлённый winws;
     // иначе индикатор врал бы «ПРОЦЕСС АКТИВЕН» на мёртвом обходе.
     config::ensure_directories_and_files().map_err(|e| e.to_string())?;
+    // Мульти-ячейки (21.12.26): v1→v2 на диске с бэкапом (wg_creds.v1.bak.json
+    // и channels.v1.bak.json). Порядок важен: сначала реестр WG-кредов (его
+    // creds_ids читает миграция channels), потом channels; оба ДО
+    // ensure_proxy_files (тот засеивает/мигрирует поверх v2).
+    reserve::ensure_creds_v2_on_disk();
+    channels::ensure_v2_on_disk();
     // Файлы прокси-движка: шаблон запасного + пул нод (жёсткая перезапись из
     // встроенных defaults — контракт владельца) + тихая миграция личных данных
     // прошлых версий в списки вкладки «Канал» (PRP 18.11.26).
@@ -276,6 +282,49 @@ fn channel_set_pac(id: String) -> Result<serde_json::Value, String> {
     channels::set_pac(&id)
 }
 
+// ==== Мульти-ячейки (PRP 21.12.26): добавить/переименовать/удалить/перевязать ====
+
+#[tauri::command]
+fn channel_add(kind: String, name: String, config: serde_json::Value) -> Result<String, String> {
+    channels::add_instance(&kind, &name, config)
+}
+
+#[tauri::command]
+async fn channel_rename(id: String, name: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        channels::rename_instance(&id, &name)?;
+        Ok(channels::state())
+    })
+    .await
+    .map_err(|e| format!("переименование канала: {}", e))?
+}
+
+#[tauri::command]
+async fn channel_delete(_app: AppHandle, id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Перехват ячейки не должен пережить её удаление; ошибки drain'а честные.
+        app_capture::stop_channel(&id)?;
+        channels::remove_instance(&id)?;
+        Ok(channels::state())
+    })
+    .await
+    .map_err(|e| format!("удаление канала: {}", e))?
+}
+
+#[tauri::command]
+async fn channel_bind_config(
+    id: String,
+    key: String,
+    value: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        channels::bind_config(&id, &key, &value)?;
+        Ok(channels::state())
+    })
+    .await
+    .map_err(|e| format!("привязка конфига: {}", e))?
+}
+
 #[tauri::command]
 fn channel_select_paid_profile(profile: String) -> Result<serde_json::Value, String> {
     channels::set_paid_profile(&profile)
@@ -331,18 +380,18 @@ async fn paid_subscription_refresh(
 // каждую ноду, поэтому вынесен в spawn_blocking (как тесты каналов).
 
 #[tauri::command]
-fn paid_countries_list() -> Result<serde_json::Value, String> {
-    paid_countries::list()
+fn paid_countries_list(channel_id: Option<String>) -> Result<serde_json::Value, String> {
+    paid_countries::list(channel_id.as_deref())
 }
 
 #[tauri::command]
-fn paid_country_select(name: String) -> Result<serde_json::Value, String> {
-    paid_countries::select(&name)
+fn paid_country_select(channel_id: Option<String>, name: String) -> Result<serde_json::Value, String> {
+    paid_countries::select(channel_id.as_deref(), &name)
 }
 
 #[tauri::command]
-async fn paid_countries_health() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(paid_countries::health)
+async fn paid_countries_health(channel_id: Option<String>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || paid_countries::health(channel_id.as_deref()))
         .await
         .map_err(|e| format!("поток проверки стран прерван: {}", e))?
 }
@@ -377,13 +426,20 @@ fn wg_creds_status() -> serde_json::Value {
 }
 
 #[tauri::command]
-fn wg_creds_import(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
-    crate::reserve::wg_creds_import(&path, &app)
+fn wg_creds_import(
+    app: AppHandle,
+    path: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    crate::reserve::wg_creds_import_named(&path, name.as_deref(), &app)
 }
 
 #[tauri::command]
-fn wg_creds_reset(app: AppHandle) -> Result<String, String> {
-    crate::reserve::wg_creds_reset(&app)
+fn wg_creds_reset(app: AppHandle, id: Option<String>) -> Result<String, String> {
+    match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => crate::reserve::wg_creds_reset_id(id, &app),
+        None => crate::reserve::wg_creds_reset(&app),
+    }
 }
 
 // ==== WARP-канал (Этап B, PRP 19.11.26): учётка Cloudflare ====
@@ -754,6 +810,10 @@ fn main() {
             channel_enable,
             channel_set_port,
             channel_set_pac,
+            channel_add,
+            channel_rename,
+            channel_delete,
+            channel_bind_config,
             channel_set_intercept,
             channel_select_paid_profile,
             dpi_probe_tcp,

@@ -22,7 +22,7 @@ export default function TypePanel({ p }: { p: any }) {
 /** Платный канал: профиль подписки (.yaml), страна выхода, живые пробы стран. */
 function PaidPanel({ p }: { p: any }) {
   const {
-    chState, registry, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
+    card, registry, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
     paidCountriesSorted, onPaidProfile, onAddYaml, onDeleteEntry, onPaidCountry, onPaidHealth,
     onAddSubscription, onRefreshSubscription, subUrl, onSubUrl, subBusy, subError,
   } = p;
@@ -32,16 +32,17 @@ function PaidPanel({ p }: { p: any }) {
     (e) => e.type === "yaml"
       || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
   );
-  const selected = yaml.find((e) => e.file === (chState?.paid_profile || ""));
+  const boundProfile = card?.config?.paid_profile || "";
+  const selected = yaml.find((e) => e.file === boundProfile);
   return (
     <div className="mt-3 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="font-semibold text-sky-800">Профиль подписки:</span>
         <select
-          value={chState?.paid_profile || ""}
+          value={boundProfile}
           onChange={(e) => onPaidProfile(e.target.value)}
           disabled={listBusy}
-          title="Какой .yaml-профиль считается платным каналом"
+          title="Какой .yaml-профиль привязан к этой ячейке канала"
           className="border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 max-w-[280px]"
         >
           <option value="">— не выбран —</option>
@@ -211,43 +212,74 @@ function DpiPanel({ p }: { p: any }) {
   );
 }
 
+/** Выбор/импорт WG-кредов, привязанных к конкретной ячейке (v2: у каждой ячейки свои). */
+function WgCredsPicker({ p }: { p: any }) {
+  const { card, creds, listBusy, onBindWg, onImportWg } = p;
+  const list = (creds?.creds || []) as any[];
+  const boundId = card?.config?.wg_creds || "";
+  const bound = list.find((c: any) => c.id === boundId);
+  return (
+    <div className="flex items-center gap-2 flex-wrap">
+      <select
+        value={boundId}
+        onChange={(e) => { if (e.target.value) onBindWg(card.id, e.target.value); }}
+        disabled={listBusy || list.length === 0}
+        title="Какие WireGuard-креды привязаны к этой ячейке"
+        className="border border-emerald-300 rounded-md px-2 py-1 bg-white text-gray-800 max-w-[260px] text-xs disabled:opacity-60"
+      >
+        <option value="">— не привязаны —</option>
+        {list.map((c: any) => (
+          <option key={c.id} value={c.id}>{c.name}{c.endpoint ? ` · ${c.endpoint}` : ""}</option>
+        ))}
+      </select>
+      <button
+        onClick={() => onImportWg(card.id)}
+        disabled={listBusy}
+        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold"
+      >
+        <FileUp size={12} /> Импортировать .conf
+      </button>
+      {bound && (
+        <span className="text-gray-700 text-xs">
+          адрес <b>{bound.address}</b>{bound.psk ? " · с PSK" : ""}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** WireGuard-креды (нужны PMASQUE и PAWG). Личное — только в AppData юзера. */
 function WgPanel({ p }: { p: any }) {
-  const { creds, hasCreds, listBusy, onImportWg, onWgReset } = p;
+  const { card, creds, config } = p;
+  const list = (creds?.creds || []) as any[];
+  const boundId = card?.config?.wg_creds || "";
+  const bound = list.find((c: any) => c.id === boundId);
   return (
     <div className="mt-3 border border-emerald-200 bg-emerald-50 rounded-lg p-3 text-sm">
       <div className="flex items-center gap-2 flex-wrap">
         <KeyRound size={14} className="text-emerald-600" />
-        <span className="font-semibold text-emerald-800">WireGuard-креды:</span>
-        {hasCreds ? (
+        <span className="font-semibold text-emerald-800">WireGuard-креды ячейки:</span>
+        {bound ? (
           <span className="text-gray-700">
-            заданы: <b>{creds.endpoint}</b> · адрес <b>{creds.address}</b>
-            {creds.psk ? " · с PSK" : ""}
+            <b>{bound.name}</b> · <b>{bound.endpoint}</b>{bound.psk ? " · с PSK" : ""}
           </span>
         ) : (
-          <span className="text-gray-500">не заданы — канал не включится</span>
-        )}
-        <button
-          onClick={onImportWg}
-          disabled={listBusy}
-          className="ml-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold"
-        >
-          <FileUp size={12} /> Импортировать .conf
-        </button>
-        {hasCreds && (
-          <button
-            onClick={onWgReset}
-            disabled={listBusy}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-red-200 text-red-500 hover:bg-red-50 font-semibold"
-          >
-            <RotateCcw size={12} /> Сбросить
-          </button>
+          <span className="text-gray-500">не привязаны — канал не включится</span>
         )}
       </div>
+      <div className="mt-2">
+        <WgCredsPicker p={p} />
+      </div>
       <p className="mt-1 text-xs text-emerald-900/70">
-        Где взять: у провайдера запасного VPN в личном кабинете (например, Proton VPN →
-        Downloads → WireGuard configuration). Ключи хранятся только на этом компьютере.
+        У каждой WG-ячейки свои креды (привязка в списке выше). Где взять: у провайдера
+        запасного VPN в личном кабинете (например, Proton VPN → Downloads → WireGuard configuration).
+        Ключи хранятся только на этом компьютере.
       </p>
+      {config?.wg_creds && !bound && (
+        <p className="mt-1 text-xs text-amber-700">
+          Привязанные креды «{config.wg_creds}» не найдены — импортируй .conf заново или выбери другие.
+        </p>
+      )}
     </div>
   );
 }
@@ -346,14 +378,17 @@ function AwgPanel({ p }: { p: any }) {
 
 /** Proton WG поверх AWG-туннеля: выход NL, гео-обход. Нужны AWG-учётка и WG-креды. */
 function PawgPanel({ p }: { p: any }) {
-  const { hasAwgAccount, hasCreds, awgBusy, listBusy, onAwg, onImportWg } = p;
+  const { card, hasAwgAccount, creds, awgBusy, onAwg } = p;
+  const list = (creds?.creds || []) as any[];
+  const boundId = card?.config?.wg_creds || "";
+  const bound = list.find((c: any) => c.id === boundId);
   return (
     <div className="mt-3 border border-violet-200 bg-violet-50 rounded-lg p-3 text-sm">
       <div className="text-gray-700 flex items-center gap-2 flex-wrap">
         <Shield size={14} className="text-violet-600" />
         <span><b>AWG-учётка:</b> {hasAwgAccount ? "готова" : "нет"}</span>
         <span className="text-gray-400">·</span>
-        <span><b>WG-креды Proton:</b> {hasCreds ? "заданы" : "нет"}</span>
+        <span><b>WG-креды Proton:</b> {bound ? `заданы (${bound.name})` : "нет"}</span>
         <div className="ml-auto flex items-center gap-2">
           {!hasAwgAccount && (
             <button
@@ -365,20 +400,17 @@ function PawgPanel({ p }: { p: any }) {
               Зарегистрировать AWG
             </button>
           )}
-          {!hasCreds && (
-            <button
-              onClick={onImportWg}
-              disabled={listBusy}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold"
-            >
-              <FileUp size={12} /> Импортировать WG .conf
-            </button>
-          )}
         </div>
       </div>
+      <div className="mt-2">
+        <WgCredsPicker p={p} />
+      </div>
       <p className="mt-1 text-xs text-violet-900/70">
-        WireGuard-профиль Proton (креды юзера) заворачивается в AWG-туннель (dialer-proxy).
-        Выход — NL-IP Proton. Селективно, как WARP: только группа «geo».
+        WireGuard-профиль Proton (креды юзера, привязанные к этой ячейке) заворачивается
+        в AWG-туннель (dialer-proxy). Выход — NL-IP Proton. AWG-учётка общая для всех
+        AWG/PAWG-ячеек: при одновременном запуске нескольких PAWG-ячеек возможна конкуренция
+        одного peer-key на стороне WARP (честное ограничение; отдельная AWG-учётка на ячейку —
+        отдельная задача).
       </p>
     </div>
   );

@@ -301,6 +301,14 @@ pub fn has_enabled_rules() -> bool {
     load().map(|c| c.rules.iter().any(|r| r.enabled)).unwrap_or(false)
 }
 
+/// Упоминается ли канал (ячейка) хоть в одном правиле (вкл/выкл).
+/// Удаление ячейки при ссылках блокируется, чтобы не терять настройку молча.
+pub fn channel_referenced(channel: &str) -> bool {
+    load()
+        .map(|c| c.rules.iter().any(|r| r.channel == channel))
+        .unwrap_or(false)
+}
+
 /// Включённые правила ИМЕННО этого канала (per-channel перехват, 11.12.26):
 /// пустой channel правила = легаси «любой» — каналу не атрибутируется.
 pub fn has_enabled_rules_for(channel: &str) -> bool {
@@ -390,6 +398,16 @@ mod tests {
             }
         }
         assert_eq!(best.map(|(i, _)| i), Some(2));
+    }
+
+    #[test]
+    fn route_channel_live_matches_exact_cell_id_only() {
+        let live = vec!["paid-2".to_string()];
+        assert!(route_channel_live("paid-2", &live, false));
+        assert!(!route_channel_live("paid", &live, false), "правило другой ячейки не должно совпадать");
+        assert!(route_channel_live("", &live, false), "пустой канал = легаси «любой»");
+        assert!(route_channel_live("dpi", &live, true));
+        assert!(!route_channel_live("dpi", &live, false));
     }
 
     #[test]

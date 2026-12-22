@@ -20,6 +20,16 @@ export type Card = {
   enabled: boolean;
   running: boolean;
   intercept?: boolean;
+  // v2 (мульти-ячейки): бейдж типа, привязка конфига, готовность (SSOT — канал).
+  name?: string;
+  type_title?: string;
+  multi?: boolean;
+  configured?: boolean;
+  ready?: boolean;
+  ready_error?: string;
+  config?: { paid_profile?: string; wg_creds?: string };
+  slot?: number;
+  reserve?: any;
   dpi?: {
     phase: string;
     configured_port: number;
@@ -79,6 +89,11 @@ export default function ChannelCard({ p }: { p: any }) {
         <div className="flex items-center gap-2 flex-wrap">
           <CardIcon kind={c.kind} />
           <h3 className="font-bold text-gray-800">{c.title}</h3>
+          {c.multi && c.type_title && (
+            <span className="px-2 py-0.5 rounded bg-gray-100 text-gray-600 text-xs font-semibold">
+              {c.type_title}
+            </span>
+          )}
           <span
             className={
               "inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold " +

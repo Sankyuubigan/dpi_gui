@@ -15,7 +15,12 @@ pub fn selected_port<F>(
 where
     F: FnOnce(&str) -> Option<u16>,
 {
-    let explicit = state.get("pac_channel").and_then(Value::as_str).unwrap_or("");
+    // v2 хранит pac_instance; pac_channel — старый ключ (поддерживаем оба).
+    let explicit = state
+        .get("pac_instance")
+        .or_else(|| state.get("pac_channel"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let channel = if !explicit.is_empty() {
         explicit
     } else if own_pac_url {
@@ -23,7 +28,15 @@ where
     } else {
         return None;
     };
-    let descriptor = crate::channels::descriptor(channel)?;
+    // Поддержка PAC — по типу ячейки (id мульти-ячейки «paid-2» не равен типу).
+    let kind = state
+        .get("instances")
+        .and_then(|m| m.get(channel))
+        .and_then(|i| i.get("kind"))
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| crate::channels::descriptor(channel).map(|d| d.id.to_string()))?;
+    let descriptor = crate::channels::descriptor(&kind)?;
     if !descriptor.supports_pac {
         return None;
     }
@@ -84,6 +97,29 @@ mod tests {
         assert_eq!(port, Some(7897));
         assert_eq!(selected_port(&state, "paid", false, |_| Some(7897)), None);
         assert_eq!(selected_port(&state, "off", true, |_| Some(7897)), None);
+    }
+
+    #[test]
+    fn multi_cell_pac_instance_uses_cell_live_port() {
+        let state = json!({
+            "pac_instance": "paid-2",
+            "instances": { "paid-2": { "kind": "paid" } },
+        });
+        let port = selected_port(&state, "paid", false, |id| {
+            assert_eq!(id, "paid-2");
+            Some(25297)
+        });
+        assert_eq!(port, Some(25297));
+        // Ячейка выключена (порта нет) → DIRECT, даже если жив другой канал.
+        assert_eq!(
+            selected_port(
+                &state,
+                "paid",
+                true,
+                |id| if id == "paid-2" { None } else { Some(7897) }
+            ),
+            None
+        );
     }
 
     fn all_direct_reference() -> String {

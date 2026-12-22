@@ -13,7 +13,7 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use crate::proxy_core::{paid_api_port, port_alive, proxy_dir};
+use crate::proxy_core::{paid_api_port_for, port_alive};
 
 /// Проба живости страны: та же, что у url-test профиля.
 const HEALTH_URL: &str = "https://captive.apple.com/generate_204";
@@ -23,8 +23,37 @@ const PROBE_TIMEOUT_MS: u32 = 3000;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(12);
 const STATE_TIMEOUT: Duration = Duration::from_secs(4);
 
-fn paid_config_path() -> std::path::PathBuf {
-    proxy_dir().join("paid.yaml")
+/// Конфиг КОНКРЕТНОЙ paid-ячейки (у каждой свой paid.yaml в её каталоге).
+fn paid_config_path(id: &str) -> std::path::PathBuf {
+    crate::proxy_core::instance_dir(id).join("paid.yaml")
+}
+
+/// API-порт paid-ячейки: живой инстанс → реестр (порт+1200) → канон.
+fn paid_api_port(id: &str) -> u16 {
+    paid_api_port_for(id)
+}
+
+/// Ячейка paid: явный channelId из UI (v2) или живой primary (легаси).
+/// None = платный канал сейчас не включён / профиль не привязан.
+fn resolve_paid(channel_id: Option<&str>) -> Option<String> {
+    let id = match channel_id {
+        Some(cid) if !cid.trim().is_empty() => cid.trim().to_string(),
+        _ => crate::channels::id_of_live_mode(),
+    };
+    if crate::channels::instance_kind(&id).as_deref() != Some(crate::channels::PAID) {
+        return None;
+    }
+    let st = crate::channels::load_state();
+    let cfg = st
+        .get("instances")
+        .and_then(|m| m.get(&id))
+        .and_then(|i| i.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if crate::channels::readiness(crate::channels::PAID, &cfg).is_err() {
+        return None;
+    }
+    Some(id)
 }
 
 fn is_group_type(t: &str) -> bool {
@@ -79,8 +108,8 @@ fn client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
 
 /// `secret` из активного paid.yaml — если профиль его требует, REST без
 /// заголовка отвечает 401, и это была бы ложная «страна не переключается».
-fn secret() -> Option<String> {
-    let text = std::fs::read_to_string(paid_config_path()).ok()?;
+fn secret(id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(paid_config_path(id)).ok()?;
     let root: serde_yaml::Mapping = serde_yaml::from_str(&text).ok()?;
     let s = root
         .get(serde_yaml::Value::String("secret".into()))?
@@ -93,10 +122,10 @@ fn secret() -> Option<String> {
     }
 }
 
-fn api_get(path: &str, timeout: Duration) -> Result<Value, String> {
-    let url = format!("http://127.0.0.1:{}{}", paid_api_port(), path);
+fn api_get(id: &str, path: &str, timeout: Duration) -> Result<Value, String> {
+    let url = format!("http://127.0.0.1:{}{}", paid_api_port(id), path);
     let mut req = client(timeout)?.get(&url);
-    if let Some(s) = secret() {
+    if let Some(s) = secret(id) {
         req = req.bearer_auth(s);
     }
     let resp = req.send().map_err(|e| format!("GET {}: {}", path, e))?;
@@ -111,10 +140,10 @@ fn api_get(path: &str, timeout: Duration) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("GET {}: не JSON: {}", path, e))
 }
 
-fn api_put(path: &str, body: Value) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{}{}", paid_api_port(), path);
+fn api_put(id: &str, path: &str, body: Value) -> Result<(), String> {
+    let url = format!("http://127.0.0.1:{}{}", paid_api_port(id), path);
     let mut req = client(Duration::from_secs(5))?.put(&url).json(&body);
-    if let Some(s) = secret() {
+    if let Some(s) = secret(id) {
         req = req.bearer_auth(s);
     }
     let resp = req.send().map_err(|e| format!("PUT {}: {}", path, e))?;
@@ -127,38 +156,23 @@ fn api_put(path: &str, body: Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Включён ли сейчас именно платный профиль (файл из реестра юзера).
-fn paid_mode_active(mode: &str) -> bool {
-    if mode.is_empty() || mode == "off" {
-        return false;
-    }
-    crate::proxy_core::paid_profiles_list()
-        .get("profiles")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .any(|p| p.get("file").and_then(|f| f.as_str()) == Some(mode))
-        })
-        .unwrap_or(false)
-}
-
 fn unavailable(reason: &str) -> Value {
     json!({"available": false, "reason": reason})
 }
 
 /// Состояние выбора страны: группа из MATCH, её группы-страны, авто-группа и
 /// текущая цепочка до реальной ноды. Никаких домыслов из имён — только REST.
-pub fn list() -> Result<Value, String> {
-    let mode = crate::proxy_core::channel_mode();
-    if !paid_mode_active(&mode) {
+/// `channel_id` — конкретная paid-ячейка (v2); None → живой primary (легаси).
+pub fn list(channel_id: Option<&str>) -> Result<Value, String> {
+    let Some(id) = resolve_paid(channel_id) else {
         return Ok(unavailable("платный канал не включён"));
-    }
-    if !port_alive(paid_api_port()) {
+    };
+    if !port_alive(paid_api_port(&id)) {
         return Ok(unavailable(
             "ядро платного канала не отвечает на своём API-порту — включи канал заново",
         ));
     }
-    let path = paid_config_path();
+    let path = paid_config_path(&id);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("не прочитать {}: {}", path.display(), e))?;
     let Some(group) = match_group(&text)? else {
@@ -167,7 +181,7 @@ pub fn list() -> Result<Value, String> {
         ));
     };
 
-    let proxies = api_get("/proxies", STATE_TIMEOUT)?;
+    let proxies = api_get(&id, "/proxies", STATE_TIMEOUT)?;
     let proxies = proxies
         .get("proxies")
         .cloned()
@@ -253,12 +267,12 @@ pub fn list() -> Result<Value, String> {
 /// Переключить верхнюю группу канала на страну / авто-группу / ноду.
 /// Валидация по живому `all` ядра: имя, которого нет в группе, — честная ошибка,
 /// а не молчаливый «успех».
-pub fn select(name: &str) -> Result<Value, String> {
+pub fn select(channel_id: Option<&str>, name: &str) -> Result<Value, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("пустое имя страны".into());
     }
-    let state = list()?;
+    let state = list(channel_id)?;
     if !state.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Err(state
             .get("reason")
@@ -275,8 +289,9 @@ pub fn select(name: &str) -> Result<Value, String> {
         return Err("в состоянии нет имени группы — обнови список".into());
     }
 
+    let id = resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
     let path = format!("/proxies/{}", enc(&group));
-    let fresh = api_get(&path, STATE_TIMEOUT)?;
+    let fresh = api_get(&id, &path, STATE_TIMEOUT)?;
     let allowed = fresh
         .get("all")
         .and_then(|v| v.as_array())
@@ -289,14 +304,15 @@ pub fn select(name: &str) -> Result<Value, String> {
         ));
     }
 
-    api_put(&path, json!({"name": name}))?;
-    list()
+    api_put(&id, &path, json!({"name": name}))?;
+    list(channel_id)
 }
 
 /// Задержки стран: параллельно `/group/{страна}/delay`, берём лучшую живую ноду.
 /// Возвращает `{"delays": {"<страна>": {"alive": bool, "best_ms": N|null, ...}}}`.
-pub fn health() -> Result<Value, String> {
-    let state = list()?;
+pub fn health(channel_id: Option<&str>) -> Result<Value, String> {
+    let state = list(channel_id)?;
+    let id = resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
     if !state.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Err(state
             .get("reason")
@@ -324,7 +340,8 @@ pub fn health() -> Result<Value, String> {
         for name in &names {
             let key = name.clone();
             let probe_name = name.clone();
-            handles.push((key, scope.spawn(move || probe_group(&probe_name))));
+            let probe_id = id.clone();
+            handles.push((key, scope.spawn(move || probe_group(&probe_id, &probe_name))));
         }
         for (name, handle) in handles {
             let value = match handle.join() {
@@ -339,14 +356,14 @@ pub fn health() -> Result<Value, String> {
 }
 
 /// Лучшая задержка группы (мс). Ноль/отсутствие значений = нет живых нод.
-fn probe_group(name: &str) -> Result<u64, String> {
+fn probe_group(id: &str, name: &str) -> Result<u64, String> {
     let path = format!(
         "/group/{}/delay?url={}&timeout={}",
         enc(name),
         enc(HEALTH_URL),
         PROBE_TIMEOUT_MS
     );
-    let body = api_get(&path, HEALTH_TIMEOUT)?;
+    let body = api_get(id, &path, HEALTH_TIMEOUT)?;
     let best = body
         .as_object()
         .map(|m| {

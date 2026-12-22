@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
 use crate::config;
-use crate::proxy_core::{GUARD_ON, PROXY_PORT};
+use crate::proxy_core::PROXY_PORT;
 
 /// PMASQUE: паблик-пул больше не участвует (WG через него мёртв, 28.11.26).
 /// Гард наблюдает за туннелем и рестартует канал при трёх провалах подряд.
@@ -26,6 +26,7 @@ use crate::proxy_core::{GUARD_ON, PROXY_PORT};
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PROBES_PER_ROUND: usize = 3;
 
+#[derive(Clone)]
 struct GuardState {
     ok: bool,
     exit_cc: String,
@@ -33,36 +34,62 @@ struct GuardState {
     restarts: u32,
 }
 
-static STATE: Mutex<GuardState> = Mutex::new(GuardState {
-    ok: false,
-    exit_cc: String::new(),
-    last_error: String::new(),
-    restarts: 0,
-});
-
-fn state_file() -> std::path::PathBuf {
-    config::get_app_dir().join("proxy").join("guard_state.json")
-}
-
-fn save_state() {
-    if let Ok(g) = STATE.lock() {
-        // v2 (28.11.26): старые поля `good_node`/`heals` относились к мёртвой
-        // схеме «WG через паблик-такси». PMASQUE нод не выбирает и не лечит —
-        // пишем только реальные поля, чтобы UI не врал «самолечениями».
-        let doc = json!({
-            "transport": "PMASQUE",
-            "recovery": "restart-on-3-failed-rounds",
-            "exit_cc": g.exit_cc,
-            "restarts": g.restarts,
-        });
-        let _ = std::fs::write(state_file(), serde_json::to_string_pretty(&doc).unwrap_or_default());
+impl Default for GuardState {
+    fn default() -> Self {
+        GuardState {
+            ok: false,
+            exit_cc: String::new(),
+            last_error: String::new(),
+            restarts: 0,
+        }
     }
 }
 
-fn load_state() {
-    if let Ok(text) = std::fs::read_to_string(state_file()) {
+/// Гарды per-instance: у каждой WG-ячейки свой цикл, свой порт/API и свой
+/// счётчик. BTreeMap::new() const-usable (в отличие от HashMap) — статик без
+/// LazyLock. ACTIVE_GUARDS — набор id, чьи циклы сейчас должны жить.
+static GUARDS: Mutex<std::collections::BTreeMap<String, GuardState>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static ACTIVE_GUARDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn guard_active(id: &str) -> bool {
+    ACTIVE_GUARDS
+        .lock()
+        .map(|a| a.iter().any(|x| x == id))
+        .unwrap_or(false)
+}
+
+fn state_file_for(id: &str) -> std::path::PathBuf {
+    let dir = config::get_app_dir().join("proxy");
+    if id == crate::channels::WG {
+        dir.join("guard_state.json")
+    } else {
+        dir.join(format!("guard_state_{}.json", id))
+    }
+}
+
+fn save_state(id: &str) {
+    if let Ok(mut map) = GUARDS.lock() {
+        let g = map.entry(id.to_string()).or_default();
+        // Старые поля `good_node`/`heals` относились к мёртвой схеме «WG через
+        // паблик-такси». PMASQUE нод не выбирает и не лечит — пишем только
+        // реальные поля, чтобы UI не врал «самолечениями».
+        let doc = json!({
+            "transport": "PMASQUE",
+            "recovery": "restart-on-3-failed-rounds",
+            "instance": id,
+            "exit_cc": g.exit_cc,
+            "restarts": g.restarts,
+        });
+        let _ = std::fs::write(state_file_for(id), serde_json::to_string_pretty(&doc).unwrap_or_default());
+    }
+}
+
+fn load_state(id: &str) {
+    if let Ok(text) = std::fs::read_to_string(state_file_for(id)) {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
-            if let Ok(mut g) = STATE.lock() {
+            if let Ok(mut map_guards) = GUARDS.lock() {
+                let g = map_guards.entry(id.to_string()).or_default();
                 g.exit_cc = map.get("exit_cc").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 g.restarts = map.get("restarts").and_then(|v| v.as_u64())
                     .or_else(|| map.get("heals").and_then(|v| v.as_u64()))
@@ -72,38 +99,47 @@ fn load_state() {
     }
 }
 
-/// Статус для channel_status(): честно, без «зелёного бейджа» на мёртвом гарде
-/// и без старых полей `node`/`heals` (их больше нет в PMASQUE).
-pub fn guard_status() -> Value {
-    match STATE.lock() {
-        Ok(g) => json!({
-            "guard_on": GUARD_ON.load(Ordering::SeqCst),
-            "ok": g.ok,
-            "transport": "PMASQUE",
-            "recovery": "restart-on-3-failed-rounds",
-            "exit_cc": g.exit_cc,
-            "last_error": g.last_error,
-            "restarts": g.restarts,
-        }),
+/// Статус гарда конкретной WG-ячейки: честно, без «зелёного бейджа» на
+/// мёртвом гарде и без старых полей `node`/`heals`.
+pub fn guard_status_for(id: &str) -> Value {
+    let on = guard_active(id);
+    match GUARDS.lock() {
+        Ok(mut map_guards) => {
+            let g = map_guards.entry(id.to_string()).or_default();
+            json!({
+                "instance_id": id,
+                "guard_on": on,
+                "ok": g.ok,
+                "transport": "PMASQUE",
+                "recovery": "restart-on-3-failed-rounds",
+                "exit_cc": g.exit_cc,
+                "last_error": g.last_error,
+                "restarts": g.restarts,
+            })
+        }
         Err(_) => json!({
-            "guard_on": false, "ok": false, "transport": "PMASQUE",
+            "instance_id": id, "guard_on": false, "ok": false, "transport": "PMASQUE",
             "recovery": "restart-on-3-failed-rounds", "exit_cc": "",
             "last_error": "состояние недоступно", "restarts": 0,
         }),
     }
 }
 
+/// Совместимость: статус канонической WG-ячейки.
+pub fn guard_status() -> Value {
+    guard_status_for(crate::channels::WG)
+}
+
 fn emit_log(app: &AppHandle, msg: String) {
     let _ = app.emit("log", format!("[Канал] {}", msg));
 }
 
-/// Страна выхода по SSOT Ф7: `<html lang="xx-XX">` из первых 2000 символов
-/// главной ютуба. Тяжёлая проба (~1МБ) — только на старте, не в цикле.
-/// Клиент для проб через канал (7897): всё, что идёт через него, вылетает
-/// через Proton-WG — это и есть SSOT-живость запасного канала.
-fn probe_client() -> Result<reqwest::blocking::Client, String> {
-    // Порт wg-инстанса (мульти-инстанс): боевой фолбэк, если инстанс не поднят.
-    let port = crate::proxy_core::instance_port(crate::channels::WG).unwrap_or(PROXY_PORT);
+/// Клиент для проб конкретной WG-ячейки: всё, что идёт через её порт,
+/// вылетает через Proton-WG ячейки — это и есть SSOT-живость её канала.
+fn probe_client(instance_id: &str) -> Result<reqwest::blocking::Client, String> {
+    let port = crate::proxy_core::instance_port(instance_id)
+        .or_else(|| crate::channels::port_of(instance_id))
+        .unwrap_or(PROXY_PORT);
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", port))
         .map_err(|e| format!("плохой адрес прокси: {}", e))?;
     reqwest::blocking::Client::builder()
@@ -130,7 +166,7 @@ fn probe_204(client: &reqwest::blocking::Client) -> bool {
 
 /// Вердикт выхода по SSOT Ф7: `<html lang="xx-XX">` из первых 2000
 /// символов главной ютуба. Тяжёлая проба (~1МБ) — только на старте/после лечения.
-fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle) {
+fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle, id: &str) {
     let body = match client.get("https://www.youtube.com/").send() {
         Ok(r) => match r.text() {
             Ok(t) => t,
@@ -148,42 +184,51 @@ fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle) {
         None => String::new(),
     };
     if !cc.is_empty() {
-        if let Ok(mut g) = STATE.lock() {
-            if g.exit_cc != cc {
-                g.exit_cc = cc.clone();
-                emit_log(app, format!("Выход запасного канала: {}", cc));
+        let changed = match GUARDS.lock() {
+            Ok(mut guards) => {
+                let g = guards.entry(id.to_string()).or_default();
+                if g.exit_cc != cc {
+                    g.exit_cc = cc.clone();
+                    true
+                } else {
+                    false
+                }
             }
+            Err(_) => false,
+        };
+        if changed {
+            emit_log(app, format!("Выход запасного канала «{}»: {}", id, cc));
         }
-        save_state();
+        save_state(id);
     }
 }
 
-fn guard_loop(app: AppHandle) {
-    load_state();
-    emit_log(&app, "Гард PMASQUE запущен (204-проба каждые 60с, 3 провала → рестарт).".into());
-    let probe = match probe_client() {
+fn guard_loop(app: AppHandle, id: String) {
+    load_state(&id);
+    emit_log(&app, format!("Гард PMASQUE «{}» запущен (204-проба каждые 60с, 3 провала → рестарт).", id));
+    let probe = match probe_client(&id) {
         Ok(c) => c,
         Err(e) => {
-            emit_log(&app, format!("Гард остановлен: {}", e));
+            emit_log(&app, format!("Гард «{}» остановлен: {}", id, e));
             return;
         }
     };
-    update_exit_cc(&probe, &app);
+    update_exit_cc(&probe, &app, &id);
 
     let mut fails: u32 = 0;
     loop {
         // Сон в мелких тиках: остановка гарда не ждёт минуту.
         for _ in 0..(HEALTH_INTERVAL.as_secs()) {
-            if !GUARD_ON.load(Ordering::SeqCst)
-                || crate::proxy_core::instance_port(crate::channels::WG).is_none()
+            if !guard_active(&id)
+                || crate::proxy_core::instance_port(&id).is_none()
             {
-                emit_log(&app, "Гард PMASQUE остановлен.".into());
+                emit_log(&app, format!("Гард PMASQUE «{}» остановлен.", id));
                 return;
             }
             thread::sleep(Duration::from_secs(1));
         }
-        if !GUARD_ON.load(Ordering::SeqCst) {
-            emit_log(&app, "Гард PMASQUE остановлен.".into());
+        if !guard_active(&id) {
+            emit_log(&app, format!("Гард PMASQUE «{}» остановлен.", id));
             return;
         }
         let mut healthy = true;
@@ -197,46 +242,82 @@ fn guard_loop(app: AppHandle) {
             }
         }
         if healthy {
-            if let Ok(mut g) = STATE.lock() {
+            if let Ok(mut guards) = GUARDS.lock() {
+                let g = guards.entry(id.clone()).or_default();
                 g.ok = true;
                 g.last_error.clear();
             }
             fails = 0;
-            save_state();
+            save_state(&id);
             continue;
         }
         fails += 1;
-        if let Ok(mut g) = STATE.lock() {
+        if let Ok(mut guards) = GUARDS.lock() {
+            let g = guards.entry(id.clone()).or_default();
             g.ok = false;
             g.last_error = format!("204×3 провалов подряд: {}", fails);
         }
-        save_state();
+        save_state(&id);
         if fails >= 3 {
-            emit_log(&app, "PMASQUE: три раунда без 204 — перезапускаю канал.".into());
-            // Три раунда без 204 → рестарт канала (НЕ выбор ноды: в PMASQUE
-            // один транспорт, лечить нечего). Счётчик честно пишется в статус.
-            if let Ok(mut g) = STATE.lock() {
+            emit_log(&app, format!("PMASQUE «{}»: три раунда без 204 — перезапускаю канал.", id));
+            // Три раунда без 204 → рестарт ТОЛЬКО этой ячейки (НЕ выбор ноды:
+            // в PMASQUE один транспорт, лечить нечего). Счётчик честно пишется
+            // в статус. Чужие WG-ячейки не трогаем.
+            if let Ok(mut guards) = GUARDS.lock() {
+                let g = guards.entry(id.clone()).or_default();
                 g.restarts += 1;
             }
-            save_state();
-            match crate::proxy_core::restart_instance(&app, crate::channels::WG) {
-                Ok(msg) => emit_log(&app, format!("PMASQUE: канал перезапущен: {}", msg)),
-                Err(e) => emit_log(&app, format!("PMASQUE: перезапуск не удался: {}", e)),
+            save_state(&id);
+            match crate::proxy_core::restart_instance(&app, &id) {
+                Ok(msg) => emit_log(&app, format!("PMASQUE «{}»: канал перезапущен: {}", id, msg)),
+                Err(e) => emit_log(&app, format!("PMASQUE «{}»: перезапуск не удался: {}", id, e)),
             }
-            // channel_set поднял НОВЫЙ гард — этот поток завершается, чтобы
-            // не дублировать пробы и не крутить рестарты.
-            return;
+            // restart_instance перезапускает ядро той же ячейки и НЕ трогает
+            // гард — цикл продолжает наблюдать тот же id/порт.
+            fails = 0;
+        } else {
+            emit_log(&app, format!("PMASQUE «{}»: раунд провален ({}/3) — повтор через минуту.", id, fails));
         }
-        emit_log(&app, format!("PMASQUE: раунд провален ({}/3) — повтор через минуту.", fails));
     }
 }
 
-/// Старт гарда (идемпотентно: второй вызов при живом цикле — no-op).
-pub fn start_guard(app: AppHandle) {
-    if GUARD_ON.swap(true, Ordering::SeqCst) {
+/// Старт гарда конкретной WG-ячейки (идемпотентно: второй вызов — no-op).
+pub fn start_guard_for(app: AppHandle, instance_id: &str) {
+    let id = instance_id.to_string();
+    let already = match ACTIVE_GUARDS.lock() {
+        Ok(mut a) => {
+            if a.iter().any(|x| *x == id) {
+                true
+            } else {
+                a.push(id.clone());
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if already {
         return;
     }
-    thread::spawn(move || guard_loop(app));
+    thread::spawn(move || guard_loop(app, id));
+}
+
+/// Остановить гард конкретной ячейки (её выключили/удалили).
+pub fn stop_guard_for(instance_id: &str) {
+    if let Ok(mut a) = ACTIVE_GUARDS.lock() {
+        a.retain(|x| x != instance_id);
+    }
+}
+
+/// Остановить все reserve-гарды (легаси-«off»/выход из GUI).
+pub fn stop_all_guards() {
+    if let Ok(mut a) = ACTIVE_GUARDS.lock() {
+        a.clear();
+    }
+}
+
+/// Совместимость: старт гарда канонической WG-ячейки.
+pub fn start_guard(app: AppHandle) {
+    start_guard_for(app, crate::channels::WG);
 }
 
 // ===================== WG-креды и генерация reserve_profile.yaml =====================
@@ -245,7 +326,7 @@ pub fn start_guard(app: AppHandle) {
 // ТОЛЬКО импортом WG .conf у него на машине. В репо/бандл едет публичный
 // шаблон defaults/reserve_template.yaml с плейсхолдерами вместо секретов.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Креды WireGuard-провайдера юзера (личные, хранить только в AppData).
 #[derive(Clone)]
@@ -261,6 +342,10 @@ pub struct WgCreds {
 
 fn creds_file() -> PathBuf {
     config::get_app_dir().join("proxy").join("wg_creds.json")
+}
+
+fn creds_backup_file() -> PathBuf {
+    config::get_app_dir().join("proxy").join("wg_creds.v1.bak.json")
 }
 
 fn reserve_path() -> PathBuf {
@@ -300,37 +385,170 @@ fn creds_from_json(v: &Value) -> Option<WgCreds> {
     })
 }
 
-fn save_creds(c: &WgCreds, source: &str) -> Result<(), String> {
-    let doc = creds_to_json(c, source);
-    std::fs::write(creds_file(), serde_json::to_string_pretty(&doc).unwrap_or_default())
-        .map_err(|e| format!("не записать {}: {}", creds_file().display(), e))
+fn now_ts() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs().to_string()).unwrap_or_default()
 }
 
+fn entry_to_json(c: &WgCreds, name: &str, source: &str, imported_at: &str) -> Value {
+    let mut v = creds_to_json(c, source);
+    v["name"] = json!(name);
+    v["imported_at"] = json!(imported_at);
+    v
+}
+
+fn creds_doc_default() -> Value {
+    json!({ "version": 2, "order": [], "creds": {} })
+}
+
+/// v1 (одиночный объект кредов) → v2-документ с записью id="wg".
+fn migrate_v1_doc(old: &Value) -> Option<Value> {
+    let creds = creds_from_json(old)?;
+    let source = old.get("source").and_then(|v| v.as_str()).unwrap_or("импорт");
+    let entry = entry_to_json(&creds, "Proton", source, "");
+    Some(json!({ "version": 2, "order": ["wg"], "creds": { "wg": entry } }))
+}
+
+/// v2-реестр (или in-memory миграция v1, если файл ещё не мигрирован).
+fn read_creds_doc() -> Value {
+    let Ok(text) = std::fs::read_to_string(creds_file()) else {
+        return creds_doc_default();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return creds_doc_default();
+    };
+    if doc.get("version").and_then(|v| v.as_u64()) == Some(2)
+        && doc.get("creds").map(|c| c.is_object()).unwrap_or(false)
+    {
+        return doc;
+    }
+    migrate_v1_doc(&doc).unwrap_or_else(creds_doc_default)
+}
+
+fn write_creds_doc(doc: &Value) -> Result<(), String> {
+    let path = creds_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("не создать {}: {}", parent.display(), e))?;
+    }
+    let text = serde_json::to_string_pretty(doc).map_err(|e| format!("wg_creds.json: {}", e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
+    crate::atomic_file::replace(&tmp, &path)
+}
+
+/// v1 → v2 на диске с бэкапом `wg_creds.v1.bak.json` (однократно, идемпотентно).
+pub fn ensure_creds_v2_on_disk() {
+    let path = creds_file();
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else { return };
+    if doc.get("version").and_then(|v| v.as_u64()) == Some(2) {
+        return;
+    }
+    let Some(migrated) = migrate_v1_doc(&doc) else { return };
+    if !creds_backup_file().exists() {
+        let _ = std::fs::write(creds_backup_file(), &text);
+    }
+    let _ = write_creds_doc(&migrated);
+}
+
+/// Список id записей кредов в порядке реестра.
+pub fn creds_ids() -> Vec<String> {
+    let doc = read_creds_doc();
+    let mut order: Vec<String> = doc
+        .get("order")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if let Some(map) = doc.get("creds").and_then(|v| v.as_object()) {
+        for k in map.keys() {
+            if !order.contains(k) {
+                order.push(k.clone());
+            }
+        }
+    }
+    order.retain(|id| doc.get("creds").and_then(|c| c.get(id)).is_some());
+    order
+}
+
+pub(crate) fn load_creds_by_id(id: &str) -> Option<WgCreds> {
+    let doc = read_creds_doc();
+    doc.get("creds")?.get(id).and_then(creds_from_json)
+}
+
+/// Первая (легаси-совместимость для одиночных путей).
 pub(crate) fn load_creds() -> Option<WgCreds> {
-    std::fs::read_to_string(creds_file())
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| creds_from_json(&v))
+    creds_ids().into_iter().find_map(|id| load_creds_by_id(&id))
 }
 
-/// Гейт channel_set("reserve") и условие перегенерации.
+/// Гейт включения WG-канала (есть хоть одна валидная запись кредов).
 pub fn has_wg_creds() -> bool {
-    load_creds().is_some()
+    creds_ids().iter().any(|id| load_creds_by_id(id).is_some())
 }
 
-/// Статус кредов для фронта. Приватный ключ НЕ отдаём — фронт показывает
-/// только endpoint/address и наличие PSK (§2.2: честный статус, без утечек).
+pub fn has_wg_creds_id(id: &str) -> bool {
+    load_creds_by_id(id).is_some()
+}
+
+fn next_creds_id(doc: &Value) -> String {
+    let creds = doc.get("creds").and_then(|c| c.as_object());
+    if creds.map(|m| m.is_empty()).unwrap_or(true) {
+        return String::from("wg");
+    }
+    for n in 2..1000 {
+        let id = format!("wg-{}", n);
+        if creds.map(|m| !m.contains_key(&id)).unwrap_or(true) {
+            return id;
+        }
+    }
+    format!("wg-{}", now_ts())
+}
+
+/// Добавить НОВУЮ запись кредов (существующие не затираются). Возвращает id.
+fn save_new_creds(c: &WgCreds, name: &str, source: &str) -> Result<String, String> {
+    let mut doc = read_creds_doc();
+    let id = next_creds_id(&doc);
+    let entry = entry_to_json(c, name, source, &now_ts());
+    let Some(obj) = doc.get_mut("creds").and_then(|v| v.as_object_mut()) else {
+        return Err(String::from("wg_creds.json повреждён"));
+    };
+    obj.insert(id.clone(), entry);
+    if let Some(order) = doc.get_mut("order").and_then(|v| v.as_array_mut()) {
+        order.push(json!(id));
+    } else {
+        doc["order"] = json!([id]);
+    }
+    doc["version"] = json!(2);
+    write_creds_doc(&doc)?;
+    Ok(id)
+}
+
+/// Статус кредов для фронта: список записей БЕЗ приватных ключей.
 pub fn wg_creds_status() -> Value {
-    match load_creds() {
-        Some(c) => json!({
-            "present": true,
+    let doc = read_creds_doc();
+    let mut list = Vec::new();
+    for id in creds_ids() {
+        let Some(entry) = doc.get("creds").and_then(|c| c.get(&id)) else { continue };
+        let Some(c) = creds_from_json(entry) else { continue };
+        list.push(json!({
+            "id": id,
+            "name": entry.get("name").and_then(|v| v.as_str()).unwrap_or("Proton"),
             "endpoint": format!("{}:{}", c.server, c.port),
             "address": c.address,
             "keepalive": c.keepalive,
             "psk": c.psk.is_some(),
-        }),
-        None => json!({ "present": false }),
+            "source": entry.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+            "imported_at": entry.get("imported_at").and_then(|v| v.as_str()).unwrap_or(""),
+        }));
     }
+    let mut out = json!({ "present": !list.is_empty(), "creds": list });
+    if let Some(first) = list.first() {
+        for key in ["id", "endpoint", "address", "keepalive", "psk"] {
+            out[key] = first[key].clone();
+        }
+        out["default_id"] = first["id"].clone();
+    }
+    out
 }
 
 /// Парсер INI-style WireGuard .conf ([Interface]/[Peer]) — Proton или любой
@@ -414,41 +632,98 @@ pub fn parse_wg_conf(text: &str) -> Result<WgCreds, String> {
 /// реестр (имя — канон метода, канал один — file = «__wg__») → перегенерация
 /// reserve_profile.yaml из шаблона + кредов. Возвращает статус для UI.
 pub fn wg_creds_import(path: &str, app: &AppHandle) -> Result<Value, String> {
+    wg_creds_import_named(path, None, app)
+}
+
+/// То же с явным именем записи (мастер мульти-ячейки: юзер задаёт имя сразу).
+pub fn wg_creds_import_named(path: &str, name: Option<&str>, app: &AppHandle) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("не прочитать {}: {}", path, e))?;
     let creds = parse_wg_conf(&text)?;
-    save_creds(&creds, path)?;
-    // Единый reconciler (баг №1, ревью спеца 24.11.26): синкает ВСЕ встроенные
-    // каналы (WG + pawg + AWG + Psiphon) по фактическому состоянию на диске.
-    // Раньше здесь был только wg_channel_sync → pawg не появлялся, если AWG
-    // уже зарегистрирован (корень бага №1).
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let explicit = name.map(str::trim).filter(|s| !s.is_empty());
+    let name = if let Some(n) = explicit {
+        n.to_string()
+    } else if stem.is_empty() || stem.eq_ignore_ascii_case("wg") {
+        format!("Proton {}", creds_ids().len() + 1)
+    } else {
+        stem.to_string()
+    };
+    let id = save_new_creds(&creds, &name, path)?;
+    // Единый reconciler (баг №1, ревью спеца 24.11.26): синкает встроенные
+    // записи реестра по фактическому состоянию на диске.
     crate::proxy_core::reconcile_builtin_channels(app);
-    let out = generate_reserve_config()?;
+    // Легаси-файл reserve_profile.yaml (если есть WARP-учётка) — необязательно:
+    // рабочие конфиги ячеек генерируются при включении/рестарте.
+    let _ = generate_reserve_config();
     emit_log(app, format!(
-        "WireGuard-креды импортированы ({}:{}), запасной конфиг собран: {}",
-        creds.server, creds.port, out.display()
+        "WireGuard-креды «{}» импортированы ({}:{})", name, creds.server, creds.port
     ));
-    Ok(wg_creds_status())
+    let mut st = wg_creds_status();
+    st["created_id"] = json!(id);
+    Ok(st)
 }
 
 /// Сброс кредов: удаляем файл кредов, WG-запись реестра и reserve_profile.yaml
 /// — после сброса включение WG-канала честно требует повторного импорта.
-pub fn wg_creds_reset(app: &AppHandle) -> Result<String, String> {
-    let _ = std::fs::remove_file(creds_file());
-    let _ = std::fs::remove_file(crate::proxy_core::proxy_dir().join("reserve_profile.yaml"));
-    // Единый reconciler: уберёт WG из реестра + удалит осиротевший pawg
-    // (pawg_possible = false без кредов) + корректно обработает active.
+pub fn wg_creds_reset_id(id: &str, app: &AppHandle) -> Result<String, String> {
+    let used = crate::channels::instances_using_creds(id);
+    if !used.is_empty() {
+        return Err(format!(
+            "WG-креды «{}» привязаны к каналам: {} — сначала удали или перепривяжи их",
+            id, used.join(", ")
+        ));
+    }
+    let mut doc = read_creds_doc();
+    let Some(obj) = doc.get_mut("creds").and_then(|v| v.as_object_mut()) else {
+        return Err(String::from("wg_creds.json повреждён"));
+    };
+    let removed = obj.remove(id).is_some();
+    let is_empty = obj.is_empty();
+    if !removed {
+        return Err(format!("WG-креды «{}» не найдены", id));
+    }
+    if let Some(order) = doc.get_mut("order").and_then(|v| v.as_array_mut()) {
+        order.retain(|x| x.as_str() != Some(id));
+    }
+    if is_empty {
+        let _ = std::fs::remove_file(creds_file());
+        let _ = std::fs::remove_file(crate::proxy_core::proxy_dir().join("reserve_profile.yaml"));
+    } else {
+        write_creds_doc(&doc)?;
+    }
     crate::proxy_core::reconcile_builtin_channels(app);
-    emit_log(app, "WireGuard-креды сброшены — для WG-канала нужен повторный импорт.".into());
+    emit_log(app, format!("WireGuard-креды «{}» удалены.", id));
     Ok(String::from("Креды сброшены."))
+}
+
+/// Легаси-сброс: первую (или единственную) запись кредов.
+pub fn wg_creds_reset(app: &AppHandle) -> Result<String, String> {
+    let Some(id) = creds_ids().into_iter().next() else {
+        return Ok(String::from("Кредов нет — сбрасывать нечего."));
+    };
+    wg_creds_reset_id(&id, app)
 }
 
 /// Генерация reserve_profile.yaml: публичный шаблон + подстановка кредов.
 /// Плейсхолдеры шаблона — SSOT набора полей; после подстановки проверяем,
 /// что ничего не осталось (честность: не стартовать конфиг с дыркой в ключе).
 pub fn generate_reserve_config() -> Result<PathBuf, String> {
-    let creds = load_creds()
+    let id = creds_ids()
+        .into_iter()
+        .find(|i| load_creds_by_id(i).is_some())
         .ok_or("Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»")?;
+    generate_reserve_config_for(&id, &reserve_path())
+}
+
+/// Генерация конфига WG-ячейки из кредов `creds_id` в указанный путь.
+pub fn generate_reserve_config_for(creds_id: &str, out_path: &Path) -> Result<PathBuf, String> {
+    let creds = load_creds_by_id(creds_id)
+        .ok_or_else(|| format!("WG-креды «{}» не найдены — импортируй WG .conf на вкладке «Канал»", creds_id))?;
     // PMASQUE (28.11.26): WG через паблик-такси мёртв — паблик-ноды не релеют
     // UDP:51820. Транспорт — прямой WARP MASQUE из учётки WARP-канала;
     // нет учётки → честная ошибка ДО генерации (не конфиг с дыркой).
@@ -502,10 +777,13 @@ pub fn generate_reserve_config() -> Result<PathBuf, String> {
         }
     }
 
-    let path = reserve_path();
-    std::fs::write(&path, &out)
-        .map_err(|e| format!("не записать {}: {}", path.display(), e))?;
-    Ok(path)
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("не создать {}: {}", parent.display(), e))?;
+    }
+    std::fs::write(out_path, &out)
+        .map_err(|e| format!("не записать {}: {}", out_path.display(), e))?;
+    Ok(out_path.to_path_buf())
 }
 
 /// Миграция автора (тихая, одноразовая): если wg_creds.json ещё нет, а старый
@@ -543,7 +821,7 @@ pub fn migrate_existing_creds(app: &AppHandle) {
         keepalive,
         psk: pick("preshared-key:"),
     };
-    if save_creds(&creds, "миграция reserve_profile.yaml").is_ok() {
+    if save_new_creds(&creds, "Proton", "миграция reserve_profile.yaml").is_ok() {
         emit_log(app, "Прежние WG-креды перенесены во вкладку «Канал» (wg_creds.json).".into());
     }
 }
@@ -611,5 +889,47 @@ PersistentKeepalive = 25";
         let no_key = PROTON_STYLE.replace("PrivateKey = sF1KPF4Wvyw/0BnhbkcAjf0ChAuBXH+8C07dzyRlPlc=", "");
         assert!(parse_wg_conf(&no_key).is_err());
         assert!(parse_wg_conf("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod guard_per_instance_tests {
+    /// Шаг 6 PRP «мульти-ячейки»: reserve-гард per-instance — рестарт только
+    /// своей ячейки. guard_loop требует AppHandle/живого порта, поэтому
+    /// здесь покрыт реестр активных гардов и раздельные файлы состояния.
+    use super::{guard_active, state_file_for, stop_all_guards, stop_guard_for, ACTIVE_GUARDS, GUARDS};
+
+    #[test]
+    fn reserve_guard_owners_and_state_are_per_instance() {
+        stop_all_guards();
+        {
+            let mut a = ACTIVE_GUARDS.lock().expect("ACTIVE_GUARDS");
+            a.push(String::from("wg"));
+            a.push(String::from("wg-2"));
+        }
+        assert!(guard_active("wg"));
+        assert!(guard_active("wg-2"));
+        stop_guard_for("wg-2");
+        assert!(
+            !guard_active("wg-2"),
+            "остановка wg-2 не должна гасить гард чужой WG-ячейки"
+        );
+        assert!(guard_active("wg"), "гард живой ячейки обязан остаться");
+        // Счётчики рестартов/фейлов — у каждой ячейки своя запись (не смешиваются).
+        {
+            let mut guards = GUARDS.lock().expect("GUARDS");
+            guards.entry(String::from("wg")).or_default().restarts = 3;
+            guards.entry(String::from("wg-2")).or_default().restarts = 1;
+        }
+        assert_eq!(
+            GUARDS.lock().expect("GUARDS").get("wg").map(|g| g.restarts),
+            Some(3),
+            "счётчик чужой ячейки не должен перезаписываться"
+        );
+        // Файл состояния — свой у каждой ячейки (каноническая wg — легаси-имя).
+        assert!(state_file_for("wg").ends_with("guard_state.json"));
+        assert!(state_file_for("wg-2").ends_with("guard_state_wg-2.json"));
+        stop_all_guards();
+        assert!(!guard_active("wg"));
     }
 }
