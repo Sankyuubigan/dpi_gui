@@ -33,9 +33,8 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
   const gameFilter = Boolean(config?.game_filter);
   const [diag, setDiag] = useState<any>(null);
   // Этап 3 (02-ответ): проверка ТРАНСПОРТА голоса Discord (STUN/IP Discovery/
-  // TCP gateway). Галочка — чтобы явно включить голосовую пробу; результат
-  // всегда с честной пометкой, что SRTP/Opus не проверяются.
-  const [voiceCheck, setVoiceCheck] = useState(false);
+  // TCP gateway) — блок раскрыт всегда, без галочки (22.12.26: галочка
+  // сбивала с толку); результат с честной пометкой, что SRTP/Opus не проверяются.
   const [voiceSel, setVoiceSel] = useState<string>(
     String(config?.selected_profile ?? config?.dpiProfile ?? profiles[0]?.name ?? ""),
   );
@@ -43,9 +42,19 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
   // Какая именно проба идёт (для спиннера на нужной кнопке) и прогресс замера
   // N/30 из события voice-soak-progress (замер идёт ~5 минут — без прогресса
   // он выглядел зависанием).
-  const [voiceMode, setVoiceMode] = useState<"quick" | "soak" | null>(null);
+  const [voiceMode, setVoiceMode] = useState<"quick" | "soak" | "all" | null>(null);
   const [voiceProgress, setVoiceProgress] = useState<{ sent: number; received: number; total: number } | null>(null);
   const [voiceResult, setVoiceResult] = useState<any>(null);
+  // «Голос: проверка ВСЕХ профилей» — цикл по всем профилям (каждый через
+  // profile_voice_quick на своём тест-стенде) с прогрессом N/M и сводкой.
+  const [voiceAllProgress, setVoiceAllProgress] = useState<{ total: number; done: number; current: string } | null>(null);
+  const [voiceAllSummary, setVoiceAllSummary] = useState<{
+    ok: { name: string; stunRecv: number; stunSent: number }[];
+    failed: { name: string; reason: string }[];
+    total: number;
+    elapsedSecs: number;
+    stopped: boolean;
+  } | null>(null);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -60,6 +69,18 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     return () => { un?.(); };
   }, []);
   const [testProgress, setTestProgress] = useState<{ total: number; done: number; current: string } | null>(null);
+  // Итог «Теста профилей» в GUI (не только в логе): сколько рабочих, их
+  // список, провалы с вердиктами. Панель живёт под плашкой прогресса.
+  const [testSummary, setTestSummary] = useState<{
+    url: string;
+    total: number;
+    done: number;
+    ok: string[];
+    failed: { name: string; verdict: string }[];
+    counts: Record<string, number>;
+    elapsedSecs: number;
+    stopped: boolean;
+  } | null>(null);
   // «Стоп» нажат: рвёт фронт-цикл по профилям и помечает Err-ответы бэкенда
   // как ожидаемую остановку, а не ошибку.
   const stopRef = useRef(false);
@@ -130,12 +151,16 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     stopRef.current = false;
     const total = profiles.length;
     setTestProgress({ total, done: 0, current: "..." });
+    setTestSummary(null);
     appendEntry(`[Тест] Пинг сайта ${url} по всем профилям (всего ${total})...`, "info");
     const startTime = Date.now();
     const flatUrl = url.replace(/^https?:\/\//, "").split("/")[0];
     const counts: Record<string, number> = {};
     const successes: string[] = [];
     const failures: { name: string; verdict: string }[] = [];
+    // Сколько профилей реально отчитались (ранний break по занятому winws
+    // или «Стоп» оставляет done < total — панель честно помечает «остановлено»).
+    let processed = 0;
 
     try {
       for (let i = 0; i < profiles.length; i++) {
@@ -181,6 +206,7 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           failures.push({ name: String(p.name ?? ""), verdict: "Ошибка теста" });
         }
 
+        processed = i + 1;
         // «Стоп»: честная остановка — текущий профиль уже отчитался
         // (обычно вердиктом «Отменено»), следующие не запускаем.
         if (stopRef.current) {
@@ -206,6 +232,17 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           );
         }
       }
+      // Сводка в GUI (не только в логе): панель под плашкой прогресса.
+      setTestSummary({
+        url,
+        total,
+        done: processed,
+        ok: successes,
+        failed: failures,
+        counts,
+        elapsedSecs: Math.round((Date.now() - startTime) / 1000),
+        stopped: stopRef.current || processed < total,
+      });
     } catch (e: any) {
       appendLog(`[Ошибка]: ${e}`);
     } finally {
@@ -243,10 +280,89 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     }
   };
 
+  // Быстрая голосовая проверка ВСЕХ профилей подряд (требование владельца
+  // 22.12.26): каждый профиль — `profile_voice_quick` на своём временном
+  // тест-стенде (preflight выключает DPI-канал, иначе все пробы ушли бы в
+  // один живой пул). Вердикт «рабочий» = TCP gateway OK И хотя бы одна
+  // STUN-проба прошла. ~5–15 с на профиль → 48 профилей ≈ 5–10 минут.
+  const runVoiceAll = async () => {
+    if (!profiles.length || voiceBusy || isTesting) return;
+    if (!await preflight()) return;
+    setVoiceBusy(true);
+    setVoiceMode("all");
+    setVoiceResult(null);
+    setVoiceAllSummary(null);
+    stopRef.current = false;
+    const total = profiles.length;
+    const ok: { name: string; stunRecv: number; stunSent: number }[] = [];
+    const failed: { name: string; reason: string }[] = [];
+    const startTime = Date.now();
+    appendEntry(`[Голос] Быстрая проверка Discord-транспорта по ВСЕМ профилям (всего ${total})...`, "info");
+    try {
+      let processed = 0;
+      for (let i = 0; i < profiles.length; i++) {
+        if (stopRef.current) break;
+        const p = profiles[i];
+        const num = i + 1;
+        setVoiceAllProgress({ total, done: i, current: String(p.name ?? "…") });
+        appendLog(`[${num}/${total}] Голосовая проверка профиля: ${p.name}`);
+        try {
+          const r: any = await invoke("profile_voice_quick", { profileName: p.name });
+          processed = num;
+          if (stopRef.current) break;
+          const tcpOk = Boolean(r?.tcp?.ok);
+          const stunRecv = Number(r?.stun?.received ?? 0);
+          const stunSent = Number(r?.stun?.sent ?? 0);
+          const verdict = String(r?.stun?.verdict ?? "");
+          if (tcpOk && stunRecv > 0) {
+            ok.push({ name: String(p.name ?? ""), stunRecv, stunSent });
+            appendEntry(`   Результат: ГОЛОС OK (TCP ${r?.tcp?.rtt_ms ?? "—"} мс, STUN ${stunRecv}/${stunSent})`, "ok");
+          } else {
+            const reason = !tcpOk
+              ? `TCP gateway FAIL${r?.tcp?.error ? ` (${r.tcp.error})` : ""}`
+              : `STUN ${stunRecv}/${stunSent}${verdict ? ` (${verdict})` : " (нет ответа)"}`;
+            failed.push({ name: String(p.name ?? ""), reason });
+            appendEntry(`   Результат: ГОЛОС FAIL — ${reason}`, "fail");
+          }
+        } catch (e: any) {
+          processed = num;
+          const text = String(e);
+          // Кодированный отказ бэкенда: winws занят — рвём цикл сразу.
+          if (text.startsWith("DPI_CHANNEL_ACTIVE") || text.startsWith("APP_CAPTURE_ACTIVE")) {
+            appendEntry(`   Результат: ${text}`, "fail");
+            appendLog(`=== ГОЛОСОВОЙ ТЕСТ ПРЕРВАН (пройдено ${num - 1} из ${total}) ===`);
+            break;
+          }
+          failed.push({ name: String(p.name ?? ""), reason: `ошибка: ${text}` });
+          appendEntry(`   Результат: Ошибка голосовой пробы: ${e}`, "fail");
+        }
+        if (stopRef.current) {
+          appendLog(`=== ГОЛОСОВОЙ ТЕСТ ОСТАНОВЛЕН (пройдено ${num} из ${total}) ===`);
+          break;
+        }
+      }
+      setVoiceAllSummary({
+        ok,
+        failed,
+        total,
+        elapsedSecs: Math.round((Date.now() - startTime) / 1000),
+        stopped: stopRef.current || processed < total,
+      });
+      appendLog(`=== ГОЛОСОВОЙ ТЕСТ ВСЕХ ПРОФИЛЕЙ ЗАВЕРШЁН (${Math.round((Date.now() - startTime) / 1000)}с) ===`);
+    } finally {
+      setVoiceBusy(false);
+      setVoiceMode(null);
+      setVoiceAllProgress(null);
+    }
+  };
+
   const stopVoiceProbe = async () => {
+    // Фронт-флаг обязателен: profile_voice_quick сбрасывает cancel-флаг в
+    // начале КАЖДОГО вызова — без stopRef цикл запустил бы следующий профиль.
+    stopRef.current = true;
     try {
       await invoke("cancel_operation", { name: OP_PROFILE_TEST });
-      appendEntry("[Голос] Остановка замера: завершится на текущей пробе (шаг ожидания прервётся)...", "warn");
+      appendEntry("[Голос] Остановка: текущая проба/профиль завершится, следующие не запустятся...", "warn");
     } catch { /* сигнал отмены не важнее операции */ }
   };
 
@@ -309,13 +425,21 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           </div>
         </div>
 
-        <div className="flex gap-3">
+        {/* Две главные «пачечные» проверки — одинакового размера и веса:
+            все профили по домену (HTTPS) и все профили по голосу Discord. */}
+        <div className="flex flex-wrap gap-3 items-stretch">
           <button
             onClick={() => runOp(setActiveOp, OP_PROFILE_TEST, runProfileTest)}
-            disabled={isTesting || !config}
-            className="flex-1 flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
+            disabled={isTesting || voiceBusy || !config}
+            title="Прогон ВСЕХ профилей по домену из поля выше: для каждого профиля поднимается winws и делается HTTPS-проба сайта (~несколько минут). Голос Discord здесь НЕ проверяется — это кнопка «Голос по ВСЕМ профилям»."
+            className="flex-1 min-w-[220px] flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
           >
-            <Activity size={18} /> Тест профилей
+            {isTesting && activeOp === OP_PROFILE_TEST ? (
+              <Loader2 size={18} className="animate-spin" />
+            ) : (
+              <Activity size={18} />
+            )}
+            Тест ВСЕХ профилей по домену
           </button>
           {activeOp === OP_PROFILE_TEST && isTesting && (
             <button
@@ -327,8 +451,20 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
             </button>
           )}
           <button
+            onClick={() => void runVoiceAll()}
+            disabled={voiceBusy || isTesting || !profiles.length}
+            title="Быстрая голосовая проверка Discord-транспорта АВТОМАТИЧЕСКИ по ВСЕМ профилям (~5–10 минут): TCP gateway.discord.gg + 5 STUN UDP на каждом. Итог: сколько профилей держат UDP Discord."
+            className="flex-1 min-w-[220px] flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
+          >
+            {voiceMode === "all" ? <Loader2 size={18} className="animate-spin" /> : <Volume2 size={18} />}
+            {voiceMode === "all" ? "Идёт голос по всем профилям…" : "Голос по ВСЕМ профилям (быстрая)"}
+          </button>
+        </div>
+
+        <div className="flex gap-3 mt-3">
+          <button
             onClick={() => runOp(setActiveOp, OP_DIAGNOSTICS, runDiagnostics)}
-            disabled={isTesting || !config}
+            disabled={isTesting || voiceBusy || !config}
             className="flex-1 flex items-center justify-center gap-2 bg-rose-600 hover:bg-rose-700 disabled:bg-gray-400 text-white py-2 rounded-lg font-bold transition"
           >
             <Stethoscope size={18} /> Диагностика + авто-профиль
@@ -351,71 +487,66 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           </button>
         </div>
 
-        {/* Этап 3: транспорт голоса Discord — отдельная галочка/кнопка. */}
+        {/* Этап 3: транспорт голоса Discord — блок раскрыт ВСЕГДА
+            (галочка убрана 22.12.26 по требованию владельца: сбивала с толку). */}
         <div className="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3">
-          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={voiceCheck}
-              onChange={(e) => setVoiceCheck(e.target.checked)}
-              disabled={voiceBusy}
-            />
-            <Volume2 size={16} className="text-sky-600" />
-            Проверить транспорт Discord (UDP)
-          </label>
-          {voiceCheck && (
-            <div className="mt-3 space-y-2">
-              <div className="flex flex-wrap items-center gap-2 text-sm">
-                <span className="text-xs font-semibold text-gray-600">Профиль обхода для проверки:</span>
-                <select
-                  value={voiceSel}
-                  onChange={(e) => setVoiceSel(e.target.value)}
-                  disabled={voiceBusy}
-                  className="border border-gray-300 rounded-lg px-2 py-1.5 bg-white max-w-full"
-                >
-                  {profiles.map((p: any) => (
-                    <option key={p.name} value={p.name}>{p.name}</option>
-                  ))}
-                </select>
-              </div>
-              <p className="text-[11px] leading-snug text-gray-500">
-                Обе кнопки проверяют <b>только профиль, выбранный в списке выше</b> — не все.
-                «Быстрая»: 5 STUN + Discord IP Discovery + TCP gateway.discord.gg (~секунды).
-                «Замер голоса»: 30 STUN-проб с шагом 10 с (~5 минут) — потери/джиттер UDP-транспорта
-                голоса через этот профиль. Если DPI-канал включён — проба идёт через его пул,
-                иначе поднимается временный тест-стенд с этим профилем.
-              </p>
-              <div className="flex flex-wrap items-center gap-2 text-sm">
+          <div className="flex items-center gap-1.5 mb-2 text-sm font-bold text-gray-700">
+            <Volume2 size={16} className="text-sky-600" /> Транспорт Discord (голос, UDP)
+          </div>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-xs font-semibold text-gray-600">Профиль обхода для проверки:</span>
+              <select
+                value={voiceSel}
+                onChange={(e) => setVoiceSel(e.target.value)}
+                disabled={voiceBusy}
+                className="border border-gray-300 rounded-lg px-2 py-1.5 bg-white max-w-full"
+              >
+                {profiles.map((p: any) => (
+                  <option key={p.name} value={p.name}>{p.name}</option>
+                ))}
+              </select>
+            </div>
+            <p className="text-[11px] leading-snug text-gray-500">
+              Обе кнопки ниже проверяют <b>только профиль, выбранный в списке выше</b>.
+              «Быстрая»: 5 STUN + Discord IP Discovery + TCP gateway.discord.gg (~секунды).
+              «Замер голоса»: 30 STUN-проб с шагом 10 с (~5 минут) — потери/джиттер UDP-транспорта
+              голоса через этот профиль. Прогон по всем профилям сразу — кнопка
+              <b> «Голос по ВСЕМ профилям (быстрая)»</b> сверху; если DPI-канал включён — его
+              предложат выключить на время прогона, иначе каждый профиль поднимается на своём
+              временном тест-стенде.
+            </p>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <button
+                onClick={() => runVoiceProbe(false)}
+                disabled={voiceBusy || isTesting || !profiles.length}
+                title="Быстрая проверка ВЫБРАННОГО профиля: STUN UDP + Discord IP Discovery + TCP gateway.discord.gg"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white text-xs font-semibold"
+              >
+                {voiceMode === "quick" ? <Loader2 size={14} className="animate-spin" /> : <Volume2 size={14} />}
+                Быстрая проверка выбранного профиля
+              </button>
+              <button
+                onClick={() => runVoiceProbe(true)}
+                disabled={voiceBusy || isTesting || !profiles.length}
+                title="30 STUN-проб с шагом 10 секунд (~5 минут) через ВЫБРАННЫЙ профиль (не все профили)"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-300 text-sky-700 hover:bg-sky-50 disabled:text-gray-400 text-xs font-semibold"
+              >
+                {voiceMode === "soak" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+                {voiceMode === "soak"
+                  ? "Идёт замер выбранного профиля…"
+                  : "Замер голоса: 30 проб × 10 с (~5 мин, только этот профиль)"}
+              </button>
+              {voiceBusy && (voiceMode === "soak" || voiceMode === "all") && (
                 <button
-                  onClick={() => runVoiceProbe(false)}
-                  disabled={voiceBusy || !profiles.length}
-                  title="Быстрая проверка ВЫБРАННОГО профиля: STUN UDP + Discord IP Discovery + TCP gateway.discord.gg"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white text-xs font-semibold"
+                  onClick={() => void stopVoiceProbe()}
+                  title="Остановить: текущая проба/профиль завершится, остальные не запустятся"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 text-rose-600 hover:bg-rose-50 text-xs font-semibold"
                 >
-                  {voiceMode === "quick" ? <Loader2 size={14} className="animate-spin" /> : <Volume2 size={14} />}
-                  Быстрая проверка выбранного профиля
+                  <Square size={12} /> Стоп
                 </button>
-                <button
-                  onClick={() => runVoiceProbe(true)}
-                  disabled={voiceBusy || !profiles.length}
-                  title="30 STUN-проб с шагом 10 секунд (~5 минут) через ВЫБРАННЫЙ профиль (не все профили)"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-300 text-sky-700 hover:bg-sky-50 disabled:text-gray-400 text-xs font-semibold"
-                >
-                  {voiceMode === "soak" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
-                  {voiceMode === "soak"
-                    ? "Идёт замер выбранного профиля…"
-                    : "Замер голоса: 30 проб × 10 с (~5 мин, только этот профиль)"}
-                </button>
-                {voiceBusy && voiceMode === "soak" && (
-                  <button
-                    onClick={() => void stopVoiceProbe()}
-                    title="Остановить замер: завершится на текущей пробе (ожидание шага прервётся)"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 text-rose-600 hover:bg-rose-50 text-xs font-semibold"
-                  >
-                    <Square size={12} /> Стоп
-                  </button>
-                )}
-              </div>
+              )}
+            </div>
               {voiceBusy && voiceMode === "soak" && (() => {
                 const sent = voiceProgress?.sent ?? 0;
                 const received = voiceProgress?.received ?? 0;
@@ -442,8 +573,29 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
                   </div>
                 );
               })()}
-            </div>
-          )}
+              {voiceBusy && voiceMode === "all" && (() => {
+                const done = voiceAllProgress?.done ?? 0;
+                const total = voiceAllProgress?.total ?? profiles.length;
+                const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+                return (
+                  <div className="rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-800">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        <Loader2 size={13} className="animate-spin" />
+                        Голос по всем профилям: {done}/{total}
+                      </span>
+                      <span className="truncate max-w-[60%]">сейчас: {voiceAllProgress?.current ?? "…"}</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 rounded-full bg-indigo-100 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-indigo-500 transition-all duration-300"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+          </div>
           {voiceResult && (
             <div className="mt-2 text-xs text-gray-700 space-y-1">
               {voiceResult.mode === "deep" ? (
@@ -503,6 +655,119 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           {testProgress.current && (
             <div className="text-xs text-gray-500 mt-1.5">Сейчас: {testProgress.current}</div>
           )}
+        </div>
+      )}
+
+      {testSummary && !testProgress && (
+        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 text-sm">
+          <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+            <h3 className="font-bold text-gray-800">Итог теста профилей · {testSummary.url}</h3>
+            <span className="text-xs text-gray-500">
+              проверено {testSummary.done}/{testSummary.total} за {testSummary.elapsedSecs}с
+              {testSummary.stopped ? " · прервано" : ""}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 mb-3 text-xs">
+            <span className="inline-flex items-center gap-1 rounded-full border border-green-200 bg-green-50 px-2.5 py-0.5 font-bold text-green-700">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-green-500" />
+              рабочих: {testSummary.ok.length}
+            </span>
+            {Object.entries(testSummary.counts)
+              .filter(([k]) => k !== "УСПЕХ")
+              .map(([k, v]) => (
+                <span key={k} className="inline-flex items-center gap-1 rounded-full border border-gray-200 bg-gray-50 px-2.5 py-0.5 font-bold text-gray-600 tabular-nums">
+                  {k}: {v}
+                </span>
+              ))}
+          </div>
+          {testSummary.ok.length > 0 && (
+            <div className="mb-2">
+              <div className="text-xs font-semibold text-gray-600 mb-1">Рабочие профили ({testSummary.ok.length}):</div>
+              <div className="flex flex-wrap gap-1">
+                {testSummary.ok.map((n) => (
+                  <span key={n} className="px-2 py-0.5 rounded-full border border-green-200 bg-green-50 text-green-700 text-xs font-semibold">
+                    {n}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {testSummary.failed.length > 0 && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-gray-600 font-semibold">
+                Не прошли ({testSummary.failed.length}) — раскрыть список
+              </summary>
+              <div className="mt-1.5 space-y-0.5 max-h-40 overflow-y-auto">
+                {testSummary.failed.map((f) => (
+                  <div key={f.name} className="flex items-baseline gap-2">
+                    <span className="font-semibold text-gray-700">{f.name}</span>
+                    <span className="text-gray-500">{f.verdict}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
+      {voiceAllSummary && !voiceAllProgress && (
+        <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 text-sm">
+          <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+            <h3 className="font-bold text-gray-800">Итог голосовой проверки всех профилей (Discord)</h3>
+            <span className="text-xs text-gray-500">
+              проверено {voiceAllSummary.ok.length + voiceAllSummary.failed.length}/{voiceAllSummary.total} за{" "}
+              {voiceAllSummary.elapsedSecs}с{voiceAllSummary.stopped ? " · прервано" : ""}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 mb-3 text-xs">
+            <span className="inline-flex items-center gap-1 rounded-full border border-green-200 bg-green-50 px-2.5 py-0.5 font-bold text-green-700">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-green-500" />
+              голос держат: {voiceAllSummary.ok.length}
+            </span>
+            {voiceAllSummary.failed.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 font-bold text-red-700">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-red-500" />
+                не прошли: {voiceAllSummary.failed.length}
+              </span>
+            )}
+          </div>
+          {voiceAllSummary.ok.length > 0 && (
+            <div className="mb-2">
+              <div className="text-xs font-semibold text-gray-600 mb-1">
+                Профили с рабочим UDP-транспортом Discord ({voiceAllSummary.ok.length}):
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {voiceAllSummary.ok.map((v) => (
+                  <span
+                    key={v.name}
+                    title={`TCP gateway OK; STUN ${v.stunRecv}/${v.stunSent}`}
+                    className="px-2 py-0.5 rounded-full border border-green-200 bg-green-50 text-green-700 text-xs font-semibold"
+                  >
+                    {v.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {voiceAllSummary.failed.length > 0 && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-gray-600 font-semibold">
+                Не прошли ({voiceAllSummary.failed.length}) — раскрыть список с причинами
+              </summary>
+              <div className="mt-1.5 space-y-0.5 max-h-40 overflow-y-auto">
+                {voiceAllSummary.failed.map((f) => (
+                  <div key={f.name} className="flex items-baseline gap-2">
+                    <span className="font-semibold text-gray-700">{f.name}</span>
+                    <span className="text-gray-500">{f.reason}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+          <p className="text-[11px] text-gray-400 mt-2">
+            Критерий: TCP до gateway.discord.gg ОК и получена хотя бы одна STUN-проба UDP.
+            SRTP/Opus-кодек этой пробой не проверяется.
+          </p>
         </div>
       )}
 
