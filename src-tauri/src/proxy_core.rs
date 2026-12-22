@@ -283,11 +283,20 @@ fn write_registry(v: &Value) -> Result<(), String> {
 }
 
 /// Реестр для фронта: приватный `url` подписки (токен) наружу не отдаётся.
+/// `can_refresh` — SSOT-признак кнопки «Обновить»: только подписка по ссылке
+/// с непустым URL (у `type:"uri"` сети нет — обновлять нечего).
 fn public_registry(mut reg: Value) -> Value {
     if let Some(arr) = reg["profiles"].as_array_mut() {
         for p in arr.iter_mut() {
-            if p.get("type").and_then(|v| v.as_str()) == Some("subscription") {
-                if let Some(obj) = p.as_object_mut() {
+            let is_sub = p.get("type").and_then(|v| v.as_str()) == Some("subscription");
+            let has_url = p
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|u| !u.trim().is_empty())
+                .unwrap_or(false);
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("can_refresh".into(), json!(is_sub && has_url));
+                if is_sub {
                     obj.remove("url");
                 }
             }
@@ -373,9 +382,12 @@ pub fn paid_names_canonicalize(app: &AppHandle) {
     let mut changed = false;
     if let Some(profiles) = reg["profiles"].as_array_mut() {
         for p in profiles.iter_mut() {
-            // Подписки (type: "subscription") сохраняют своё имя/тип — их
-            // переименование и удаление делает пользователь, не канон.
-            if p.get("type").and_then(|v| v.as_str()) == Some("subscription") {
+            // Подписки (type: "subscription") и URI-каналы (type: "uri")
+            // сохраняют своё имя/тип — их переименование делает пользователь.
+            if matches!(
+                p.get("type").and_then(|v| v.as_str()),
+                Some("subscription") | Some("uri")
+            ) {
                 continue;
             }
             // Платные — записи с файловым id (не «__…»). У старых миграций
@@ -564,29 +576,189 @@ pub fn validate_subscription_url(raw: &str) -> Result<url::Url, String> {
     Ok(u)
 }
 
-/// Скачать тело подписки: таймаут, лимит размера, честная ошибка статуса.
-/// Тело может быть зашифровано AES-128-GCM (HAPP `Encrypt-Tag` + `?key=keyNN`)
-/// — тогда расшифровываем; ключи и формат — `happ_crypt`.
-fn fetch_subscription(raw_url: &str) -> Result<String, String> {
-    let u = validate_subscription_url(raw_url)?;
+/// Текст ошибки скачивания подписки: URL из ошибки reqwest вырезается
+/// (`without_url`) — иначе токен подписки утекает в лог/отчёт (инцидент 22.12.26).
+fn fetch_error_text(masked: &str, e: reqwest::Error) -> String {
+    format!("не скачать подписку {}: {}", masked, e.without_url())
+}
+
+/// Транспорт скачивания подписки (22-ответ, B2): сначала напрямую, затем —
+/// только при транспортной ошибке/403/451 — через живой канал.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchTransport {
+    Direct,
+    /// Живой канал: id ячейки, локальный порт, socks5h (DPI) или http (mihomo).
+    Channel { id: String, port: u16, socks: bool },
+}
+
+impl FetchTransport {
+    fn label(&self) -> String {
+        match self {
+            FetchTransport::Direct => String::from("напрямую"),
+            FetchTransport::Channel { id, .. } => {
+                format!("через канал «{}»", crate::channels::instance_name(id))
+            }
+        }
+    }
+}
+
+/// Хост — локальный/приватный? Такой адрес не гоняем через сторонние каналы.
+fn host_is_local_or_private(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
+}
+
+/// Порядок каналов-фолбэков (детерминированный): платный → WG → PAWG → WARP →
+/// AWG → DPI → Psiphon.
+const FETCH_KIND_ORDER: [&str; 7] = [
+    crate::channels::PAID,
+    crate::channels::WG,
+    crate::channels::PAWG,
+    crate::channels::WARP,
+    crate::channels::AWG,
+    crate::channels::DPI,
+    crate::channels::PSIPHON,
+];
+
+/// Максимум фолбэк-каналов после Direct (иначе fetch висит минутами).
+const FETCH_MAX_CHANNELS: usize = 3;
+
+/// Чистое ядро выбора транспортов (тестируется без живого состояния).
+/// `live` — (id, kind, paid_profile, порт) живых mihomo-инстансов; `dpi_port` —
+/// живой bound-порт DPI-канала (None = DPI не поднят).
+fn candidates_core(
+    target: &url::Url,
+    live: &[(String, String, String, u16)],
+    dpi_port: Option<u16>,
+    exclude_profile_file: Option<&str>,
+) -> Vec<FetchTransport> {
+    let mut out = vec![FetchTransport::Direct];
+    let host = target.host_str().unwrap_or("");
+    // Локальный адрес или незашифрованный http (URL с токеном!) — только Direct.
+    if host_is_local_or_private(host) || target.scheme() != "https" {
+        return out;
+    }
+    for kind in FETCH_KIND_ORDER {
+        if out.len() > FETCH_MAX_CHANNELS {
+            break;
+        }
+        if kind == crate::channels::DPI {
+            if let Some(port) = dpi_port {
+                out.push(FetchTransport::Channel {
+                    id: String::from(crate::channels::DPI),
+                    port,
+                    socks: true,
+                });
+            }
+            continue;
+        }
+        for (id, k, paid_profile, port) in live {
+            if k != kind {
+                continue;
+            }
+            // Само-петля при refresh: ячейка, привязанная к обновляемому профилю,
+            // качает подписку через конфиг, который мы и перезаписываем.
+            if kind == crate::channels::PAID
+                && exclude_profile_file.is_some_and(|f| !f.is_empty() && paid_profile == f)
+            {
+                continue;
+            }
+            out.push(FetchTransport::Channel { id: id.clone(), port: *port, socks: false });
+        }
+    }
+    out.truncate(FETCH_MAX_CHANNELS + 1);
+    out
+}
+
+/// Транспорты скачивания подписки по текущему живому состоянию каналов.
+pub fn subscription_proxy_candidates(
+    target: &url::Url,
+    exclude_profile_file: Option<&str>,
+) -> Vec<FetchTransport> {
+    let st = crate::channels::load_state();
+    let live: Vec<(String, String, String, u16)> = live_instance_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let kind = crate::channels::instance_kind_in(&st, &id)?;
+            let paid = crate::channels::instance_config_in(&st, &id, "paid_profile");
+            let port = instance_port(&id)?;
+            Some((id, kind, paid, port))
+        })
+        .collect();
+    let dpi_port = {
+        let s = crate::dpi_channel::status_json();
+        if s["running"].as_bool().unwrap_or(false) {
+            s["bound_port"].as_u64().map(|p| p as u16)
+        } else {
+            None
+        }
+    };
+    candidates_core(target, &live, dpi_port, exclude_profile_file)
+}
+
+/// Почему попытку стоит повторить через другой транспорт.
+enum FetchFailure {
+    /// Транспортная ошибка (connect/timeout/TLS/DNS/reset) или 403/451.
+    Transport(String),
+    /// 401/404/5xx, лимит размера, расшифровка — по каналам гонять бессмысленно.
+    Fatal(String),
+}
+
+/// Одна попытка скачивания через конкретный транспорт.
+fn fetch_subscription_once(
+    raw_url: &str,
+    u: &url::Url,
+    transport: &FetchTransport,
+) -> Result<String, FetchFailure> {
     let masked = mask_subscription_url(raw_url);
-    let client = reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .user_agent("HAPP/2.14.0")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent("HAPP/2.14.0");
+    builder = match transport {
+        FetchTransport::Direct => builder.no_proxy(),
+        FetchTransport::Channel { port, socks, .. } => {
+            let proxy_url = if *socks {
+                format!("socks5h://127.0.0.1:{}", port)
+            } else {
+                format!("http://127.0.0.1:{}", port)
+            };
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| FetchFailure::Transport(format!("прокси {}: {}", proxy_url, e)))?;
+            builder.proxy(proxy)
+        }
+    };
+    let client = builder
         .build()
-        .map_err(|e| format!("не создать HTTP-клиент: {}", e))?;
+        .map_err(|e| FetchFailure::Fatal(format!("не создать HTTP-клиент: {}", e)))?;
     let key_param: Option<String> = u
         .query_pairs()
         .find(|(k, _)| k == "key")
         .map(|(_, v)| v.into_owned());
     let resp = client
-        .get(u)
+        .get(u.clone())
         .send()
-        .map_err(|e| format!("не скачать подписку {}: {}", masked, e))?;
+        .map_err(|e| FetchFailure::Transport(fetch_error_text(&masked, e)))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("подписка {} ответила HTTP {}", masked, status.as_u16()));
+        let text = format!("подписка {} ответила HTTP {}", masked, status.as_u16());
+        // 403/451 — типичный гео-блок панели: пробуем через канал.
+        return Err(if matches!(status.as_u16(), 403 | 451) {
+            FetchFailure::Transport(text)
+        } else {
+            FetchFailure::Fatal(text)
+        });
     }
     // Заголовок читаем до потребления тела (Encrypt-Tag: base64 GCM-тега).
     let encrypt_tag: Option<String> = resp
@@ -598,34 +770,65 @@ fn fetch_subscription(raw_url: &str) -> Result<String, String> {
         .map(String::from);
     if let Some(len) = resp.content_length() {
         if len > SUBSCRIPTION_MAX_BYTES {
-            return Err(format!(
+            return Err(FetchFailure::Fatal(format!(
                 "ответ подписки {} слишком большой ({} байт, лимит {})",
                 masked, len, SUBSCRIPTION_MAX_BYTES
-            ));
+            )));
         }
     }
     use std::io::Read;
     let mut buf = Vec::new();
     resp.take(SUBSCRIPTION_MAX_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("не прочитать ответ подписки {}: {}", masked, e))?;
+        .map_err(|e| FetchFailure::Transport(format!("не прочитать ответ подписки {}: {}", masked, e)))?;
     if buf.len() as u64 > SUBSCRIPTION_MAX_BYTES {
-        return Err(format!(
+        return Err(FetchFailure::Fatal(format!(
             "ответ подписки {} превысил лимит {}",
             masked, SUBSCRIPTION_MAX_BYTES
-        ));
+        )));
     }
     let body =
-        String::from_utf8(buf).map_err(|_| format!("ответ подписки {} не в UTF-8", masked))?;
+        String::from_utf8(buf).map_err(|_| FetchFailure::Fatal(format!("ответ подписки {} не в UTF-8", masked)))?;
     match (encrypt_tag, key_param) {
         (Some(tag), Some(key_id)) => crate::happ_crypt::decrypt_body(&key_id, &tag, &body)
-            .map_err(|e| format!("не расшифровать зашифрованное тело подписки {}: {}", masked, e)),
-        (Some(_), None) => Err(format!(
+            .map_err(|e| FetchFailure::Fatal(format!("не расшифровать зашифрованное тело подписки {}: {}", masked, e))),
+        (Some(_), None) => Err(FetchFailure::Fatal(format!(
             "тело подписки {} зашифровано (заголовок Encrypt-Tag), но в ссылке нет параметра key=…",
             masked
-        )),
+        ))),
         (None, _) => Ok(body),
     }
+}
+
+/// Скачать тело подписки: Direct первым, затем живые каналы (только при
+/// транспортной ошибке/403/451). Тело может быть зашифровано AES-128-GCM
+/// (HAPP `Encrypt-Tag` + `?key=keyNN`) — тогда расшифровываем.
+fn fetch_subscription(raw_url: &str, exclude_profile_file: Option<&str>) -> Result<String, String> {
+    let u = validate_subscription_url(raw_url)?;
+    let masked = mask_subscription_url(raw_url);
+    let candidates = subscription_proxy_candidates(&u, exclude_profile_file);
+    let mut last = String::from("нет доступных транспортов");
+    for transport in &candidates {
+        match fetch_subscription_once(raw_url, &u, transport) {
+            Ok(body) => {
+                if *transport != FetchTransport::Direct {
+                    log::info!("Подписка {} скачана {}", masked, transport.label());
+                }
+                return Ok(body);
+            }
+            Err(FetchFailure::Fatal(e)) => return Err(e),
+            Err(FetchFailure::Transport(e)) => {
+                log::info!(
+                    "Подписка {}: {} не удалось ({}), пробую следующий транспорт",
+                    masked,
+                    transport.label(),
+                    e
+                );
+                last = e;
+            }
+        }
+    }
+    Err(format!("не скачать подписку {}: {}", masked, last))
 }
 
 /// Валидация профиля реальным ядром `mihomo -t -f <tmp>` до записи в реестр.
@@ -716,23 +919,56 @@ fn subscription_unique_file() -> String {
 }
 
 /// Скачать и разобрать подписку в YAML (с валидацией mihomo -t).
-fn build_subscription_profile(raw_url: &str) -> Result<(crate::subscription::ProfileBuild, String), String> {
-    let body = fetch_subscription(raw_url)?;
+/// `exclude_profile_file` — профиль, который сейчас обновляем (защита от
+/// само-петли: ячейка на нём не должна качать подписку через себя).
+fn build_subscription_profile(
+    raw_url: &str,
+    exclude_profile_file: Option<&str>,
+) -> Result<(crate::subscription::ProfileBuild, String), String> {
+    let body = fetch_subscription(raw_url, exclude_profile_file)?;
     let decoded = crate::subscription::decode_body(&body)?;
     let build = crate::subscription::build_profile(&decoded)?;
     mihomo_validate_profile(&build.yaml)?;
     Ok((build, mask_subscription_url(raw_url)))
 }
 
+/// Схемы одиночных/списковых proxy-URI: такой вход уже содержит тело
+/// (сеть не нужна) — 22-ответ, B1.
+const URI_SCHEMES: [&str; 7] = [
+    "vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://",
+];
+
+/// Вход — одиночный proxy-URI или список URI (первая непустая строка)?
+/// `happ://crypt…` уже расшифрован нормализацией до этой проверки.
+fn looks_like_uri_input(input: &str) -> Option<&'static str> {
+    let first = input.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let lower = first.to_ascii_lowercase();
+    URI_SCHEMES.iter().copied().find(|s| lower.starts_with(s))
+}
+
 /// Добавить канал по ссылке подписки (HAPP / URI-список / YAML mihomo).
 /// Вход нормализуется (`happ_crypt`): `happ://crypt…` расшифровывается,
 /// `happ://add/…` разворачивается, ссылка без схемы дополняется `https://`.
-/// В реестр пишется расшифрованный https-URL — refresh работает без диплинка;
-/// в логи/`source` по-прежнему только маскированный вид.
+/// Одиночный proxy-URI/список URI принимается БЕЗ сети (`type:"uri"`, без
+/// фейкового `url`). Для https-подписки в реестр пишется расшифрованный URL —
+/// refresh работает без диплинка; в логи/`source` только маскированный вид.
 pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, String> {
     let trimmed = crate::happ_crypt::normalize_subscription_input(raw_url)?;
-    validate_subscription_url(&trimmed)?;
-    let (build, masked) = build_subscription_profile(&trimmed)?;
+    let uri_scheme = looks_like_uri_input(&trimmed);
+    let (build, source, entry_type, stored_url) = match uri_scheme {
+        Some(scheme) => {
+            let decoded = crate::subscription::decode_body(&trimmed)?;
+            let build = crate::subscription::build_profile(&decoded)?;
+            mihomo_validate_profile(&build.yaml)?;
+            // В source — только схема: URI несёт uuid/пароль.
+            (build, format!("{}…", scheme), "uri", None)
+        }
+        None => {
+            validate_subscription_url(&trimmed)?;
+            let (build, masked) = build_subscription_profile(&trimmed, None)?;
+            (build, masked, "subscription", Some(trimmed.clone()))
+        }
+    };
     let mut reg = read_registry();
     let display_name = subscription_display_name(&reg);
     let file = subscription_unique_file();
@@ -740,10 +976,10 @@ pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, St
     let ts = now_unix();
     let added = chrono_now_str();
     if let Some(arr) = reg["profiles"].as_array_mut() {
-        arr.push(json!({
+        let mut entry = json!({
             "name": display_name,
             "file": file,
-            "type": "subscription",
+            "type": entry_type,
             "added": added,
             "added_ts": ts,
             "updated": added,
@@ -751,9 +987,12 @@ pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, St
             "size": build.yaml.len(),
             "nodes": build.nodes,
             "warnings": build.warnings,
-            "source": masked,
-            "url": trimmed,
-        }));
+            "source": source,
+        });
+        if let Some(url) = stored_url {
+            entry["url"] = json!(url);
+        }
+        arr.push(entry);
     }
     let was_empty = reg["active"].as_str().unwrap_or("").is_empty();
     if was_empty {
@@ -763,9 +1002,13 @@ pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, St
     emit_log(
         app,
         format!(
-            "Канал «{}» добавлен по ссылке {} (узлов: {}{}).",
+            "Канал «{}» добавлен {} (узлов: {}{}).",
             display_name,
-            masked,
+            if entry_type == "uri" {
+                format!("из URI-ссылки {}", source)
+            } else {
+                format!("по ссылке {}", source)
+            },
             build.nodes,
             if build.warnings.is_empty() {
                 String::new()
@@ -790,6 +1033,12 @@ pub fn paid_subscription_refresh(file_id: &str, app: &AppHandle) -> Result<Value
             .as_array()
             .and_then(|arr| arr.iter().find(|p| p["file"].as_str() == Some(file_id)))
             .ok_or_else(|| format!("Канал «{}» не найден в списке", file_id))?;
+        if entry["type"].as_str() == Some("uri") {
+            return Err(format!(
+                "Канал «{}» добавлен из URI-ссылки — обновлять нечего (сети у него нет)",
+                file_id
+            ));
+        }
         if entry["type"].as_str() != Some("subscription") {
             return Err(format!("Канал «{}» не является подпиской по ссылке", file_id));
         }
@@ -805,7 +1054,7 @@ pub fn paid_subscription_refresh(file_id: &str, app: &AppHandle) -> Result<Value
     // Записанные ранее URL — https, но нормализация идемпотентна и подстрахует
     // записи, сохранённые до появления happ://-поддержки.
     let url = crate::happ_crypt::normalize_subscription_input(&url)?;
-    let (build, masked) = build_subscription_profile(&url)?;
+    let (build, masked) = build_subscription_profile(&url, Some(file_id))?;
     write_profile_atomic(file_id, &build.yaml)?;
     let ts = now_unix();
     let updated = chrono_now_str();
@@ -1047,7 +1296,17 @@ pub fn reconcile_builtin_channels(app: &AppHandle) {
                             .unwrap_or(0),
                         "size": 0,
                     }));
-                    emit_log(app, format!("Канал «{}» добавлен в селектор (стабильность не подтверждена — §9).", name));
+                    // C (22-ответ): без WARP-учётки WG-канал в селекторе не
+                    // включится (PMASQUE) — не обещаем «добавлен», а честно
+                    // называем недостающее.
+                    if id == WG_CHANNEL_ID && !has_warp {
+                        emit_log(app, format!(
+                            "WG-креды сохранены; для включения канала «{}» не хватает WARP-учётки (PMASQUE).",
+                            name
+                        ));
+                    } else {
+                        emit_log(app, format!("Канал «{}» добавлен в селектор (стабильность не подтверждена — §9).", name));
+                    }
                 }
             } else if present {
                 if active == id { removed_active = true; }
@@ -1156,7 +1415,19 @@ pub fn ensure_proxy_files(app: &AppHandle) -> Result<(), String> {
     // Миграция WG-кредов + перегенерация reserve_profile.yaml из текущего шаблона.
     crate::reserve::migrate_existing_creds(app);
     if crate::reserve::has_wg_creds() {
-        crate::reserve::generate_reserve_config()?;
+        if let Err(e) = crate::reserve::generate_reserve_config() {
+            // Некритично для старта (баг 22.12.26): без WARP-учётки PMASQUE
+            // конфиг не генерится честной ошибкой, но init_app обязан идти
+            // дальше — иначе усыновление живого winws2 не происходит и DPI
+            // навсегда блокируется «обнаружен другой winws2.exe».
+            emit_log(
+                app,
+                format!(
+                    "[WG] резервный конфиг не сгенерирован (канал честно не готов): {}",
+                    e
+                ),
+            );
+        }
     }
     // WARP (Этап B): регенерация warp_profile.yaml из ТЕКУЩЕГО шаблона + учётки —
     // обновления шаблона доезжают до юзера без его действий. Без учётки файла
@@ -1200,24 +1471,39 @@ pub fn status() -> serde_json::Value {
         },
         Err(_) => (String::from("off"), false, PROXY_PORT),
     };
-    let instances: Vec<Value> = match CHANNEL.lock() {
+    // Снимок реестра под локом — и сразу отпускаем: port_alive (TCP-connect
+    // с таймаутом) и чтение channels.json обязаны идти ВНЕ CHANNEL-лока
+    // (22-ответ), иначе статус N ячеек держит глобальный лок N×timeout.
+    let rows: Vec<(String, String, u16, u16, bool)> = match CHANNEL.lock() {
         Ok(g) => g
             .instances
             .iter()
             .map(|(id, i)| {
-                json!({
-                    "id": id,
-                    "kind": crate::channels::instance_kind(id).unwrap_or_default(),
-                    "name": crate::channels::instance_name(id),
-                    "mode": i.mode,
-                    "port": i.port,
-                    "api_port": i.api_port,
-                    "running": i.proc.is_alive() && port_alive(i.port),
-                })
+                (
+                    id.clone(),
+                    i.mode.clone(),
+                    i.port,
+                    i.api_port,
+                    i.proc.is_alive(),
+                )
             })
             .collect(),
         Err(_) => Vec::new(),
     };
+    let instances: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, mode, port, api_port, alive)| {
+            json!({
+                "id": id,
+                "kind": crate::channels::instance_kind(&id).unwrap_or_default(),
+                "name": crate::channels::instance_name(&id),
+                "mode": mode,
+                "port": port,
+                "api_port": api_port,
+                "running": alive && port_alive(port),
+            })
+        })
+        .collect();
     let port_alive = port_alive(port);
     // Человеческое имя канала из реестра юзера (id файла / «__wg__» → имя,
     // заданное юзером); «off» и незнакомый id — честная пустота.
@@ -1603,6 +1889,10 @@ pub fn shutdown_for_exit() {
     crate::reserve::stop_all_guards();
     crate::warp_ops::stop_all_guards();
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
+    // Проберы стабильности гасим и дописываем историю на диск (Этап 4).
+    crate::stability::stop_all_probers();
+    crate::stability::save_now();
+    crate::node_stability::save_now();
     guard_owner_clear();
     let mut stopped_psiphon = false;
     if let Ok(mut g) = CHANNEL.lock() {
@@ -1621,23 +1911,60 @@ pub fn shutdown_for_exit() {
     save_live_state_from_table();
 }
 
-/// Порты в тексте конфига: токены «:7897»/«: 7897» (mixed-port, listener,
-/// external-controller, адреса) меняются, только когда канал живёт не на
-/// боевом порту. Генераторы конфигов остаются с константами — SSOT портов
-/// здесь, в точке старта инстанса.
+/// Порты в тексте конфига: меняются ТОЛЬКО top-level `mixed-port` и
+/// `external-controller` (22-ответ). Слепая замена «:7897» переписывала и
+/// `proxies[].port: 7897` — порт ноды-сервера, ломая маршрут канала.
+/// Строковая правка по ключам верхнего уровня (без YAML-ре-сериализации):
+/// комментарии/якоря/порядок ключей юзерского конфига сохраняются байт-в-байт.
 fn patch_instance_ports(text: &str, port: u16, api_port: u16) -> String {
-    let mut t = text.to_string();
-    if port != PROXY_PORT {
-        t = t
-            .replace(&format!(":{}", PROXY_PORT), &format!(":{}", port))
-            .replace(&format!(": {}", PROXY_PORT), &format!(": {}", port));
+    if port == PROXY_PORT && api_port == API_PORT {
+        return text.to_string();
     }
-    if api_port != API_PORT {
-        t = t
-            .replace(&format!(":{}", API_PORT), &format!(":{}", api_port))
-            .replace(&format!(": {}", API_PORT), &format!(": {}", api_port));
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut seen_mixed = false;
+    let mut seen_api = false;
+    for line in text.split_inclusive('\n') {
+        let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+        let body = line.trim_end_matches(['\r', '\n']);
+        let top_level = !body.starts_with(' ') && !body.starts_with('\t');
+        let key = body.split(':').next().unwrap_or("").trim();
+        if top_level && key == "mixed-port" {
+            seen_mixed = true;
+            if port != PROXY_PORT {
+                out.push_str(&format!("mixed-port: {}{}", port, eol));
+                continue;
+            }
+        }
+        if top_level && key == "external-controller" {
+            seen_api = true;
+            if api_port != API_PORT {
+                let host = body
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim())
+                    .and_then(|addr| addr.rsplit_once(':'))
+                    .map(|(h, _)| h.trim())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or("127.0.0.1");
+                out.push_str(&format!("external-controller: {}:{}{}", host, api_port, eol));
+                continue;
+            }
+        }
+        out.push_str(line);
     }
-    t
+    // Ключа нет в конфиге — добавляем в начало (top-level), иначе инстанс
+    // молча сядет на боевой порт и упадёт на bind-конфликте.
+    let mut prefix = String::new();
+    if port != PROXY_PORT && !seen_mixed {
+        prefix.push_str(&format!("mixed-port: {}\n", port));
+    }
+    if api_port != API_PORT && !seen_api {
+        prefix.push_str(&format!("external-controller: 127.0.0.1:{}\n", api_port));
+    }
+    if prefix.is_empty() {
+        out
+    } else {
+        prefix + &out
+    }
 }
 
 /// Каталог инстанса: изолированный cache.db и копии провайдеров (mihomo ищет
@@ -2160,6 +2487,10 @@ pub fn adopt_live_instances(app: &AppHandle) {
                     }
                 }
             }
+            // Платный канал: гарда нет — поднимаем пробер стабильности заново.
+            crate::channels::PAID => {
+                crate::stability::start_prober(app, id);
+            }
             _ => {}
         }
     }
@@ -2218,270 +2549,6 @@ fn mode_for_adopted(id: &str, live: Option<&crate::proc_own::LiveInstance>) -> S
     }
 }
 
-/// Переключение канала. mode — id из реестра юзера: «off», «__wg__»
-/// (запасной WireGuard) или имя файла yaml-канала. Единственная бизнес-точка;
-/// команды фронта её вызывают. Гейты ДО убийства Koala: нечего включать —
-/// честная ошибка без побочных эффектов (Koala продолжает держать канал).
-pub fn channel_set(app: &AppHandle, mode: &str) -> Result<String, String> {
-    match mode {
-        "off" => {
-            let was = stop_channel(Some(app));
-            // Вердикт перехвата пересчитать сразу: при живом канале TUN-хвост
-            // мог быть валидным до чистки (баг патчера до 19.11.26).
-            HIJACK_TS.store(0, Ordering::Relaxed);
-            emit_log(app, "Канал выключен.".into());
-            // Артефакт маршрутизации (Этап A): канала нет → channel-доменам
-            // снова можно дизсинк (если dpi-режим = winws). Пустой exclude =
-            // «ничего не исключать».
-            if let Err(e) = crate::channel_endpoints::write_channel_exclude(&[]) {
-                emit_log(app, format!("[ROUTING] channel-exclude не очищен: {}", e));
-            }
-            if was {
-                Ok("Канал выключен.".into())
-            } else {
-                Ok("Канал и так был выключен.".into())
-            }
-        }
-        "__wg__" => {
-            if !crate::reserve::has_wg_creds() {
-                return Err(String::from(
-                    "Нет WireGuard-кредов — импортируй WG .conf на вкладке «Канал»",
-                ));
-            }
-            // PMASQUE (28.11): WG ходит поверх прямого WARP MASQUE — гейт ДО
-            // убийства Koala/mihomo, иначе при отсутствии учётки остаёмся без
-            // канала вообще (требование «гейты до убийства» из AGENTS.md §8).
-            if !crate::warp::has_warp_account() {
-                return Err(String::from(
-                    "Нет WARP-учётки для PMASQUE — зарегистрируй WARP-канал (1 клик) на вкладке «Канал»",
-                ));
-            }
-            GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            crate::reserve::generate_reserve_config()?;
-            let config_path = validate_reserve_config()?;
-            start_mihomo(app, crate::channels::WG, &config_path, PROXY_PORT, API_PORT)?;
-            // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
-            // групп + домены нод живого канала (фейк ClientHello winws ломает
-            // прокси-туннель изнутри — находка спеца 19.11.26).
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            crate::reserve::start_guard(app.clone());
-            emit_log(app, "PMASQUE-канал: гард здоровья запущен (204×3 → рестарт).".into());
-            set_primary(crate::channels::WG, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from(WG_CHANNEL_NAME));
-            Ok(format!("Канал «{}» включён.", name))
-        }
-        "__warp__" => {
-            if !crate::warp::has_warp_account() {
-                return Err(String::from(
-                    "Нет WARP-учётки — зарегистрируйся (1 клик) или импортируй wgcf .conf на вкладке «Канал»",
-                ));
-            }
-            // Оба гарда гасятся на любом переключении; живая ветка поднимает свой.
-            GUARD_ON.store(false, Ordering::SeqCst);
-            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            crate::warp::generate_warp_config()?;
-            let config_path = crate::warp::validate_warp_config()?;
-            start_mihomo(app, crate::channels::WARP, &config_path, PROXY_PORT, API_PORT)?;
-            // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
-            // групп + домены нод живого канала (фейк ClientHello winws ломает
-            // туннель изнутри — находка спеца 19.11.26).
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            // reserve-гард (204-проба) сюда НЕ ставим: на селективном конфиге
-            // generate_204 уходит DIRECT и всегда «зелёный» при мёртвом туннеле —
-            // ложь. WARP-гард (ревью спеца п.3/п.5): trace через 7897 (правило
-            // www.cloudflare.com→WARP гоняет пробу через туннель), warp=on/loc;
-            // три неудачи подряд → перезапуск канала (залипание WG, mihomo #1856).
-            { guard_owner_set(crate::channels::WARP); crate::warp_ops::start_guard(app.clone()); }
-            emit_log(app, "WARP-канал: health-check туннеля запущен (trace через 7897).".into());
-            set_primary(crate::channels::WARP, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from("WARP (Cloudflare)"));
-            Ok(format!("Канал «{}» включён.", name))
-        }
-        "__awg__" => {
-            if !crate::awg::has_account() {
-                return Err(String::from(
-                    "Нет AWG-учётки — нажми «Зарегистрировать» в карточке канала",
-                ));
-            }
-            GUARD_ON.store(false, Ordering::SeqCst);
-            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            crate::awg_config::generate_awg_config()?;
-            let config_path = crate::awg_config::validate_awg_config()?;
-            start_mihomo(app, crate::channels::AWG, &config_path, PROXY_PORT, API_PORT)?;
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            // Гард общий с WARP (warp_ops::guard_loop): для AWG trace идёт через
-            // группу AWG WARP — это тот же WARP (warp=on), только amnezia-junk
-            // сверху; три неудачи → рестарт канала (залипание WG, mihomo #1856).
-            { guard_owner_set(crate::channels::AWG); crate::warp_ops::start_guard(app.clone()); }
-            emit_log(app, "AWG-канал: health-check туннеля запущен (trace через 7897).".into());
-            set_primary(crate::channels::AWG, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from("WARP AWG (YouTube)"));
-            Ok(format!("Канал «{}» включён.", name))
-        }
-        "__pawg__" => {
-            if !crate::awg::has_account() || crate::reserve::load_creds().is_none() {
-                return Err(String::from(
-                    "Proton-over-AWG требует AWG-учётку и WG-креды Proton (Запасной канал)",
-                ));
-            }
-            GUARD_ON.store(false, Ordering::SeqCst);
-            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            crate::awg_config::generate_pawg_config()?;
-            let config_path = crate::awg_config::validate_pawg_config()?;
-            start_mihomo(app, crate::channels::PAWG, &config_path, PROXY_PORT, API_PORT)?;
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            // trace идёт через PROTON (loc=NL, warp=off) — гард по критерию
-            // loc != RU (WARP-метка на чужом выходе не светится).
-            { guard_owner_set(crate::channels::PAWG); crate::warp_ops::start_guard(app.clone()); }
-            emit_log(app, "Proton-over-AWG: health-check запущен (trace через 7897).".into());
-            set_primary(crate::channels::PAWG, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from("AWG Proton WARP (гео)"));
-            Ok(format!("Канал «{}» включён.", name))
-        }
-        "__psiphon__" => {
-            if !crate::warp::has_warp_account() {
-                return Err(String::from(
-                    "Psiphon-канал ходит через WARP masque — сначала зарегистрируй WARP-канал (1 клик)",
-                ));
-            }
-            GUARD_ON.store(false, Ordering::SeqCst);
-            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            crate::psiphon::generate_psiphon_config()?;
-            let config_path = crate::psiphon::validate_psiphon_config()?;
-            start_mihomo(app, crate::channels::PSIPHON, &config_path, PROXY_PORT, API_PORT)?;
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            // Sidecar ПОСЛЕ mihomo: aether стучится в listener 7901 этого же ядра.
-            // Не поднялся за 40с → гасим всё и честная ошибка (полуканала не оставляем).
-            if let Err(e) = crate::psiphon::start_sidecar(app) {
-                kill_mihomo_any();
-                return Err(e);
-            }
-            { guard_owner_set(crate::channels::PSIPHON); crate::warp_ops::start_guard(app.clone()); }
-            emit_log(app, "Psiphon-канал: health-check запущен (trace → loc != RU).".into());
-            set_primary(crate::channels::PSIPHON, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| String::from("Psiphon (резерв)"));
-            Ok(format!("Канал «{}» включён.", name))
-        }
-        "__dpi__" => {
-            // Гейт ДО убийства живого канала: без профиля не ломаем рабочий
-            // proxy-канал (AGENTS.md §8: гейты до убийства Koala/mihomo).
-            let profile = crate::dpi_channel::selected_profile()?;
-            GUARD_ON.store(false, Ordering::SeqCst);
-            crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
-            // DPI-канал — не proxy: mihomo/сайдкары гасим, порт 7897 выключен.
-            let was = stop_channel(Some(app));
-            kill_koala(app);
-            kill_mihomo_any();
-            // PAC в DPI-канале — всё DIRECT: channel-доменам незачем исключаться.
-            if let Err(e) = crate::channel_endpoints::write_channel_exclude(&[]) {
-                emit_log(app, format!("[DPI] channel-exclude не очищен: {}", e));
-            }
-            // Listener, direct source pool и scoped winws принадлежат одному runtime.
-            crate::dpi_channel::start(app)?;
-            set_primary(crate::channels::DPI, mode);
-            mark_active_channel(mode);
-            emit_log(app, format!(
-                "[DPI] Канал «{}» включён (профиль «{}»). {}",
-                crate::dpi_channel::DPI_CHANNEL_NAME,
-                profile,
-                crate::dpi_channel::DPI_STATUS_NOTE,
-            ));
-            let _ = was;
-            Ok(format!("Канал «{}» включён (профиль «{}»).", crate::dpi_channel::DPI_CHANNEL_NAME, profile))
-        }
-        _ => {
-            // Любой другой mode — id yaml-канала из реестра юзера.
-            let config_path = generate_paid_config(mode)?;
-            GUARD_ON.store(false, Ordering::SeqCst);
-            kill_koala(app);
-            kill_mihomo_any();
-            let removed = cleanup_stale_fakeip();
-            if !removed.is_empty() {
-                emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-                flush_dns();
-            }
-            start_mihomo(app, crate::channels::PAID, &config_path, PROXY_PORT, API_PORT)?;
-            // Артефакт маршрутизации (Этап A): channel-exclude = channel-домены
-            // групп + домены нод живого канала (фейк ClientHello winws ломает
-            // прокси-туннель изнутри — находка спеца 19.11.26).
-            if let Ok(text) = std::fs::read_to_string(&config_path) {
-                apply_channel_exclude(app, &text);
-            } else {
-                emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-            }
-            set_primary(crate::channels::PAID, mode);
-            mark_active_channel(mode);
-            let name = entry_name_by_file(&read_registry(), mode)
-                .unwrap_or_else(|| mode.to_string());
-            Ok(format!("Канал «{}» включён.", name))
-        }
-    }
-}
 
 /// Защита адресов прокси-нод: свежий конфиг плюс конфиги всех остальных
 /// живых инстансов. Доменных групп здесь нет: исключение защищает транспорт
@@ -2672,6 +2739,8 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
 /// гард. Чужие инстансы живы. DPI: единый owner listener/sessions/pool/winws.
 /// После выключения channel-exclude собираю по ОСТАВШИМСЯ инстансам.
 pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
+    // Пробер стабильности не должен крутиться на выключенной ячейке.
+    crate::stability::stop_prober(id);
     if id == crate::channels::DPI {
         crate::dpi_channel::stop(app)?;
         if let Ok(mut g) = CHANNEL.lock() {
@@ -2699,6 +2768,18 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     if id == crate::channels::PSIPHON {
         crate::psiphon::stop_sidecar();
     }
+    // Перехват ячейки не должен пережить её live-процесс (22-ответ): relay
+    // без SOCKS-цели копит мёртвые соединения. Drain — ВНЕ CHANNEL-лока
+    // (join до 250мс+): глобальный лок реестра держать нельзя. Ошибка drain'а
+    // честная, но не отменяет уже выполненное выключение канала.
+    let mut drain_error: Option<String> = None;
+    if let Err(e) = crate::app_capture::stop_channel(id) {
+        emit_log(
+            app,
+            format!("[ROUTING] перехват «{}» не остановлен полностью: {}", id, e),
+        );
+        drain_error = Some(e);
+    }
     // Гард канала не должен крутиться впустую: wg-гард привязан к своей
     // wg-ячейке, warp-гарды — к своим ячейкам (мульти-инстанс: гасим по kind).
     let kind = crate::channels::instance_kind(id).unwrap_or_default();
@@ -2716,11 +2797,15 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     if let Err(e) = refresh_channel_exclude() {
         emit_log(app, format!("[ROUTING] channel-exclude после выключения «{}» не пересобран: {}", id, e));
     }
-    Ok(if killed {
+    let mut message = if killed {
         format!("Канал «{}» выключен.", id)
     } else {
         format!("Канал «{}» и так был выключен.", id)
-    })
+    };
+    if let Some(e) = drain_error {
+        message.push_str(&format!(" Перехват остановлен не полностью: {}", e));
+    }
+    Ok(message)
 }
 
 /// Включение/выключение канала по ID (этап 2): мульти-инстанс.
@@ -2837,6 +2922,8 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         crate::dpi_channel::start(app)?;
         set_primary(crate::channels::DPI, &mode);
         mark_active_channel(&active_token);
+        // Стабильность DPI (Этап 4): пробер TCP через SOCKS5-listener ячейки.
+        crate::stability::start_prober(app, id);
         emit_log(app, format!("[DPI] Канал «{}» включён (профиль «{}»). {}", crate::dpi_channel::DPI_CHANNEL_NAME, profile, crate::dpi_channel::DPI_STATUS_NOTE));
         return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
     }
@@ -2930,6 +3017,10 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
             crate::warp_ops::start_guard_for(app.clone(), id);
             emit_log(app, "health-check туннеля запущен.".into());
         }
+        // Платный канал гарда не имеет — собственный лёгкий пробер (Этап 4).
+        crate::channels::PAID => {
+            crate::stability::start_prober(app, id);
+        }
         _ => {}
     }
     set_primary(id, &mode);
@@ -2946,12 +3037,20 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
     log.extend(stop_koala_watchdog());
 
-    let our_pid = CHANNEL
+    // Свои mihomo — ВСЕ живые инстансы (мульти-ячейки), а не только первый:
+    // иначе «починка» убивала бы вторую/третью ячейку юзера как «чужую».
+    let our_pids: std::collections::HashSet<u32> = CHANNEL
         .lock()
-        .ok()
-        .and_then(|g| g.instances.values().find_map(|i| Some(i.proc.pid())));
+        .map(|g| {
+            g.instances
+                .values()
+                .filter(|i| i.proc.is_alive())
+                .map(|i| i.proc.pid())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut killed = Vec::new();
-    if our_pid.is_none() {
+    if our_pids.is_empty() {
         // Наш канал выключен: имя mihomo.exe в системе может носить только чужой.
         let _ = Command::new("taskkill")
             .args(["/F", "/IM", MIHOMO_EXE])
@@ -2963,23 +3062,27 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
             .output();
         killed.push(String::from("mihomo.exe и Koala Clash (по имени)"));
     } else {
-        // Канал включён: чужие mihomo гасим по PID (wmic), наш не задеваем.
-        if let Ok(o) = Command::new("wmic")
-            .args(["process", "where", "name='mihomo.exe'", "get", "ProcessId"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>() {
-                    if Some(pid) != our_pid {
-                        let _ = Command::new("taskkill")
-                            .args(["/F", "/PID", &pid.to_string()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .output();
-                        killed.push(format!("mihomo PID {}", pid));
-                    }
-                }
+        // Канал(ы) включены: чужие mihomo гасим по PID через sysinfo
+        // (wmic удалён в новых Windows и медленный), свои ячейки не задеваем.
+        let mut sys = sysinfo::System::new_all();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+        for process in sys.processes().values() {
+            if !process
+                .name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(MIHOMO_EXE)
+            {
+                continue;
             }
+            let pid = process.pid().as_u32();
+            if our_pids.contains(&pid) {
+                continue;
+            }
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            killed.push(format!("mihomo PID {}", pid));
         }
     }
     if !killed.is_empty() {
@@ -3025,16 +3128,40 @@ mod instance_ports_tests {
         assert_eq!(patch_instance_ports(CFG, PROXY_PORT, API_PORT), CFG);
     }
 
-    /// Небоевой канал: mixed-port и external-controller переписываются,
-    /// голый `port: 7897` узла — тоже через «: 7897» (ожидаемо: порт юникон).
-    /// Главное — ни одного боевого токена не остаётся.
+    /// Небоевой канал: mixed-port и external-controller переписываются, а
+    /// `proxies[].port: 7897` (порт ноды-сервера!) остаётся нетронутым —
+    /// слепая замена «:7897» ломала маршрут канала (22-ответ).
     #[test]
     fn custom_ports_rewritten() {
         let out = patch_instance_ports(CFG, 7898, 9098);
         assert!(out.contains("mixed-port: 7898"), "out: {}", out);
         assert!(out.contains("127.0.0.1:9098"), "out: {}", out);
-        assert!(!out.contains(":7897"), "боевой порт не должен остаться: {}", out);
+        assert!(
+            out.contains("port: 7897"),
+            "порт ноды-сервера обязан остаться: {}",
+            out
+        );
+        assert!(!out.contains("mixed-port: 7897"), "боевой mixed-port не должен остаться: {}", out);
         assert!(!out.contains(":9097"), "боевой API не должен остаться: {}", out);
+    }
+
+    /// Ключей нет в конфиге — добавляются в начало, чтобы инстанс не сел на
+    /// боевой порт (bind-конфликт с живым каналом).
+    #[test]
+    fn missing_port_keys_are_inserted() {
+        let out = patch_instance_ports("proxies:\n  - name: x\n    port: 7897\n", 7898, 9098);
+        assert!(out.starts_with("mixed-port: 7898\n"), "out: {}", out);
+        assert!(out.contains("external-controller: 127.0.0.1:9098"), "out: {}", out);
+        assert!(out.contains("port: 7897"), "порт ноды не тронут: {}", out);
+    }
+
+    /// CRLF-конфиг: заменённые строки сохраняют \r\n (mihomo читает оба, но
+    /// байтовая стабильность важна для диффов и сравнения mtime/размера).
+    #[test]
+    fn crlf_line_endings_preserved() {
+        let cfg = "mixed-port: 7897\r\nexternal-controller: 127.0.0.1:9097\r\n";
+        let out = patch_instance_ports(cfg, 7898, 9098);
+        assert_eq!(out, "mixed-port: 7898\r\nexternal-controller: 127.0.0.1:9098\r\n");
     }
 
     /// Частичная замена: только proxy не боевой, API боевой — API не трогаем.
@@ -3299,5 +3426,113 @@ mod patcher_tests {
     fn broken_or_non_mapping_is_honest_error() {
         assert!(patch_paid_yaml_tree("{битый").is_err());
         assert!(patch_paid_yaml_tree("- просто список\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod subscription_fetch_tests {
+    use super::{candidates_core, fetch_error_text, looks_like_uri_input, FetchTransport};
+
+    /// Ошибка скачивания не должна содержать URL с токеном (инцидент 22.12.26:
+    /// reqwest::Error печатал полный URL подписки в лог/отчёт).
+    #[test]
+    fn fetch_error_never_leaks_url_token() {
+        let url = "http://127.0.0.1:1/secret-token?key=key01";
+        let err = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_millis(800))
+            .build()
+            .expect("клиент")
+            .get(url)
+            .send()
+            .expect_err("порт 1 обязан отказать");
+        let text = fetch_error_text("http://127.0.0.1:1/…", err);
+        assert!(!text.contains("secret-token"), "утечка пути: {}", text);
+        assert!(!text.contains("key01"), "утечка ключа: {}", text);
+    }
+
+    fn live(id: &str, kind: &str, paid: &str, port: u16) -> (String, String, String, u16) {
+        (id.to_string(), kind.to_string(), paid.to_string(), port)
+    }
+
+    /// B1: одиночный proxy-URI распознаётся как вход без сети и разбирается
+    /// в профиль локально (никакого fetch).
+    #[test]
+    fn validate_or_route_single_vless_uri_skips_network() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls#node";
+        assert_eq!(looks_like_uri_input(uri), Some("vless://"));
+        let decoded = crate::subscription::decode_body(uri).expect("URI-тело");
+        let build = crate::subscription::build_profile(&decoded).expect("профиль");
+        assert_eq!(build.nodes, 1);
+        // Список URI тоже распознаётся по первой непустой строке.
+        let list = format!("\n{}\nss://YWVzOnBhc3M@example.org:8388#n2", uri);
+        assert_eq!(looks_like_uri_input(&list), Some("vless://"));
+        // https-ссылка — не URI-вход (нужна сеть).
+        assert_eq!(looks_like_uri_input("https://sub.example.com/x"), None);
+    }
+
+    /// B2: локальный/приватный адрес и незашифрованный http — только Direct
+    /// (URL с токеном не отправляем через сторонние каналы).
+    #[test]
+    fn candidates_skip_proxy_for_loopback_and_plain_http() {
+        let live = vec![live("paid-1", "paid", "", 7897)];
+        for raw in [
+            "https://127.0.0.1/sub",
+            "https://localhost/sub",
+            "https://192.168.1.5/sub",
+            "https://[::1]/sub",
+            "http://sub.example.com/x",
+        ] {
+            let u = url::Url::parse(raw).unwrap();
+            assert_eq!(
+                candidates_core(&u, &live, Some(7903), None),
+                vec![FetchTransport::Direct],
+                "{}",
+                raw
+            );
+        }
+    }
+
+    /// B2: ячейка paid, привязанная к обновляемому профилю, не используется
+    /// как транспорт (само-петля), остальные живые каналы — используются.
+    #[test]
+    fn candidates_exclude_cells_bound_to_refreshed_profile() {
+        let u = url::Url::parse("https://sub.example.com/x").unwrap();
+        let live = vec![
+            live("paid-1", "paid", "subscription.yaml", 7897),
+            live("paid-2", "paid", "other.yaml", 7898),
+        ];
+        let c = candidates_core(&u, &live, None, Some("subscription.yaml"));
+        assert!(c.contains(&FetchTransport::Channel {
+            id: String::from("paid-2"),
+            port: 7898,
+            socks: false
+        }));
+        assert!(!c.iter().any(|t| matches!(t, FetchTransport::Channel { id, .. } if id == "paid-1")));
+    }
+
+    /// B2: Direct всегда первый, DPI — socks5h, число фолбэков ограничено.
+    #[test]
+    fn candidates_direct_first_dpi_socks_and_capped() {
+        let u = url::Url::parse("https://sub.example.com/x").unwrap();
+        let live = vec![
+            live("paid-1", "paid", "", 7897),
+            live("paid-2", "paid", "", 7898),
+            live("wg-1", "wg", "", 7899),
+            live("awg-1", "awg", "", 7900),
+        ];
+        let c = candidates_core(&u, &live, Some(7903), None);
+        assert_eq!(c.first(), Some(&FetchTransport::Direct));
+        assert!(c.len() <= super::FETCH_MAX_CHANNELS + 1, "len={}", c.len());
+        // Порядок типов детерминирован: paid раньше wg.
+        let pos = |pred: &dyn Fn(&FetchTransport) -> bool| c.iter().position(|t| pred(t));
+        let paid = pos(&|t| matches!(t, FetchTransport::Channel { id, .. } if id.starts_with("paid")));
+        let wg = pos(&|t| matches!(t, FetchTransport::Channel { id, .. } if id.starts_with("wg")));
+        assert!(paid.is_some() && wg.is_some() && paid < wg);
+        // DPI-транспорт (если попал в лимит) обязан быть socks5h.
+        if let Some(FetchTransport::Channel { socks, .. }) =
+            c.iter().find(|t| matches!(t, FetchTransport::Channel { id, .. } if id == "dpi"))
+        {
+            assert!(*socks);
+        }
     }
 }

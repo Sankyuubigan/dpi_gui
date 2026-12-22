@@ -122,6 +122,40 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static TCP_LEASES: AtomicUsize = AtomicUsize::new(0);
 static UDP_LEASES: AtomicUsize = AtomicUsize::new(0);
 
+/// Тест-стенд голосовых проб (Этап 3, 02-ответ спеца): отдельный пул
+/// `38400..=38415` (16 TCP + 16 UDP), чтобы пробы профиля не пересекались с
+/// живым DPI-пулом `38100..=38355`. Пока `TEST_POOL_ACTIVE`, capture-фильтр
+/// исключает и этот диапазон (иначе app_capture перехватил бы пробы).
+pub const TEST_POOL_START: u16 = 38400;
+pub const TEST_POOL_END: u16 = 38415;
+
+static TEST_POOL: LazyLock<Mutex<Option<SourcePortPool>>> = LazyLock::new(|| Mutex::new(None));
+static TEST_POOL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Какой пул обслуживает lease/соединение. Возврат порта после Drop обязан
+/// идти в СВОЙ пул: иначе тест-порт «повиснет» занятым до рестарта.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PoolKind {
+    Live,
+    Test,
+}
+
+impl PoolKind {
+    fn slot(self) -> &'static Mutex<Option<SourcePortPool>> {
+        match self {
+            PoolKind::Live => &POOL,
+            PoolKind::Test => &TEST_POOL,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PoolKind::Live => "DPI",
+            PoolKind::Test => "тест-стенда",
+        }
+    }
+}
+
 pub fn active_leases() -> (usize, usize) {
     (TCP_LEASES.load(Ordering::SeqCst), UDP_LEASES.load(Ordering::SeqCst))
 }
@@ -291,10 +325,18 @@ fn bound_socket(port: u16, kind: Type, protocol: Protocol) -> Result<Socket, Str
         }
     }
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
-        .map_err(|e| format!(
-            "исходящий {}-порт DPI {} уже занят; безопасный запуск невозможен: {}",
-            protocol_name(protocol), port, e
-        ))?;
+        .map_err(|e| {
+            // Структурированный маркер вместо разбора русской подстроки
+            // (P2, 02-ответ спеца): вызывающий код отличает «адрес занят»
+            // по константе, а не по тексту сообщения.
+            let in_use = e.raw_os_error() == Some(WSAEADDRINUSE)
+                || e.kind() == io::ErrorKind::AddrInUse;
+            format!(
+                "{}{}-порт DPI {} уже занят; безопасный запуск невозможен: {}",
+                if in_use { ADDR_IN_USE_MARK } else { "" },
+                protocol_name(protocol), port, e
+            )
+        })?;
     let actual = socket.local_addr()
         .map_err(|e| format!("DPI {}:{} local_addr: {}", protocol_name(protocol), port, e))?
         .as_socket().ok_or_else(|| format!("DPI {}:{} адрес не IPv4", protocol_name(protocol), port))?;
@@ -308,9 +350,17 @@ fn protocol_name(protocol: Protocol) -> &'static str {
     if protocol == Protocol::TCP { "TCP" } else { "UDP" }
 }
 
-fn with_pool<T>(f: impl FnOnce(&mut SourcePortPool) -> Result<T, String>) -> Result<T, String> {
-    let mut guard = POOL.lock().map_err(|_| "пул DPI-портов повреждён".to_string())?;
-    let pool = guard.as_mut().ok_or_else(|| "пул DPI-портов не подготовлен".to_string())?;
+fn with_pool_kind<T>(
+    kind: PoolKind,
+    f: impl FnOnce(&mut SourcePortPool) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = kind
+        .slot()
+        .lock()
+        .map_err(|_| format!("пул {}-портов повреждён", kind.label()))?;
+    let pool = guard
+        .as_mut()
+        .ok_or_else(|| format!("пул {}-портов не подготовлен", kind.label()))?;
     f(pool)
 }
 
@@ -324,6 +374,55 @@ pub fn ensure_source_port_pool() -> Result<(), String> {
         *guard = Some(SourcePortPool::reserve(bounds.0, bounds.1)?);
     }
     Ok(())
+}
+
+/// Диапазон тест-стенда. В тестах можно сдвинуть env-переменной, чтобы
+/// параллельные прогоны/живой GUI не конфликтовали на 38400.
+fn test_pool_bounds() -> (u16, u16) {
+    #[cfg(test)]
+    {
+        if let Ok(v) = std::env::var("DPI_GUI_TEST_STAND_PORT_START") {
+            let start = v
+                .parse::<u16>()
+                .expect("DPI_GUI_TEST_STAND_PORT_START: нужен номер порта");
+            assert!(start >= 1024, "тест-стенд не должен быть системным");
+            let end = start
+                .checked_add(TEST_POOL_END - TEST_POOL_START)
+                .filter(|end| *end < 49152)
+                .expect("тест-стенд должен заканчиваться ниже ephemeral range");
+            return (start, end);
+        }
+    }
+    (TEST_POOL_START, TEST_POOL_END)
+}
+
+/// Подготовить пул тест-стенда (идемпотентно). Занятый диапазон — честная
+/// ошибка, без подмены production-пулом.
+pub fn ensure_test_pool() -> Result<(), String> {
+    let mut guard = TEST_POOL
+        .lock()
+        .map_err(|_| "пул тест-стенда повреждён".to_string())?;
+    if guard.is_none() {
+        let (start, end) = test_pool_bounds();
+        *guard = Some(SourcePortPool::reserve(start, end)?);
+    }
+    TEST_POOL_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Активен ли тест-стенд (capture-фильтр обязан исключать его порты).
+pub fn test_pool_active() -> bool {
+    TEST_POOL_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Освободить пул тест-стенда. Живые lease закроют свои сокеты при Drop;
+/// возврат порта в уже снятый пул — no-op.
+pub fn release_test_pool() {
+    TEST_POOL_ACTIVE.store(false, Ordering::SeqCst);
+    match TEST_POOL.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(_) => log::warn!("[DPI] тест-пул: mutex повреждён при освобождении"),
+    }
 }
 
 pub fn source_port_pool_is_active() -> bool {
@@ -406,6 +505,22 @@ pub fn windivert_raw_filter() -> String {
     let (s, e) = (SRC_PORT_START, SRC_PORT_END);
     #[cfg(test)]
     let (s, e) = test_source_port_bounds();
+    raw_filter_for(s, e)
+}
+
+/// Фильтр winws тест-стенда: тот же контур, но только порты 38400..=38415.
+pub fn test_pool_filter() -> String {
+    let (s, e) = test_pool_bounds();
+    raw_filter_for(s, e)
+}
+
+/// Capture не должен перехватывать пробы тест-стенда (пока он активен).
+pub(crate) fn capture_test_pool_exclusion() -> String {
+    let (s, e) = test_pool_bounds();
+    crate::packet_filter::capture_source_port_exclusion_predicate(s, e).render()
+}
+
+fn raw_filter_for(s: u16, e: u16) -> String {
     let outbound = format!(
         "(outbound and ((tcp.SrcPort >= {s} and tcp.SrcPort <= {e}) or (udp.SrcPort >= {s} and udp.SrcPort <= {e})))"
     );
@@ -428,12 +543,13 @@ struct TcpPortLease {
     stream: Option<TcpStream>,
     source_port: u16,
     generation: u64,
+    pool: PoolKind,
 }
 
 impl TcpPortLease {
-    fn new(socket: Socket, source_port: u16, generation: u64) -> Self {
+    fn new(pool: PoolKind, socket: Socket, source_port: u16, generation: u64) -> Self {
         TCP_LEASES.fetch_add(1, Ordering::SeqCst);
-        Self { socket: Some(socket), stream: None, source_port, generation }
+        Self { socket: Some(socket), stream: None, source_port, generation, pool }
     }
 }
 
@@ -442,12 +558,18 @@ impl Drop for TcpPortLease {
         self.stream.take();
         self.socket.take();
         TCP_LEASES.fetch_sub(1, Ordering::SeqCst);
-        replace_reservation(self.source_port, self.generation, Type::STREAM, Protocol::TCP);
+        replace_reservation(self.pool, self.source_port, self.generation, Type::STREAM, Protocol::TCP);
     }
 }
 
 pub struct DpiTcpStream {
     lease: Arc<TcpPortLease>,
+}
+
+impl std::fmt::Debug for DpiTcpStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DpiTcpStream")
+    }
 }
 
 impl Deref for DpiTcpStream {
@@ -481,6 +603,10 @@ impl Write for DpiTcpStream {
 /// (local_ip:port → target) ещё живёт в TIME_WAIT после прошлого соединения.
 pub(crate) const WSAEADDRINUSE: i32 = 10048;
 
+/// Маркер структурированной ошибки «адрес уже занят» в строке `bound_socket`.
+/// Проверять его, а не русский текст (P2, 02-ответ спеца).
+pub(crate) const ADDR_IN_USE_MARK: &str = "[addr-in-use] ";
+
 pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
     connect_tcp_cancellable(target, &AtomicBool::new(false))
 }
@@ -489,6 +615,19 @@ pub fn connect_tcp(target: SocketAddr) -> Result<DpiTcpStream, String> {
 /// шагом ≤200 мс. При отмене сокет закрывается ДО drop(lease) — тот же порядок,
 /// что и при 10048: иначе резерв порта не вернётся.
 pub fn connect_tcp_cancellable(
+    target: SocketAddr,
+    cancel: &AtomicBool,
+) -> Result<DpiTcpStream, String> {
+    connect_tcp_in(PoolKind::Live, target, cancel)
+}
+
+/// TCP через тест-пул (38400..=38415) — только для тест-стенда голосовых проб.
+pub fn connect_tcp_test(target: SocketAddr) -> Result<DpiTcpStream, String> {
+    connect_tcp_in(PoolKind::Test, target, &AtomicBool::new(false))
+}
+
+fn connect_tcp_in(
+    pool_kind: PoolKind,
     target: SocketAddr,
     cancel: &AtomicBool,
 ) -> Result<DpiTcpStream, String> {
@@ -518,11 +657,11 @@ pub fn connect_tcp_cancellable(
                 last_addr_in_use.map(|e| format!(", последний 10048: {}", e)).unwrap_or_default(),
             ));
         };
-        let mut lease = with_pool(|pool| {
+        let mut lease = with_pool_kind(pool_kind, |pool| {
             let (source_port, generation, socket) = pool.take_tcp_after(&excluded)?;
             // Регистрация lease происходит под pool mutex: release-счётчик
             // не может проскочить между take() и созданием guard.
-            Ok(TcpPortLease::new(socket, source_port, generation))
+            Ok(TcpPortLease::new(pool_kind, socket, source_port, generation))
         })
         .map_err(|e| {
             last_addr_in_use
@@ -571,12 +710,13 @@ struct UdpPortLease {
     socket: Option<UdpSocket>,
     source_port: u16,
     generation: u64,
+    pool: PoolKind,
 }
 
 impl UdpPortLease {
-    fn new(socket: UdpSocket, source_port: u16, generation: u64) -> Self {
+    fn new(pool: PoolKind, socket: UdpSocket, source_port: u16, generation: u64) -> Self {
         UDP_LEASES.fetch_add(1, Ordering::SeqCst);
-        Self { socket: Some(socket), source_port, generation }
+        Self { socket: Some(socket), source_port, generation, pool }
     }
 }
 
@@ -586,7 +726,7 @@ impl Drop for UdpPortLease {
         // exclusive bind резерва. Иначе bind того же порта вернёт WSAEADDRINUSE.
         drop(self.socket.take());
         UDP_LEASES.fetch_sub(1, Ordering::SeqCst);
-        replace_reservation(self.source_port, self.generation, Type::DGRAM, Protocol::UDP);
+        replace_reservation(self.pool, self.source_port, self.generation, Type::DGRAM, Protocol::UDP);
     }
 }
 
@@ -629,11 +769,20 @@ fn disable_udp_connection_reset(socket: &UdpSocket) -> io::Result<()> {
 }
 
 pub fn bind_udp() -> Result<DpiUdpSocket, String> {
-    let lease = with_pool(|pool| {
+    bind_udp_in(PoolKind::Live)
+}
+
+/// UDP через тест-пул (38400..=38415) — только для тест-стенда голосовых проб.
+pub fn bind_udp_test() -> Result<DpiUdpSocket, String> {
+    bind_udp_in(PoolKind::Test)
+}
+
+fn bind_udp_in(pool_kind: PoolKind) -> Result<DpiUdpSocket, String> {
+    let lease = with_pool_kind(pool_kind, |pool| {
         let (source_port, generation, socket) = pool.take_udp()?;
         // Guard и активный счётчик создаются ДО возможной ошибки SIO/timeout,
         // ещё под pool mutex, чтобы release не проскочил перед владельцем.
-        Ok(UdpPortLease::new(socket.into(), source_port, generation))
+        Ok(UdpPortLease::new(pool_kind, socket.into(), source_port, generation))
     })?;
     let socket = lease.socket.as_ref().expect("UDP lease создан с сокетом");
     #[cfg(windows)]
@@ -649,9 +798,10 @@ pub fn bind_udp() -> Result<DpiUdpSocket, String> {
     Ok(DpiUdpSocket { lease: Arc::new(lease) })
 }
 
-fn replace_reservation(port: u16, generation: u64, kind: Type, protocol: Protocol) {
+fn replace_reservation(pool_kind: PoolKind, port: u16, generation: u64, kind: Type, protocol: Protocol) {
     // Не создаём объект в новом пуле и не возвращаем порт после Off/restart.
-    let current_matches = POOL.lock().ok().map(|guard| {
+    let slot_mutex = pool_kind.slot();
+    let current_matches = slot_mutex.lock().ok().map(|guard| {
         guard.as_ref().is_some_and(|pool| pool.generation == generation)
     }).unwrap_or(false);
     if !current_matches { return; }
@@ -665,12 +815,12 @@ fn replace_reservation(port: u16, generation: u64, kind: Type, protocol: Protoco
             // Раньше пустой слот снова был первым кандидатом — 10048 повторялся
             // на каждом CONNECT (живой инцидент 14.12, порт 38100).
             if protocol == Protocol::TCP
-                && e.contains("уже занят")
+                && e.contains(ADDR_IN_USE_MARK)
             {
                 log::debug!("[DPI] {}-порт {} в TIME_WAIT, временно недоступен: {}", protocol_name(protocol), port, e);
                 // 11-ответ п.3: 65-секундный cooldown и ленивый rebind позже,
                 // чтобы слот не терялся безвозвратно после ухода TIME_WAIT.
-                if let Ok(mut guard) = POOL.lock() {
+                if let Ok(mut guard) = slot_mutex.lock() {
                     if let Some(pool) = guard.as_mut().filter(|p| p.generation == generation) {
                         pool.ports.entry(port).or_default()
                             .tcp_cooldown_until = Some(Instant::now() + TCP_TIME_WAIT_COOLDOWN);
@@ -682,7 +832,7 @@ fn replace_reservation(port: u16, generation: u64, kind: Type, protocol: Protoco
             return;
         }
     };
-    match POOL.lock() {
+    match slot_mutex.lock() {
         Ok(mut guard) => {
             if let Some(pool) = guard.as_mut().filter(|p| p.generation == generation) {
                 let slot = pool.ports.entry(port).or_default();

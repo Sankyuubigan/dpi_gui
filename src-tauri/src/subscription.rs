@@ -112,6 +112,17 @@ pub fn parse_uri_list(text: &str) -> (Vec<Node>, Vec<String>) {
         }
         match parse_uri(line) {
             Ok(mut node) => {
+                // Неизвестный транспорт (xhttp/httpupgrade/…) render_profile
+                // молча отрисует как TCP — честно предупреждаем (22-ответ, B1).
+                if !node.network.is_empty()
+                    && !matches!(node.network.as_str(), "tcp" | "ws" | "grpc")
+                {
+                    warnings.push(format!(
+                        "строка {}: сеть «{}» не поддерживается — узел пойдёт как TCP",
+                        idx + 1,
+                        node.network
+                    ));
+                }
                 node.name = unique_name(&node.name, &mut used);
                 nodes.push(node);
             }
@@ -197,7 +208,7 @@ pub fn render_profile(nodes: &[Node]) -> Result<String, String> {
     let mut top_members: Vec<Value> = Vec::new();
     for (code, members) in &countries {
         let label = labels.get(code).cloned().unwrap_or_else(|| code.clone());
-        groups.push(group_value(&label, "select", &members.iter().map(String::as_str).collect::<Vec<_>>()));
+        groups.push(fallback_group_value(&label, &members.iter().map(String::as_str).collect::<Vec<_>>()));
         top_members.push(Value::String(label));
     }
     if !other.is_empty() || countries.is_empty() {
@@ -207,7 +218,7 @@ pub fn render_profile(nodes: &[Node]) -> Result<String, String> {
         } else {
             other.iter().map(String::as_str).collect()
         };
-        groups.push(group_value(OTHER_COUNTRY, "select", &members));
+        groups.push(fallback_group_value(OTHER_COUNTRY, &members));
         top_members.push(Value::String(OTHER_COUNTRY.to_string()));
     }
 
@@ -263,6 +274,20 @@ fn group_value(name: &str, kind: &str, members: &[&str]) -> Value {
     let mut m = Mapping::new();
     m.insert(s("name"), s(name));
     m.insert(s("type"), s(kind));
+    m.insert(s("proxies"), seq(members));
+    Value::Mapping(m)
+}
+
+/// Группа-страна: `fallback` (13-ответ §6). UI обещал автопереключение внутри
+/// страны, а `select` его не делал — юзер вручную сидел на мёртвой ноде.
+/// `fallback` держит первую живую по url-test (интервал 180с), ручной выбор
+/// конкретной ноды — отдельная настройка позже.
+fn fallback_group_value(name: &str, members: &[&str]) -> Value {
+    let mut m = Mapping::new();
+    m.insert(s("name"), s(name));
+    m.insert(s("type"), s("fallback"));
+    m.insert(s("url"), s(AUTO_TEST_URL));
+    m.insert(s("interval"), Value::from(180u64));
     m.insert(s("proxies"), seq(members));
     Value::Mapping(m)
 }
@@ -609,11 +634,15 @@ fn parse_vmess(rest: &str) -> Result<Node, String> {
     let decoded = b64_text(main.trim()).ok_or("vmess: payload не base64")?;
     let v: serde_json::Value = serde_json::from_str(&decoded)
         .map_err(|e| format!("vmess: JSON не разобран: {}", e))?;
+    // null/number/bool в vmess-JSON не должны становиться строками "null"
+    // (22-ответ, B1: `sni: "null"` ломал TLS-опции узла).
     let get_str = |k: &str| -> String {
         match v.get(k) {
             Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::Bool(b)) => b.to_string(),
+            Some(serde_json::Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
-            None => String::new(),
         }
     };
     let server = get_str("add");
@@ -856,5 +885,53 @@ fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
             return cand;
         }
         n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vmess_uri(payload: serde_json::Value) -> String {
+        let raw = serde_json::to_string(&payload).expect("json");
+        format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    }
+
+    /// B1: null/number/bool в vmess-JSON не превращаются в строку "null"
+    /// (иначе `sni: "null"` ломал TLS-опции узла).
+    #[test]
+    fn vmess_null_fields_do_not_become_literal_null() {
+        let uri = vmess_uri(serde_json::json!({
+            "v": "2", "ps": "n", "add": "example.com", "port": 443,
+            "id": "11111111-2222-3333-4444-555555555555",
+            "net": "ws", "tls": "tls", "sni": null, "path": "/ws", "host": null,
+            "aid": 0, "scy": null
+        }));
+        let node = parse_uri(&uri).expect("vmess");
+        assert_eq!(node.sni, "example.com", "пустой sni + tls → сервер, не \"null\"");
+        assert_eq!(node.ws_host, "");
+        assert_eq!(node.cipher, "");
+        assert_eq!(node.alter_id, 0);
+        assert_eq!(node.port, 443);
+    }
+
+    /// B1: неизвестный транспорт (xhttp) — честное предупреждение, а не
+    /// молчаливый TCP.
+    #[test]
+    fn unknown_network_is_reported_as_warning() {
+        let uri = vmess_uri(serde_json::json!({
+            "add": "example.com", "port": 443,
+            "id": "11111111-2222-3333-4444-555555555555", "net": "xhttp"
+        }));
+        let (nodes, warnings) = parse_uri_list(&uri);
+        assert_eq!(nodes.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.contains("xhttp")),
+            "warnings={:?}",
+            warnings
+        );
     }
 }

@@ -199,7 +199,12 @@ fn write_profile(path: PathBuf, text: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("не создать {}: {}", parent.display(), e))?;
     }
-    std::fs::write(&path, text).map_err(|e| format!("не записать {}: {}", path.display(), e))?;
+    // Атомарная замена (P2, 02-ответ спеца): оборванная запись оставляла
+    // полу-конфиг, и следующий старт mihomo падал на битом YAML.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
+    crate::atomic_file::replace(&tmp, &path)?;
     Ok(path)
 }
 

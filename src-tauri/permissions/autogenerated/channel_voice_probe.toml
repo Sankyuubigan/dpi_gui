@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-voice-probe"
+description = "Enables the channel_voice_probe command without any pre-configured scope."
+commands.allow = ["channel_voice_probe"]
+
+[[permission]]
+identifier = "deny-channel-voice-probe"
+description = "Denies the channel_voice_probe command without any pre-configured scope."
+commands.deny = ["channel_voice_probe"]

@@ -580,6 +580,8 @@ pub fn restore_on_startup(app: &tauri::AppHandle) {
             );
         } else {
             record_dpi_livewinws(&profile);
+            // Стабильность DPI (Этап 4): усыновлённый канал тоже наблюдаем.
+            crate::stability::start_prober(app, crate::channels::DPI);
             log::info!("[DPI] включённый канал восстановлен при старте (профиль «{}»)", profile);
         }
         return;

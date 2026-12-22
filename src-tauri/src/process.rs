@@ -120,12 +120,14 @@ pub fn runtime_winws() -> Result<PathBuf, String> {
 
 /// Режим резолва аргументов winws. `Hostlist` — обычный обход по доменным
 /// спискам; `AllTraffic` — старый global DPI без доменов; `AppPorts` — только
-/// исходящие порты прямого per-app релея с сохранением `--wf-filter-lan`.
+/// исходящие порты прямого per-app релея с сохранением `--wf-filter-lan`;
+/// `TestStand` — параллельный стенд голосовых проб (только тест-пул 38400+).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
     Hostlist,
     AllTraffic,
     AppPorts,
+    TestStand,
 }
 
 /// Режим последнего успешно запущенного нами winws. Capability DPI не
@@ -223,6 +225,65 @@ pub fn winws_scope() -> WinwsScope {
         2 => WinwsScope::AllTraffic,
         3 => WinwsScope::BoundedDirectPorts,
         _ => WinwsScope::Off,
+    }
+}
+
+/// Тестовые хуки состояния владельца (этап 3.2): юнит-тест предгейта D1
+/// выставляет scope/pid и обязан вернуть их назад — иначе соседние тесты
+/// увидят «чужой» scoped winws.
+#[cfg(test)]
+pub fn set_winws_scope_for_test(scope: WinwsScope) {
+    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub fn winws_child_pid_for_test() -> u32 {
+    WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Почему глобальный winws сейчас не может принадлежать тесту профилей /
+/// диагностике (22-ответ D1). Код в сообщении — чтобы фронт надёжно узнал
+/// отказ по префиксу, а не по формулировке.
+pub const DPI_CHANNEL_ACTIVE: &str = "DPI_CHANNEL_ACTIVE";
+pub const APP_CAPTURE_ACTIVE: &str = "APP_CAPTURE_ACTIVE";
+
+/// Единый ССОТ-предикат «глобальный winws занят»: тест/диагностика обязаны
+/// отказаться ДО запуска, иначе `spawn_winws` ронял бы каждый профиль, а
+/// финальный `stop_winws()` снёс бы живой DPI-канал юзера (мины проблемы D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalWinwsBlocker {
+    /// Scoped winws принадлежит DPI-каналу (или канал включён/владеет транспортом).
+    DpiChannelActive,
+    /// Живой перехват программ: остановка выгрузит WinDivert под релеем.
+    AppCaptureActive,
+}
+
+pub fn global_winws_blocker() -> Option<GlobalWinwsBlocker> {
+    if winws_scope() == WinwsScope::BoundedDirectPorts
+        || crate::dpi_channel::owns_transport()
+        || crate::channels::enabled(crate::channels::DPI)
+    {
+        return Some(GlobalWinwsBlocker::DpiChannelActive);
+    }
+    if crate::app_capture::active_states()
+        .iter()
+        .any(|(_, st)| st.running.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Some(GlobalWinwsBlocker::AppCaptureActive);
+    }
+    None
+}
+
+pub fn global_winws_blocker_message(blocker: GlobalWinwsBlocker) -> String {
+    match blocker {
+        GlobalWinwsBlocker::DpiChannelActive => format!(
+            "{}: DPI-канал владеет scoped winws. Выключите его на время теста.",
+            DPI_CHANNEL_ACTIVE
+        ),
+        GlobalWinwsBlocker::AppCaptureActive => format!(
+            "{}: перехват программ активен — тест выгрузит WinDivert и остановит релей. Выключите перехват на время теста.",
+            APP_CAPTURE_ACTIVE
+        ),
     }
 }
 
@@ -334,20 +395,27 @@ fn resolve_args_engine(
     // proxy_core::apply_channel_exclude при переключении канала/режимов.
     let channel_exclude_arg = format!("--hostlist-exclude={}/defaults/channel-exclude.txt", lists_dir);
 
-    if mode == ResolveMode::AppPorts {
+    let scoped_like = matches!(mode, ResolveMode::AppPorts | ResolveMode::TestStand);
+    if scoped_like {
+        // Тест-стенд слушает ТОЛЬКО свой пул: взаимоисключающий фильтр с
+        // живым scoped winws (38100..=38355), иначе WinDivert-хендлы мешают.
+        let raw_filter = match mode {
+            ResolveMode::TestStand => crate::dpi_direct::test_pool_filter(),
+            _ => crate::dpi_direct::windivert_raw_filter(),
+        };
         match ctx.engine {
             WinwsEngine::Zapret1 => {
-                final_args.push(format!("--wf-raw={}", crate::dpi_direct::windivert_raw_filter()));
+                final_args.push(format!("--wf-raw={}", raw_filter));
                 final_args.push("--wf-l3=ipv4".into());
             }
             WinwsEngine::Zapret2 => {
                 // У winws2 нет --wf-l3; сужение sniff-области — --wf-raw-part.
-                final_args.push(format!("--wf-raw-part={}", crate::dpi_direct::windivert_raw_filter()));
+                final_args.push(format!("--wf-raw-part={}", raw_filter));
             }
         }
     }
     for arg in parsed_args {
-        let is_scoped_wf = mode == ResolveMode::AppPorts
+        let is_scoped_wf = scoped_like
             && (arg.starts_with("--wf-tcp=")
                 || arg.starts_with("--wf-udp=")
                 || arg.starts_with("--wf-raw=")
@@ -361,7 +429,7 @@ fn resolve_args_engine(
         let is_hostlist_stripped = match mode {
             ResolveMode::Hostlist => false,
             ResolveMode::AllTraffic => arg.starts_with("--hostlist"),
-            ResolveMode::AppPorts => match ctx.engine {
+            ResolveMode::AppPorts | ResolveMode::TestStand => match ctx.engine {
                 WinwsEngine::Zapret1 => arg.starts_with("--hostlist"),
                 // zapret2: файловые хостлисты НЕ режем (21.12.26, живой прогон):
                 // в zapret2 хостлисты — часть стратегии (секции + --import=h).
@@ -498,6 +566,13 @@ fn spawn_winws(
         // Пул нужен до остановки прежнего владельца: ошибка после spawn
         // оставила бы неучтённый процесс и открытый WinDivert.
         crate::dpi_direct::ensure_source_port_pool()?;
+        // Самоисцеление (баг 22.12.26): если прошлый init_app оборвался ДО
+        // усыновления, живой runtime-winws остался неучтённым и выглядел
+        // «другим». Пробуем усыновить свой runtime-процесс на месте — чужой
+        // winws из другой папки adoption не возьмёт (сверка точного пути).
+        if owned_winws().0 == 0 && is_winws_running() {
+            let _ = adopt_live_winws(app);
+        }
         if winws_scope() == WinwsScope::BoundedDirectPorts {
             stop_winws_for_apps_locked()?;
         }
@@ -695,8 +770,15 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
     let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
     let lua_dir = lua_dir_for(engine);
+    // Game filter — пользовательская опция (дефолт OFF), а не форс scoped-режима:
+    // при true {GAME_FILTER} = 1024-65535 и голосовые порты 50101-65535 попадали
+    // в грубую секцию GameFilter UDP (10-12 фейков autottl=2/any-protocol) вместо
+    // чистой Discord Voice (02-ответ спеца, P0).
+    let game_filter = config::read_config().ok()
+        .and_then(|c| c.get("game_filter").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
     let (final_args, _) = resolve_args_core_mode_for_engine(
-        profile["args"].as_str().unwrap_or(""), true, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AppPorts,
+        profile["args"].as_str().unwrap_or(""), game_filter, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AppPorts,
     )?;
     spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name)
 }
@@ -719,10 +801,278 @@ pub fn start_winws_custom_quiet_for_engine(
     spawn_winws(&app, final_args, true, WinwsScope::Hostlist, engine, "")
 }
 
+// ================= Параллельный тест-стенд голосовых проб (Этап 3) =================
+//
+// Стенд — ВТОРОЙ winws, живущий одновременно с рабочим DPI-каналом. Живёт
+// только на тест-пуле `38400..=38415` (см. dpi_direct::TEST_POOL_*), поэтому
+// его `--wf-raw(-part)` не пересекается с живым scoped-фильтром
+// (38100..=38355). Стенд НИКОГДА не пишет в глобальные WINWS_* и не зовёт
+// `stop_winws*`: живой обход юзера не трогаем (правило владельца).
+//
+// Параллельный запуск на WinDivert 2.2 требует живого smoke-подтверждения
+// (02-ответ спеца §3.1). До него — безопасный отказ, а не «попробуем»:
+// юзер явно включает `test_stand_parallel: true` в config.json только после
+// успешного smoke.
+
+static TEST_STAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TEST_STAND_CT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEST_STAND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parallel_stand_confirmed() -> bool {
+    crate::config::read_config()
+        .ok()
+        .and_then(|c| c.get("test_stand_parallel").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Жив ли наш тест-стенд (по (pid, creation_time), без опоры на имя exe).
+pub fn test_stand_running() -> bool {
+    let pid = TEST_STAND_PID.load(std::sync::atomic::Ordering::SeqCst);
+    let ct = TEST_STAND_CT.load(std::sync::atomic::Ordering::SeqCst);
+    pid != 0 && crate::proc_own::proc_alive(pid, ct)
+}
+
+/// Владелец стенда как (pid, creation_time).
+pub fn test_stand_owned() -> (u32, u64) {
+    (
+        TEST_STAND_PID.load(std::sync::atomic::Ordering::SeqCst),
+        TEST_STAND_CT.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Погасить ТОЛЬКО тест-стенд и вернуть тест-пул. Живой канал не трогается.
+pub fn stop_test_stand() -> Result<String, String> {
+    let _guard = TEST_STAND_LOCK
+        .lock()
+        .map_err(|_| "состояние тест-стенда повреждено".to_string())?;
+    let pid = TEST_STAND_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let ct = TEST_STAND_CT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pid != 0 {
+        crate::proc_own::terminate_by_pid(pid, ct);
+        // Дать процессу уйти и отпустить WinDivert-хендл тест-пула.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    crate::dpi_direct::release_test_pool();
+    Ok(format!("тест-стенд остановлен (PID {})", pid))
+}
+
+/// Запустить тест-стенд для профиля. Возвращает PID.
+/// Гейты (в порядке честности):
+/// 1. прочие тестовые/диагностические winws (Hostlist-владелец) — отказ;
+/// 2. живой DPI-канал + `test_stand_parallel != true` — отказ с инструкцией;
+/// 3. тест-пул 38400..=38415 занят — честная ошибка из ensure_test_pool.
+pub fn start_test_stand(
+    app: &AppHandle,
+    profile_name: &str,
+    game_filter: bool,
+) -> Result<String, String> {
+    start_test_stand_inner(Some(app), profile_name, game_filter, parallel_stand_confirmed())
+}
+
+/// Headless-точка входа без `AppHandle` — для живого smoke-теста двух winws
+/// на WinDivert 2.2 (02-ответ, §3.1). Ин-process scope/owned в чужом процессе
+/// не видны, поэтому живой обход определяется системно (`is_winws_running`);
+/// `allow_parallel=true` ставит ТОЛЬКО сам smoke после явного разрешения
+/// владельца. Никакая Tauri-команда сюда не ведёт (ACL не меняется).
+pub fn start_test_stand_headless(
+    profile_name: &str,
+    game_filter: bool,
+    allow_parallel: bool,
+) -> Result<String, String> {
+    start_test_stand_inner(None, profile_name, game_filter, allow_parallel)
+}
+
+fn start_test_stand_inner(
+    app: Option<&AppHandle>,
+    profile_name: &str,
+    game_filter: bool,
+    allow_parallel: bool,
+) -> Result<String, String> {
+    let _guard = TEST_STAND_LOCK
+        .lock()
+        .map_err(|_| "состояние тест-стенда повреждено".to_string())?;
+    if test_stand_running() {
+        return Err("тест-стенд уже запущен".to_string());
+    }
+    // Прежний стенд умер сам — вернуть пул, чтобы не «залип» на 38400.
+    crate::dpi_direct::release_test_pool();
+
+    if let Some(app) = app {
+        // GUI-путь: прежние in-process гейты, поведение не меняется.
+        if winws_scope() == WinwsScope::Hostlist && owned_winws_is_running() {
+            return Err(
+                "уже работает другой winws приложения (обход списка/диагностика) — \
+                дождитесь его остановки перед тест-стендом"
+                    .to_string(),
+            );
+        }
+        if crate::app_capture::active_states()
+            .iter()
+            .any(|(_, st)| st.running.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(format!(
+                "{}: перехват программ активен — выключите его на время тест-стенда",
+                APP_CAPTURE_ACTIVE
+            ));
+        }
+        let dpi_live = winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws_is_running();
+        if dpi_live && !allow_parallel {
+            return Err(
+                "параллельный тест-стенд рядом с живым DPI-каналом не подтверждён живым smoke-тестом \
+(02-ответ, §3.1). Пока безопасный путь один: выключите DPI-канал или, после успешной проверки, \
+включите test_stand_parallel: true в config.json"
+                    .to_string(),
+            );
+        }
+    } else if is_winws_running() && !allow_parallel {
+        // Headless: живой winws виден только системно — безопасный отказ.
+        return Err(
+            "рядом работает живой winws (живой DPI-канал/диагностика) — параллельный запуск \
+требует явного разрешения (живой smoke, 02-ответ §3.1)"
+                .to_string(),
+        );
+    }
+
+    let profiles = crate::config::read_profiles().map_err(|e| e.to_string())?;
+    let profile = profiles
+        .iter()
+        .find(|p| p["name"] == profile_name)
+        .ok_or_else(|| format!("профиль «{}» не найден", profile_name))?;
+    let engine = WinwsEngine::from_profile(profile)
+        .map_err(|e| format!("профиль «{}»: {}", profile_name, e))?;
+    let args_template = profile["args"].as_str().unwrap_or("");
+    let lists_dir = crate::config::get_app_dir()
+        .join("lists")
+        .to_string_lossy()
+        .replace("\\", "/");
+    let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
+    let lua_dir = lua_dir_for(engine);
+    // dpi_bypass=true: стенд изолирует профиль сам, файловые списки обхода
+    // ему не нужны (как в scoped DPI-канале).
+    let (final_args, _) = resolve_args_core_mode_for_engine(
+        args_template,
+        game_filter,
+        &lists_dir,
+        &bin_dir,
+        &lua_dir,
+        true,
+        engine,
+        ResolveMode::TestStand,
+    )?;
+
+    // Пул бронируется ДО спавна: без него пробам некуда идти.
+    crate::dpi_direct::ensure_test_pool()?;
+    let result = spawn_test_stand_process(app, &final_args, engine, profile_name);
+    if result.is_err() {
+        crate::dpi_direct::release_test_pool();
+    }
+    result
+}
+
+fn spawn_test_stand_process(
+    app: Option<&AppHandle>,
+    final_args: &[String],
+    engine: WinwsEngine,
+    profile_name: &str,
+) -> Result<String, String> {
+    let winws_path = engine.ensure_runtime()?;
+    let mut child = std::process::Command::new(&winws_path)
+        .args(final_args)
+        .current_dir(engine.runtime_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска тест-стенда: {}", e))?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!(
+            "тест-стенд {} из {} мгновенно упал (код {:?})",
+            engine.exe_name(),
+            winws_path.display(),
+            status.code()
+        ));
+    }
+    let pid = child.id();
+    let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+    TEST_STAND_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+    TEST_STAND_CT.store(ct, std::sync::atomic::Ordering::SeqCst);
+    log::info!(
+        "[winws] тест-стенд engine={} exe={} profile=\"{}\" pid={} args={}",
+        engine.as_str(),
+        engine.exe_name(),
+        profile_name,
+        pid,
+        final_args.join(" ")
+    );
+    if let Some(app) = app {
+        let _ = app.emit(
+            "log",
+            format!(
+                "Тест-стенд профиля «{}»: {} PID {}. Живой канал не затронут.",
+                profile_name,
+                engine.exe_name(),
+                pid
+            ),
+        );
+    }
+    Ok(pid.to_string())
+}
+
 pub fn stop_winws() -> Result<String, String> {
     let _guard = WINWS_LIFECYCLE.lock()
         .map_err(|_| "состояние процессов winws повреждено".to_string())?;
     stop_winws_locked()
+}
+
+/// Остановить ТОЛЬКО winws, запущенный тестом/диагностикой, по (pid, ct).
+/// Не трогает app_capture, чужие процессы и службу WinDivert: тест не имеет
+/// права сносить живой DPI-канал юзера (22-ответ, этап 3.2).
+pub fn stop_winws_owned(pid: u32, ct: u64) -> Result<String, String> {
+    let _guard = WINWS_LIFECYCLE.lock()
+        .map_err(|_| "состояние процессов winws повреждено".to_string())?;
+    stop_winws_owned_locked(pid, ct)
+}
+
+/// Зарегистрировать владение winws, запущенным ВНЕ `spawn_winws` (TempWinws
+/// в warp_ops). Без регистрации `stop_winws_owned` отклонит остановку, и
+/// временный процесс останется сиротой, лоча .sys/cygwin1.dll.
+pub fn register_temp_winws(pid: u32, ct: u64) {
+    set_owned_winws(pid, ct);
+    set_owned_winws_meta(WinwsEngine::Zapret1, "__temp_warp__");
+}
+
+fn stop_winws_owned_locked(pid: u32, ct: u64) -> Result<String, String> {
+    // (0,0) = временный winws не запускался: останавливать нечего, и это НЕ
+    // ошибка (P1, 02-ответ спеца). Иначе Drop TempWinws логировал бы ложный
+    // отказ «владелец сменился» на каждом пути без спавна.
+    if pid == 0 && ct == 0 {
+        return Ok("Временный winws не запускался".to_string());
+    }
+    let (current_pid, current_ct) = owned_winws();
+    if current_pid != pid || current_ct != ct {
+        return Err(format!(
+            "остановка отклонена: владелец winws уже сменился (pid={}, ct={}; ожидался pid={}, ct={})",
+            current_pid, current_ct, pid, ct
+        ));
+    }
+    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
+    clear_owned_winws();
+    crate::proc_own::remove_winws();
+    // Сниффер принадлежит этому же запуску — гасим вместе с ним.
+    crate::domain_monitor::stop_domain_monitor();
+    if ct != 0 {
+        crate::proc_own::terminate_by_pid(pid, ct);
+    } else {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    if crate::proc_own::proc_alive(pid, ct) {
+        return Err(format!("winws (pid={}) не завершился за 2с", pid));
+    }
+    Ok("Процесс теста остановлен".to_string())
 }
 
 fn stop_winws_locked() -> Result<String, String> {
@@ -1228,6 +1578,51 @@ mod tests {
         );
     }
 
+    /// Этап 2 (02-ответ спеца): голос Discord идёт по UDP 50000-65535, а не
+    /// только 50000-50100. Инвариант корпуса: каждая секция с
+    /// `--filter-l7=discord,stun` фильтрует полный медиа-диапазон, а
+    /// `--dpi-desync-any-protocol` в ней запрещён (он десинкает весь UDP
+    /// подряд и рвёт голос). Окно `--wf-udp`/`--wf-udp-out` обязано включать
+    /// те же порты, иначе winws их просто не увидит.
+    #[test]
+    fn discord_voice_sections_cover_full_media_range_without_any_protocol() {
+        let profiles = default_profiles();
+        let mut checked = 0usize;
+        for p in &profiles {
+            let name = p["name"].as_str().unwrap_or("?");
+            let args = p["args"].as_str().expect("args — строка");
+            for section in args.split("--new") {
+                if !section.contains("--filter-l7=discord,stun") {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    section.contains("--filter-udp=19294-19344,50000-65535"),
+                    "{}: Discord-секция обязана фильтровать UDP 19294-19344,50000-65535: {}",
+                    name,
+                    section.trim()
+                );
+                assert!(
+                    !section.contains("--dpi-desync-any-protocol"),
+                    "{}: any-protocol в Discord-секции ломает голос: {}",
+                    name,
+                    section.trim()
+                );
+            }
+            for arg in args.split_whitespace() {
+                if arg.starts_with("--wf-udp=") || arg.starts_with("--wf-udp-out=") {
+                    assert!(
+                        arg.contains("50000-65535"),
+                        "{}: {} обязан включать медиа-диапазон 50000-65535",
+                        name,
+                        arg
+                    );
+                }
+            }
+        }
+        assert!(checked >= 40, "Discord-секций найдено слишком мало: {}", checked);
+    }
+
     #[test]
     fn dpi_off_channel_skips_general_and_google_appends_channel_exclude() {
         // Этап A (группы маршрутизации, 19.11.26): dpi-группа НЕ на winws →
@@ -1589,5 +1984,107 @@ mod tests {
         assert!(err.contains("bin/"), "причина называет bin/: {}", err);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ===================== Живой smoke: два winws на WinDivert 2.2 =====================
+
+    /// PID'ы живых winws.exe/winws2.exe системно (в чужом процессе in-process
+    /// scope/owned не видны, поэтому smoke опирается на tasklist).
+    fn winws_pids_system() -> Vec<u32> {
+        let mut out = Vec::new();
+        for exe in ["winws.exe", "winws2.exe"] {
+            let filter = format!("IMAGENAME eq {}", exe);
+            let Ok(res) = std::process::Command::new("tasklist")
+                .args(["/FO", "CSV", "/NH", "/FI", &filter])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            for line in String::from_utf8_lossy(&res.stdout).lines() {
+                let cols: Vec<&str> = line.split(',').map(|c| c.trim_matches('"').trim()).collect();
+                if cols.len() >= 2 && cols[0].eq_ignore_ascii_case(exe) {
+                    if let Ok(pid) = cols[1].parse::<u32>() {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Страховка: smoke не должен оставить стенд живым даже при падении assert.
+    struct StandSmokeGuard;
+    impl Drop for StandSmokeGuard {
+        fn drop(&mut self) {
+            let _ = stop_test_stand();
+        }
+    }
+
+    /// Живой smoke §3.1 (02-ответ спеца): тест-стенд (свой winws на тест-пуле
+    /// 38400..=38415) рядом с ЖИВЫМ DPI (winws2 на пуле 38100..=38355).
+    /// Проверяем: оба процесса живы одновременно; стенд реально обрабатывает
+    /// UDP STUN и TLS ClientHello; остановка стенда не трогает живой обход.
+    ///
+    /// Запуск ТОЛЬКО по явному разрешению владельца, двойной предохранитель:
+    /// `DPI_GUI_LIVE_SMOKE=1 cargo test live_smoke_test_stand_parallel -- --ignored --nocapture`
+    #[test]
+    #[ignore = "живой smoke: настоящий winws рядом с живым DPI; только с DPI_GUI_LIVE_SMOKE=1 и разрешения владельца"]
+    fn live_smoke_test_stand_parallel() {
+        if std::env::var("DPI_GUI_LIVE_SMOKE").ok().as_deref() != Some("1") {
+            panic!(
+                "живой smoke требует DPI_GUI_LIVE_SMOKE=1 (явное разрешение владельца) — \
+                 без него winws не запускается"
+            );
+        }
+        let profile = std::env::var("DPI_GUI_LIVE_SMOKE_PROFILE")
+            .unwrap_or_else(|_| "2.0.0 - General".to_string());
+
+        let live_before = winws_pids_system();
+        assert!(
+            !live_before.is_empty(),
+            "рядом нет живого winws — smoke параллельности бессмыслен (сначала включите DPI-канал)"
+        );
+        eprintln!("[smoke] живые winws до стенда: {:?}", live_before);
+
+        let pid = start_test_stand_headless(&profile, false, true).expect("старт тест-стенда");
+        let _guard = StandSmokeGuard;
+        let stand_pid: u32 = pid.parse().expect("PID стенда числом");
+        eprintln!("[smoke] тест-стенд профиля «{}» pid={}", profile, stand_pid);
+        assert!(test_stand_running(), "стенд не поднялся");
+
+        // Дать драйверу устояться и обоим хендлам — заработать.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let mid = winws_pids_system();
+        for p in &live_before {
+            assert!(mid.contains(p), "живой winws {} умер рядом со стендом", p);
+        }
+        assert!(
+            mid.contains(&stand_pid),
+            "процесс стенда {} не виден системно (tasklist: {:?})",
+            stand_pid,
+            mid
+        );
+        eprintln!("[smoke] оба живы одновременно: {:?}", mid);
+
+        // UDP STUN через тест-пул: стенд реально обрабатывает UDP-пакеты.
+        let stun = crate::voice_probe::probe_stun_once(crate::voice_probe::ProbePath::TestStand);
+        eprintln!("[smoke] STUN через стенд: {:?}", stun);
+        assert!(stun.is_ok(), "STUN через тест-стенд не прошёл: {:?}", stun);
+
+        // TLS ClientHello до gateway.discord.gg через тест-пул.
+        let tcp = crate::voice_probe::probe_tcp_gateway(crate::voice_probe::ProbePath::TestStand);
+        eprintln!("[smoke] TLS gateway.discord.gg через стенд: {:?}", tcp);
+        assert!(tcp.is_ok(), "TCP/TLS через тест-стенд не прошёл: {:?}", tcp);
+
+        stop_test_stand().expect("остановка тест-стенда");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let after = winws_pids_system();
+        eprintln!("[smoke] живые winws после остановки стенда: {:?}", after);
+        for p in &live_before {
+            assert!(after.contains(p), "живой winws {} умер после остановки стенда", p);
+        }
+        assert!(!after.contains(&stand_pid), "стенд {} не остановился", stand_pid);
     }
 }

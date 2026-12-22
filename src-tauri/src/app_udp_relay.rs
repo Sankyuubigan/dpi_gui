@@ -9,10 +9,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::app_capture::{CaptureState, FLOW_IDLE_SECS};
+use crate::app_capture::CaptureState;
 use crate::app_socks::UdpAssociate;
 
 type ClientKey = ([u8; 4], u16);
+
+/// UDP-сессия живёт меньше TCP-флоу (P0, 02-ответ спеца): голос/STUN
+/// пересоздают сокеты часто, а мёртвая сессия держит source-port lease и
+/// поток чтения. 45с простоя — с запасом на паузы в разговоре.
+const UDP_SESSION_IDLE_SECS: u64 = 45;
+/// Жёсткий потолок числа сессий на канал (защита от утечки при шторме
+/// короткоживущих UDP-сокетов). При переполнении вытесняется самая старая.
+const UDP_SESSIONS_MAX: usize = 192;
+
+/// Ошибка отправки: транспортную (сокет/SOCKS) нельзя путать с логической
+/// («flow истёк»). Только транспортная означает «UDP через канал не работает»
+/// и только она эвиктит сессию и увеличивает `udp_associate_errors`.
+enum SendError {
+    Transport(String),
+    Flow(String),
+}
+
+impl SendError {
+    fn text(&self) -> &str {
+        match self {
+            SendError::Transport(s) | SendError::Flow(s) => s,
+        }
+    }
+}
+
+/// Гасит `alive` при любом выходе reader-потока (включая панику): serve()
+/// по этому флагу вытесняет мёртвую сессию, а не шлёт в неё пакеты вечно.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 mod reflected {
@@ -211,6 +245,8 @@ struct UdpSession {
     channel: String,
     outbound: Option<Outbound>,
     stop: Arc<AtomicBool>,
+    /// Reader-поток жив. false = сессия мертва и подлежит вытеснению.
+    alive: Arc<AtomicBool>,
     last_seen: Arc<Mutex<Instant>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -226,14 +262,17 @@ impl UdpSession {
         let reader_socket = outbound.try_clone().map_err(|e| format!("UDP clone: {}", e))?;
         let sender = listener.try_clone().map_err(|e| format!("UDP relay clone: {}", e))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let last_seen = Arc::new(Mutex::new(Instant::now()));
         let reader_stop = Arc::clone(&stop);
+        let reader_alive = Arc::clone(&alive);
         let reader_seen = Arc::clone(&last_seen);
         let reader_state = Arc::clone(&state);
         let reader_channel = channel.clone();
         let reader = std::thread::Builder::new()
             .name("dpi-app-udp-read".into())
             .spawn(move || {
+                let _alive_guard = AliveGuard(reader_alive);
                 let mut buf = vec![0u8; 65535];
                 while !reader_stop.load(Ordering::Relaxed) {
                     match reader_socket.recv(&mut buf) {
@@ -274,24 +313,30 @@ impl UdpSession {
                 }
             })
             .map_err(|e| format!("UDP reader thread: {}", e))?;
-        Ok(Self { client, channel, outbound: Some(outbound), stop, last_seen, reader: Some(reader) })
+        Ok(Self { client, channel, outbound: Some(outbound), stop, alive, last_seen, reader: Some(reader) })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
     }
 
     fn send_current(
         &self, local_ip: [u8; 4], peer: reflected::SocketAddrV4Ref,
         state: &CaptureState, payload: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), SendError> {
         if local_ip != self.client.0 || peer.port != self.client.1 {
-            return Err("UDP session: точный ключ клиента не совпал".into());
+            return Err(SendError::Flow("UDP session: точный ключ клиента не совпал".into()));
         }
         let flow = state.find_exact_flow(17, local_ip, peer.port, peer.ip.octets())
-            .ok_or_else(|| "UDP-flow истёк: destination не угадывается".to_string())?;
+            .ok_or_else(|| SendError::Flow("UDP-flow истёк: destination не угадывается".into()))?;
         if flow.channel != self.channel {
-            return Err("UDP session: destination требует другой канал".into());
+            return Err(SendError::Flow("UDP session: destination требует другой канал".into()));
         }
         let target = SocketAddr::new(IpAddr::V4(peer.ip), flow.remote_port);
-        self.outbound.as_ref().ok_or_else(|| "UDP-сессия уже закрыта".to_string())?
-            .send(payload, target)?;
+        self.outbound.as_ref()
+            .ok_or_else(|| SendError::Flow("UDP-сессия уже закрыта".into()))?
+            .send(payload, target)
+            .map_err(SendError::Transport)?;
         if let Ok(mut seen) = self.last_seen.lock() { *seen = Instant::now(); }
         Ok(())
     }
@@ -334,20 +379,44 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                     state.bump_stat(|s| s.relay_unknown = s.relay_unknown.saturating_add(1));
                     continue;
                 };
-                if !sessions.contains_key(&key) {
+                // Мёртвую сессию не переиспользуем: закрываем и открываем заново.
+                let needs_open = sessions.get(&key).map(|s| !s.is_alive()).unwrap_or(true);
+                if needs_open {
+                    if let Some(mut dead) = sessions.remove(&key) { dead.stop(); }
                     match UdpSession::open(key, &flow, &listener, Arc::clone(&state)) {
                         Ok(session) => { sessions.insert(key, session); }
                         Err(e) => {
                             log::debug!("[AppRouting] UDP session: {}", e);
-                            state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
+                            // SOCKS-ветка = UDP ASSOCIATE mihomo (13-ответ §5.4 п.5):
+                            // её отказ значит «UDP через канал не работает», и UI
+                            // обязан сказать это явно, а не только в debug-логе.
+                            let is_socks = flow.channel != crate::channels::DPI;
+                            state.bump_stat(|s| {
+                                s.errors += 1; s.upstream_errors += 1;
+                                if is_socks {
+                                    s.udp_associate_errors = s.udp_associate_errors.saturating_add(1);
+                                }
+                            });
                             continue;
                         }
                     }
                 }
                 if let Some(session) = sessions.get(&key) {
                     if let Err(e) = session.send_current(key.0, peer, &state, &buf[..n]) {
-                        log::debug!("[AppRouting] UDP exact send: {}", e);
-                        state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
+                        log::debug!("[AppRouting] UDP exact send: {}", e.text());
+                        let is_socks = session.channel != crate::channels::DPI;
+                        let transport = matches!(e, SendError::Transport(_));
+                        state.bump_stat(|s| {
+                            s.errors += 1; s.upstream_errors += 1;
+                            if transport && is_socks {
+                                s.udp_associate_errors = s.udp_associate_errors.saturating_add(1);
+                            }
+                        });
+                        // Транспортная ошибка = сессия нерабочая: вытесняем,
+                        // иначе каждый следующий пакет будет падать так же.
+                        if transport {
+                            if let Some(mut dead) = sessions.remove(&key) { dead.stop(); }
+                        }
                     }
                 }
             }
@@ -358,11 +427,26 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                 state.bump_stat(|s| s.errors += 1);
             }
         }
-        let expired: Vec<ClientKey> = sessions.iter().filter_map(|(key, session)| {
-            let idle = session.last_seen.lock().map(|t| t.elapsed() > Duration::from_secs(FLOW_IDLE_SECS))
+        // Эвикция (P0, 02-ответ спеца): мёртвый reader, простой > 45с,
+        // переполнение LRU-потолка. Раньше мёртвая сессия жила до 120с
+        // FLOW_IDLE_SECS и продолжала получать пакеты в закрытый сокет.
+        let mut expired: Vec<ClientKey> = sessions.iter().filter_map(|(key, session)| {
+            let dead = !session.is_alive();
+            let idle = session.last_seen.lock()
+                .map(|t| t.elapsed() > Duration::from_secs(UDP_SESSION_IDLE_SECS))
                 .unwrap_or(true);
-            idle.then_some(*key)
+            (dead || idle).then_some(*key)
         }).collect();
+        if sessions.len() > UDP_SESSIONS_MAX {
+            let mut by_age: Vec<(ClientKey, Instant)> = sessions.iter()
+                .map(|(key, session)| {
+                    (*key, session.last_seen.lock().map(|t| *t).unwrap_or_else(|_| Instant::now()))
+                })
+                .collect();
+            by_age.sort_by_key(|(_, seen)| *seen);
+            let excess = sessions.len() - UDP_SESSIONS_MAX;
+            expired.extend(by_age.into_iter().take(excess).map(|(key, _)| key));
+        }
         for key in expired {
             if let Some(mut session) = sessions.remove(&key) { session.stop(); }
         }

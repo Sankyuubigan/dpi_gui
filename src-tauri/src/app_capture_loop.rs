@@ -124,8 +124,13 @@ pub fn run(
         }
     }
     health.handle_open.store(false, std::sync::atomic::Ordering::SeqCst);
+    // P0 (02-ответ спеца): диспетчер вышел — релейные потоки каналов ОБЯЗАНЫ
+    // выйти тоже. Раньше ставился только running=false, а `stop` оставался
+    // false: поток релея продолжал жить, держал relay-порт 5800x, и следующий
+    // старт канала вечно падал с `os error 10048`.
     for (_, state) in app_capture::active_states() {
         state.running.store(false, std::sync::atomic::Ordering::Relaxed);
+        state.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
@@ -321,18 +326,17 @@ fn process_packet(
         reinj!();
     }
     let rule_channel = route.channel.clone();
-    let Some(chan_state) = (if rule_channel.is_empty() {
-        active.first().map(|(_, s)| s.clone())
-    } else {
-        app_capture::state_for(&rule_channel)
-    }) else {
+    // Пустой channel (легаси-правило) больше не матчится в app_routing —
+    // ветка «взять первый попавшийся канал» была мёртвой и опасной (пакеты
+    // уходили в случайный релей). P1 (02-ответ спеца).
+    let Some(chan_state) = app_capture::state_for(&rule_channel) else {
         if let Some(st) = agg { st.note_flow("channel_not_running"); }
         reinj!();
     };
     let ready = if rule_channel == crate::channels::DPI {
         crate::process::winws_for_apps_scope_active()
     } else {
-        rule_channel.is_empty() || crate::proxy_core::instance_port(&rule_channel).is_some()
+        crate::proxy_core::instance_port(&rule_channel).is_some()
     };
     if !ready {
         chan_state.note_flow("channel_not_ready");
@@ -348,9 +352,11 @@ fn process_packet(
     };
     // local_port в RelayFlow — РЕАЛЬНЫЙ порт приложения (sport), НЕ порт релея:
     // restore_relay_tuple пишет его в dst_port ответов релея (07-Q2, баг №1).
-    chan_state.remember_flow_ch(
+    // exe-basename едет в flow для relay-close WARN (13-ответ §5.3).
+    let exe_name = exe.replace('/', "\\").rsplit('\\').next().unwrap_or("?").to_string();
+    chan_state.remember_flow_full(
         key, sport,
-        (IpAddr::V4(Ipv4Addr::from(info.dst)), dport), rule_channel,
+        (IpAddr::V4(Ipv4Addr::from(info.dst)), dport), rule_channel, exe_name,
     );
     chan_state.note_flow_with_route(
         if info.protocol == 6 { "matched_route_tcp" } else { "matched_route_udp" },

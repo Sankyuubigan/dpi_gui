@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-bind-config"
+description = "Enables the channel_bind_config command without any pre-configured scope."
+commands.allow = ["channel_bind_config"]
+
+[[permission]]
+identifier = "deny-channel-bind-config"
+description = "Denies the channel_bind_config command without any pre-configured scope."
+commands.deny = ["channel_bind_config"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-add"
+description = "Enables the channel_add command without any pre-configured scope."
+commands.allow = ["channel_add"]
+
+[[permission]]
+identifier = "deny-channel-add"
+description = "Denies the channel_add command without any pre-configured scope."
+commands.deny = ["channel_add"]

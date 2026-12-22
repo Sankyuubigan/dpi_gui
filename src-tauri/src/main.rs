@@ -3,8 +3,12 @@
 mod branding;
 mod config;
 mod atomic_file;
+// ACL-страховка: main.rs ↔ build.rs ↔ capabilities сверяются тестом
+// (расхождение = молчаливый отказ команды в рантайме, инцидент 22.12.26).
+mod acl_check;
 mod app_routing;
 mod channels;
+mod stability;
 mod app_packet;
 mod packet_filter;
 mod app_socks;
@@ -66,7 +70,12 @@ mod proxy_core;
 mod proc_own;
 // Выбор страны выхода платного канала (08.12.26): группы-страны и задержки
 // из живого REST mihomo, yaml — только имя MATCH-группы.
+mod generation;
+mod node_stability;
 mod paid_countries;
+// Транспорт голоса Discord (Этап 3, 02-ответ спеца): STUN / IP Discovery /
+// TCP gateway — строгие пробы с изоляцией от фейков winws.
+mod voice_probe;
 // Импорт HAPP/URI-подписок в платный канал (20.12.26): чистый парсер/генератор.
 mod subscription;
 // HAPP-диплинки happ://crypt* (расшифровка URL) и тело AES-128-GCM (21.12.26).
@@ -107,11 +116,9 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // ensure_proxy_files (тот засеивает/мигрирует поверх v2).
     reserve::ensure_creds_v2_on_disk();
     channels::ensure_v2_on_disk();
-    // Файлы прокси-движка: шаблон запасного + пул нод (жёсткая перезапись из
-    // встроенных defaults — контракт владельца) + тихая миграция личных данных
-    // прошлых версий в списки вкладки «Канал» (PRP 18.11.26).
-    proxy_core::ensure_proxy_files(&app).map_err(|e| e.to_string())?;
-
+    // История стабильности каналов (Этап 4): кэш в памяти, диск читается один
+    // раз при старте; карточки каналов берут снимок из кэша.
+    stability::init();
     // Сироты aether/psiphon прошлых сессий (сборки до Job Object kill-on-
     // close) держали файлы bin/pt/ и валили сборку релиза os error 32.
     // чистим при старте, как WinDivert (инцидент 22.11.26). aether НЕ
@@ -120,8 +127,17 @@ fn init_app(app: AppHandle) -> Result<(), String> {
 
     // Усыновление (09): живые runtime-процессы прошлой GUI становятся
     // Adopted — связь на 7897/обход НЕ рвётся, UI сразу зелёный.
+    // ВАЖНО (баг 22.12.26): усыновление — ДО ensure_proxy_files. Любой сбой
+    // генерации конфигов при старте не должен оставлять живой runtime-winws
+    // неусыновлённым: иначе DPI-enable видит «другой winws2.exe» и всё
+    // заблокировано до ручного убийства процесса.
     proxy_core::adopt_live_instances(&app);
     process::adopt_live_winws(&app);
+
+    // Файлы прокси-движка: шаблон запасного + пул нод (жёсткая перезапись из
+    // встроенных defaults — контракт владельца) + тихая миграция личных данных
+    // прошлых версий в списки вкладки «Канал» (PRP 18.11.26).
+    proxy_core::ensure_proxy_files(&app).map_err(|e| e.to_string())?;
     // Остаточная служба без живого winws — мусор, блокирующий .sys.
     process::cleanup_stale_windivert(&app);
 
@@ -160,7 +176,22 @@ fn get_config() -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn save_config(config: serde_json::Value) -> Result<(), String> {
-    config::write_config(&config).map_err(|e| e.to_string())
+    // Смена DPI-профиля меняет поведение канала — старая история стабильности
+    // к нему не относится (правка 7 спеца). Сравниваем ДО записи.
+    let before = config::read_config()
+        .ok()
+        .and_then(|c| c.get("dpiProfile").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    config::write_config(&config).map_err(|e| e.to_string())?;
+    let after = config
+        .get("dpiProfile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if before != after {
+        stability::reset_on_config_change(channels::DPI);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -210,13 +241,6 @@ fn check_status() -> bool {
 #[tauri::command]
 async fn channel_status() -> serde_json::Value {
     proxy_core::status()
-}
-
-/// Переключение канала: off | id канала из реестра (файл yaml или «__wg__»).
-/// Бизнес-логика в proxy_core.
-#[tauri::command]
-fn channel_set(app: AppHandle, mode: String) -> Result<String, String> {
-    proxy_core::channel_set(&app, &mode)
 }
 
 /// Системный PAC-подхват браузеров (Этап A): включить/выключить наш proxy.pac
@@ -302,7 +326,9 @@ async fn channel_rename(id: String, name: String) -> Result<serde_json::Value, S
 #[tauri::command]
 async fn channel_delete(_app: AppHandle, id: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // Перехват ячейки не должен пережить её удаление; ошибки drain'а честные.
+        // Порядок 22-ответа: гейты ДО остановки перехвата (отказ не должен
+        // оставлять ячейку с уже снятым intercept), затем drain, затем удаление.
+        channels::can_delete(&id)?;
         app_capture::stop_channel(&id)?;
         channels::remove_instance(&id)?;
         Ok(channels::state())
@@ -328,6 +354,123 @@ async fn channel_bind_config(
 #[tauri::command]
 fn channel_select_paid_profile(profile: String) -> Result<serde_json::Value, String> {
     channels::set_paid_profile(&profile)
+}
+
+/// Ручной сброс истории стабильности (одной ячейки или всей).
+#[tauri::command]
+fn stability_reset(id: Option<String>) -> Result<(), String> {
+    match id {
+        Some(id) if !id.trim().is_empty() => stability::reset(&id),
+        _ => stability::reset_all(),
+    }
+    Ok(())
+}
+
+// ==== Транспорт голоса Discord (Этап 3, 02-ответ спеца) ====
+// Честность: это пробы ТРАНСПОРТА (STUN / IP Discovery / TCP gateway), а не
+// реальный SRTP-аудиопоток — UI показывает пометку из voice_probe::HONEST_NOTE.
+
+/// Жив ли scoped winws DPI-канала (пробы тогда идут через его пул напрямую).
+fn dpi_scoped_live() -> bool {
+    process::winws_scope() == process::WinwsScope::BoundedDirectPorts
+        && process::owned_winws_is_running()
+}
+
+/// Прогоны голосовых проб профиля: живой DPI-пул или СОБСТВЕННЫЙ тест-стенд
+/// (второй winws на изолированном пуле 38400..=38415). Стенд останавливается
+/// всегда (в т.ч. при ошибке проб) — живой обход юзера не затрагивается.
+fn voice_probe_profile(
+    app: &AppHandle,
+    profile_name: &str,
+    soak: bool,
+    probes: u64,
+) -> Result<serde_json::Value, String> {
+    let stand_pid = if dpi_scoped_live() {
+        None
+    } else {
+        Some(process::start_test_stand(app, profile_name, false)?)
+    };
+    let path = if stand_pid.is_some() {
+        voice_probe::ProbePath::TestStand
+    } else {
+        voice_probe::ProbePath::LiveDpi
+    };
+    let mut v = if soak {
+        voice_probe::deep_soak(path, probes, voice_probe::SOAK_STEP_SECS, |sent, received| {
+            let _ = tauri::Emitter::emit(
+                app,
+                "log",
+                format!("Голос (замер): отправлено {}, получено {}", sent, received),
+            );
+        })
+    } else {
+        voice_probe::quick_scan(path)
+    };
+    if stand_pid.is_some() {
+        let _ = process::stop_test_stand();
+    }
+    if let Some(pid) = stand_pid {
+        v["stand_pid"] = serde_json::json!(pid);
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+async fn profile_voice_quick(
+    app: AppHandle,
+    profile_name: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel::reset(cancel::PROFILE_TEST);
+        // Стенд сам стартует/глушит winws: очередь анализа на это время пауза.
+        let _guard = analysis_queue::begin_external()?;
+        voice_probe_profile(&app, &profile_name, false, 0)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Ошибка потока: {}", e)))
+}
+
+#[tauri::command]
+async fn profile_voice_soak(
+    app: AppHandle,
+    profile_name: String,
+    probes: u64,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel::reset(cancel::PROFILE_TEST);
+        let _guard = analysis_queue::begin_external()?;
+        voice_probe_profile(&app, &profile_name, true, probes)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Ошибка потока: {}", e)))
+}
+
+/// Голосовые пробы живой ячейки канала. Прокси-ячейки — SOCKS5 UDP ASSOCIATE
+/// (порт только из in-process `proxy_core::instance_port`, не из настройки);
+/// DPI — живой DPI-пул. Выключенный канал — честная ошибка, без подмен.
+#[tauri::command]
+async fn channel_voice_probe(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel::reset(cancel::PROFILE_TEST);
+        let kind = channels::instance_kind(&id)
+            .ok_or_else(|| format!("ячейка «{}» не найдена", id))?;
+        let path = if kind == channels::DPI {
+            if !dpi_scoped_live() {
+                return Err(
+                    "DPI-канал не запущен: включите канал или прогоните проверку профиля"
+                        .to_string(),
+                );
+            }
+            voice_probe::ProbePath::LiveDpi
+        } else {
+            let port = proxy_core::instance_port(&id)
+                .ok_or_else(|| "канал не запущен: порт ячейки не поднят".to_string())?;
+            voice_probe::ProbePath::Socks(port)
+        };
+        Ok(voice_probe::quick_scan(path))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Ошибка потока: {}", e)))
 }
 
 // ==== Вкладка «Канал» (PRP 18.11.26): личные каналы юзера + WG-креды ====
@@ -670,7 +813,16 @@ fn verify_site_via_ip(host: String, ip: String) -> Result<String, String> {
 #[tauri::command]
 fn app_routes_list() -> Result<serde_json::Value, String> {
     let config = app_routing::load()?;
-    Ok(serde_json::json!({ "rules": config.rules }))
+    Ok(serde_json::json!({
+        "rules": config.rules,
+        // Старые файлы до SSOT J2: одно правило в нескольких каналах.
+        "conflicts": app_routing::conflicts(&config),
+    }))
+}
+
+fn parse_route_kind(kind: &str) -> Result<app_routing::RouteKind, String> {
+    serde_json::from_str(&format!("\"{}\"", kind.to_lowercase()))
+        .map_err(|e| format!("неизвестный тип правила: {}", e))
 }
 
 #[tauri::command]
@@ -679,11 +831,10 @@ fn app_route_add(
     value: String,
     target: String,
     channel: Option<String>,
-) -> Result<serde_json::Value, String> {
-    let kind: app_routing::RouteKind = serde_json::from_str(&format!("\"{}\"", kind.to_lowercase()))
-        .map_err(|e| format!("неизвестный тип правила: {}", e))?;
+) -> Result<serde_json::Value, app_routing::AddError> {
+    let kind = parse_route_kind(&kind).map_err(app_routing::AddError::Invalid)?;
     let target: app_routing::RouteTarget = serde_json::from_str(&format!("\"{}\"", target.to_lowercase()))
-        .map_err(|e| format!("неизвестная цель правила: {}", e))?;
+        .map_err(|e| app_routing::AddError::Invalid(format!("неизвестная цель правила: {}", e)))?;
     let config = app_routing::add(app_routing::AppRoute {
         kind,
         value,
@@ -695,15 +846,50 @@ fn app_route_add(
 }
 
 #[tauri::command]
-fn app_route_remove(index: usize) -> Result<serde_json::Value, String> {
-    let config = app_routing::remove(index)?;
+fn app_route_remove(channel: String, kind: String, value: String) -> Result<serde_json::Value, String> {
+    let kind = parse_route_kind(&kind)?;
+    let config = app_routing::remove_rule(&channel, kind, &value)?;
     Ok(serde_json::json!({ "rules": config.rules }))
 }
 
 #[tauri::command]
-fn app_route_set_enabled(index: usize, enabled: bool) -> Result<serde_json::Value, String> {
-    let config = app_routing::set_enabled(index, enabled)?;
+fn app_route_set_enabled(
+    channel: String,
+    kind: String,
+    value: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let kind = parse_route_kind(&kind)?;
+    let config = app_routing::set_enabled_rule(&channel, kind, &value, enabled)?;
     Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+/// Перенос правила в другой канал одной атомарной записью (SSOT J2).
+#[tauri::command]
+fn app_route_move(
+    channel: String,
+    kind: String,
+    value: String,
+    to_channel: String,
+) -> Result<serde_json::Value, String> {
+    let kind = parse_route_kind(&kind)?;
+    let config = app_routing::move_rule(&channel, kind, &value, &to_channel)?;
+    Ok(serde_json::json!({ "rules": config.rules }))
+}
+
+/// Разрешить старый конфликт: оставить правило только в выбранном канале.
+#[tauri::command]
+fn app_route_resolve(
+    kind: String,
+    value: String,
+    keep_channel: String,
+) -> Result<serde_json::Value, String> {
+    let kind = parse_route_kind(&kind)?;
+    let config = app_routing::resolve_conflict(kind, &value, &keep_channel)?;
+    Ok(serde_json::json!({
+        "rules": config.rules,
+        "conflicts": app_routing::conflicts(&config),
+    }))
 }
 
 #[tauri::command]
@@ -804,7 +990,6 @@ fn main() {
             stop_bypass,
             check_status,
             channel_status,
-            channel_set,
             channel_fix_system,
             channels_state,
             channel_enable,
@@ -816,6 +1001,10 @@ fn main() {
             channel_bind_config,
             channel_set_intercept,
             channel_select_paid_profile,
+            stability_reset,
+            profile_voice_quick,
+            profile_voice_soak,
+            channel_voice_probe,
             dpi_probe_tcp,
             pac_set,
             paid_profiles_list,
@@ -831,6 +1020,8 @@ fn main() {
             app_route_add,
             app_route_remove,
             app_route_set_enabled,
+            app_route_move,
+            app_route_resolve,
             app_routing_status,
             app_routing_start,
             app_routing_stop,

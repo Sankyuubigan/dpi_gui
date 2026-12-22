@@ -64,9 +64,11 @@ fn ensure_active() -> Result<(), String> {
 fn test_profile_against(app: &AppHandle, name: &str, domain: &str, game_filter: bool) -> (bool, String) {
     match process::start_winws_quiet(app.clone(), name, game_filter) {
         Ok(_) => {
+            // Гасим ТОЛЬКО свой процесс по (pid, ct), не глобальным stop_winws.
+            let (pid, ct) = process::owned_winws();
             thread::sleep(Duration::from_secs(3));
             let r = diagnostics_probe::http_classify(&format!("https://{}/", domain));
-            let _ = process::stop_winws();
+            let _ = process::stop_winws_owned(pid, ct);
             let ok = matches!(
                 r,
                 diagnostics_probe::HttpResult::Ok(_) | diagnostics_probe::HttpResult::Unverified
@@ -94,6 +96,12 @@ pub fn run_diagnostics(app: AppHandle, blocked_url: String, game_filter: bool) -
 
     let domain = diagnostics_techniques::norm(&blocked_url);
     log(format!("[Диагностика] === Запуск диагностики для: {} ===", domain));
+
+    // D1 (22-ответ): при живом DPI-канале/перехвате диагностика не стартует —
+    // её глобальный stop_winws() снёс бы канал юзера.
+    if let Some(blocker) = process::global_winws_blocker() {
+        return Err(process::global_winws_blocker_message(blocker));
+    }
 
     // Останавливаем активный обход, чтобы пробы были чистыми
     let _ = process::stop_winws();
@@ -264,10 +272,11 @@ pub fn run_diagnostics(app: AppHandle, blocked_url: String, game_filter: bool) -
         verified = try_catch("verify_profile", &app, || {
             match process::start_winws_custom_quiet(app.clone(), &args, game_filter) {
                 Ok(_) => {
+                    let (pid, ct) = process::owned_winws();
                     thread::sleep(Duration::from_secs(3));
                     let r = diagnostics_probe::http_classify(&format!("https://{}/", domain));
                     let ok = matches!(r, HttpResult::Ok(_) | HttpResult::Unverified);
-                    let _ = process::stop_winws();
+                    let _ = process::stop_winws_owned(pid, ct);
                     log(format!(
                         "[Диагностика] Проверка авто-профиля: {}",
                         if ok { "РАБОТАЕТ" } else { "не прошла" }
@@ -313,10 +322,11 @@ pub fn run_diagnostics(app: AppHandle, blocked_url: String, game_filter: bool) -
                 verified = try_catch("verify_clone", &app, || {
                     match process::start_winws_custom_quiet_for_engine(app.clone(), &cargs, game_filter, src_engine) {
                         Ok(_) => {
+                            let (pid, ct) = process::owned_winws();
                             thread::sleep(Duration::from_secs(3));
                             let r = diagnostics_probe::http_classify(&format!("https://{}/", domain));
                             let ok = matches!(r, HttpResult::Ok(_) | HttpResult::Unverified);
-                            let _ = process::stop_winws();
+                            let _ = process::stop_winws_owned(pid, ct);
                             log(format!(
                                 "[Диагностика] Проверка клона: {}",
                                 if ok { "РАБОТАЕТ" } else { "не прошла" }

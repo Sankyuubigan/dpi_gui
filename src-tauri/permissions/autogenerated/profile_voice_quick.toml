@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-profile-voice-quick"
+description = "Enables the profile_voice_quick command without any pre-configured scope."
+commands.allow = ["profile_voice_quick"]
+
+[[permission]]
+identifier = "deny-profile-voice-quick"
+description = "Denies the profile_voice_quick command without any pre-configured scope."
+commands.deny = ["profile_voice_quick"]

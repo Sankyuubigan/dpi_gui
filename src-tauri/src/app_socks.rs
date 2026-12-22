@@ -201,12 +201,20 @@ pub struct PumpStats {
     pub bytes_down: u64,
     pub close_up: &'static str,
     pub close_down: &'static str,
+    /// Конкретный `io::ErrorKind` направления (13-ответ §5.3): без него
+    /// relay-close WARN писал безликое `down=read_error`, и ConnectionReset
+    /// (сервер сбросил) было не отличить от TimedOut (молчащий peer).
+    pub up_err: Option<io::ErrorKind>,
+    pub down_err: Option<io::ErrorKind>,
 }
 
 impl PumpStats {
     fn clone_failure(direction: &'static str) -> Self {
         // Конкретные направления ставит pump в месте ошибки клонирования.
-        Self { bytes_up: 0, bytes_down: 0, close_up: direction, close_down: direction }
+        Self {
+            bytes_up: 0, bytes_down: 0, close_up: direction, close_down: direction,
+            up_err: None, down_err: None,
+        }
     }
 
     pub fn has_error(&self) -> bool {
@@ -221,7 +229,35 @@ impl PumpStats {
     }
 
     pub fn reason(&self) -> String {
-        format!("up={} down={}", self.close_up, self.close_down)
+        fn one(reason: &'static str, kind: Option<io::ErrorKind>) -> String {
+            match kind {
+                Some(kind) => format!("{}({:?})", reason, kind),
+                None => reason.to_string(),
+            }
+        }
+        format!("up={} down={}", one(self.close_up, self.up_err), one(self.close_down, self.down_err))
+    }
+}
+
+/// Ошибка перекачки: текст для debug-лога + машинный `io::ErrorKind` для
+/// relay-close WARN. Отмена канала — `kind: None` (не сетевая ошибка).
+#[derive(Debug, Clone)]
+struct PumpError {
+    text: String,
+    kind: Option<io::ErrorKind>,
+}
+
+impl PumpError {
+    fn cancelled() -> Self {
+        Self { text: CANCELLED_REASON.into(), kind: None }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.text == CANCELLED_REASON
+    }
+
+    fn io(e: io::Error) -> Self {
+        Self { text: e.to_string(), kind: Some(e.kind()) }
     }
 }
 
@@ -240,9 +276,9 @@ pub const CANCELLED_REASON: &str = "cancelled";
 /// хотя бы раз в 100 мс даже на полностью молчащем peer'е.
 fn read_retry<S: RelayStream, F: Fn() -> bool>(
     reader: &mut S, buf: &mut [u8], cancelled: &F,
-) -> Result<usize, String> {
+) -> Result<usize, PumpError> {
     loop {
-        if cancelled() { return Err(CANCELLED_REASON.into()); }
+        if cancelled() { return Err(PumpError::cancelled()); }
         match reader.read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if matches!(
@@ -251,7 +287,7 @@ fn read_retry<S: RelayStream, F: Fn() -> bool>(
             ) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(PumpError::io(e)),
         }
     }
 }
@@ -306,25 +342,25 @@ where
         }
     };
     let up_cancelled = Arc::clone(&cancelled);
-    let up_thread = std::thread::spawn(move || -> (u64, &'static str) {
+    let up_thread = std::thread::spawn(move || -> (u64, &'static str, Option<io::ErrorKind>) {
         let mut buf = [0u8; 8192];
         let mut up_w = upstream;
         let mut bytes = 0u64;
-        let reason = loop {
+        let (reason, kind) = loop {
             match read_retry(&mut local_r, &mut buf, &*up_cancelled) {
-                Ok(0) => break "eof",
+                Ok(0) => break ("eof", None),
                 Ok(n) => {
                     if let Err(e) = write_all_retry(&mut up_w, &buf[..n], &*up_cancelled) {
-                        if e == CANCELLED_REASON { break CANCELLED_REASON; }
-                        log::debug!("[AppRouting] relay up-write: {}", e);
-                        break "write_error";
+                        if e.is_cancelled() { break (CANCELLED_REASON, None); }
+                        log::debug!("[AppRouting] relay up-write: {}", e.text);
+                        break ("write_error", e.kind);
                     }
                     bytes += n as u64;
                 }
-                Err(e) if e == CANCELLED_REASON => break CANCELLED_REASON,
+                Err(e) if e.is_cancelled() => break (CANCELLED_REASON, None),
                 Err(e) => {
-                    log::debug!("[AppRouting] relay local-read: {}", e);
-                    break "read_error";
+                    log::debug!("[AppRouting] relay local-read: {}", e.text);
+                    break ("read_error", e.kind);
                 }
             }
         };
@@ -333,26 +369,26 @@ where
         } else {
             let _ = up_w.shutdown_write();
         }
-        (bytes, reason)
+        (bytes, reason, kind)
     });
     let mut local_w = local;
     let mut buf = [0u8; 8192];
     let mut bytes_down = 0u64;
-    let close_down = loop {
+    let (close_down, down_err) = loop {
         match read_retry(&mut up_r, &mut buf, &*cancelled) {
-            Ok(0) => break "eof",
+            Ok(0) => break ("eof", None),
             Ok(n) => {
                 if let Err(e) = write_all_retry(&mut local_w, &buf[..n], &*cancelled) {
-                    if e == CANCELLED_REASON { break CANCELLED_REASON; }
-                    log::debug!("[AppRouting] relay down-write: {}", e);
-                    break "write_error";
+                    if e.is_cancelled() { break (CANCELLED_REASON, None); }
+                    log::debug!("[AppRouting] relay down-write: {}", e.text);
+                    break ("write_error", e.kind);
                 }
                 bytes_down += n as u64;
             }
-            Err(e) if e == CANCELLED_REASON => break CANCELLED_REASON,
+            Err(e) if e.is_cancelled() => break (CANCELLED_REASON, None),
             Err(e) => {
-                log::debug!("[AppRouting] relay upstream-read: {}", e);
-                break "read_error";
+                log::debug!("[AppRouting] relay upstream-read: {}", e.text);
+                break ("read_error", e.kind);
             }
         }
     };
@@ -361,9 +397,9 @@ where
     } else {
         let _ = local_w.shutdown_write();
     }
-    let (bytes_up, close_up) = up_thread.join()
-        .unwrap_or((0, "panicked"));
-    PumpStats { bytes_up, bytes_down, close_up, close_down }
+    let (bytes_up, close_up, up_err) = up_thread.join()
+        .unwrap_or((0, "panicked", None));
+    PumpStats { bytes_up, bytes_down, close_up, close_down, up_err, down_err }
 }
 
 /// Запись с повтором при WouldBlock/Interrupted: после set_nonblocking(false)
@@ -373,11 +409,14 @@ where
 /// RELAY_WRITE_TIMEOUT — лишь потолок, cancel виден гораздо раньше.
 fn write_all_retry<S: RelayStream, F: Fn() -> bool>(
     writer: &mut S, mut buf: &[u8], cancelled: &F,
-) -> Result<(), String> {
+) -> Result<(), PumpError> {
     while !buf.is_empty() {
-        if cancelled() { return Err(CANCELLED_REASON.into()); }
+        if cancelled() { return Err(PumpError::cancelled()); }
         match writer.write(buf) {
-            Ok(0) => return Err("WriteZero: сокет закрыт на записи".into()),
+            Ok(0) => return Err(PumpError {
+                text: "WriteZero: сокет закрыт на записи".into(),
+                kind: Some(io::ErrorKind::WriteZero),
+            }),
             Ok(n) => buf = &buf[n..],
             Err(e) if matches!(
                 e.kind(),
@@ -385,7 +424,7 @@ fn write_all_retry<S: RelayStream, F: Fn() -> bool>(
             ) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(PumpError::io(e)),
         }
     }
     Ok(())

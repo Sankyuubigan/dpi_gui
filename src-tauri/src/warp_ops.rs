@@ -10,7 +10,7 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -48,9 +48,14 @@ fn emit_log(app: &AppHandle, msg: String) {
 fn temp_winws_args() -> Result<Vec<String>, String> {
     let cfg = crate::config::read_config()
         .map_err(|e| format!("config.json не прочитан: {}", e))?;
-    let selected = cfg
-        .get("selected_profile")
-        .and_then(|v| v.as_str())
+    // Единый ключ профиля (P0, 02-ответ спеца): DPI-канал пишет `dpiProfile`,
+    // классический обход — `selected_profile`. Раньше temp winws читал только
+    // второй и честно падал «нет профиля» у юзера, живущего в DPI-канале.
+    let selected = ["dpiProfile", "selected_profile"]
+        .iter()
+        .filter_map(|key| cfg.get(*key).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
         .unwrap_or("")
         .to_string();
     if selected.is_empty() {
@@ -164,15 +169,22 @@ fn extract_desync_from_profile_tokens(
 }
 
 /// Временный winws на время регистрации. Drop = гарантированная очистка
-/// (taskkill + sc stop WinDivert* через stop_winws — урок os error 32, AGENTS §3).
-/// Запуск допустим ТОЛЬКО при выключенном обходе (гейт в register_warp):
-/// иначе получим «второй winws поверх живого» — запрещено ревью спеца п.2.
+/// ТОЛЬКО своего процесса по (pid, creation_time) через `stop_winws_owned`
+/// (P0, 02-ответ спеца): глобальный `stop_winws()` сносил app_capture и
+/// scoped-обход других каналов юзера.
+/// Запуск допустим ТОЛЬКО при выключенном обходе (гейт `global_winws_blocker`
+/// + проверка в register_warp): иначе получим «второй winws поверх живого».
 struct TempWinws {
-    _active: bool,
+    pid: u32,
+    ct: u64,
 }
 
 impl TempWinws {
     fn start(app: &AppHandle) -> Result<TempWinws, String> {
+        // Блокер до спавна: живой scoped winws/перехват — не наш случай.
+        if let Some(blocker) = crate::process::global_winws_blocker() {
+            return Err(crate::process::global_winws_blocker_message(blocker));
+        }
         let args = temp_winws_args()?;
         // Runtime-копия (не bin\ напрямую): живой temp winws лочит
         // winws.exe/WinDivert64.sys/cygwin1.dll в бандле → reld-release падает
@@ -187,11 +199,16 @@ impl TempWinws {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("временный winws не запустился: {}", e))?;
+        let pid = child.id();
+        let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+        // Владение регистрируем в process.rs — иначе stop_winws_owned отклонит
+        // остановку («владелец сменился»), и Drop не сможет погасить процесс.
+        crate::process::register_temp_winws(pid, ct);
         emit_log(
             app,
             format!(
                 "[WARP] временный winws поднят (PID {}) — пробиваем {} на время регистрации",
-                child.id(),
+                pid,
                 REG_DOMAIN
             ),
         );
@@ -199,26 +216,42 @@ impl TempWinws {
         // осесть перед HTTP. 1.2с могло не хватить — первый ClientHello уходил
         // до того, как фильтр вставал (вклад в инцидент 02:20 20.11).
         std::thread::sleep(Duration::from_millis(3000));
-        Ok(TempWinws { _active: true })
+        Ok(TempWinws { pid, ct })
     }
 }
 
 impl Drop for TempWinws {
     fn drop(&mut self) {
-        // Ошибка очистки не паникуем в Drop — stop_winws сам честно логирует
-        // негрузящуюся службу; файл .sys освободится в штатном сценарии.
-        let _ = crate::process::stop_winws();
-        self._active = false;
+        // Останавливаем ТОЛЬКО свой процесс: чужие каналы/перехват не трогаем.
+        // Ошибку не паникуем — stop_winws_owned сам честно логирует смену
+        // владельца; файл .sys освободится в штатном сценарии.
+        if let Err(e) = crate::process::stop_winws_owned(self.pid, self.ct) {
+            log::warn!("[WARP] временный winws (pid={}) не остановлен: {}", self.pid, e);
+        }
     }
 }
 
 // ---------- Регистрация ----------
 
+/// Реальный порт живого прокси-инстанса (P0, 02-ответ спеца): раньше
+/// `reg_client(true)` фолбэчил на боевой 7897, даже если жива только wg-2
+/// на 7904 — регистрация уходила в мёртвый порт. DPI-канал инстанса не
+/// создаёт и HTTP-прокси не даёт — исключаем явно.
+fn live_proxy_port() -> Option<u16> {
+    crate::proxy_core::live_instance_ids()
+        .into_iter()
+        .filter(|id| crate::channels::instance_kind(id).as_deref() != Some(crate::channels::DPI))
+        .find_map(|id| crate::proxy_core::instance_port(&id))
+}
+
 fn reg_client(proxy: bool) -> Result<reqwest::blocking::Client, String> {
     let mut b = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15));
     if proxy {
+        let port = live_proxy_port().ok_or_else(|| {
+            "живой прокси-инстанс не найден — регистрация через прокси невозможна".to_string()
+        })?;
         b = b.proxy(
-            reqwest::Proxy::all(format!("http://127.0.0.1:{}", crate::proxy_core::instance_port(crate::channels::WARP).unwrap_or(crate::proxy_core::PROXY_PORT)))
+            reqwest::Proxy::all(format!("http://127.0.0.1:{}", port))
                 .map_err(|e| format!("прокси не задан: {}", e))?,
         );
     }
@@ -247,7 +280,9 @@ fn register_warp(app: &AppHandle) -> Result<serde_json::Value, String> {
     })
     .to_string();
 
-    let channel_active = crate::proxy_core::active_channel_id() != "off";
+    // «Канал активен» = есть ЛЮБОЙ живой прокси-инстанс (мульти-ячейки:
+    // primary может быть paid-ячейкой, пока жива wg-ячейка) — 22-ответ.
+    let channel_active = crate::proxy_core::has_live_proxy_instance();
     let winws_running = crate::process::is_winws_running();
     // RAII живёт до конца функции — фильтр активен весь HTTP-разговор.
     let mut _temp: Option<TempWinws> = None;
@@ -362,9 +397,23 @@ pub fn warp_setup(
 создаётся анонимно в 1 клик.",
         )),
         "reset" => {
-            if crate::proxy_core::active_channel_id() == crate::proxy_core::WARP_CHANNEL_ID {
-                return Err(String::from(
-                    "WARP-канал сейчас активен — сначала выключи его, потом сбрасывай учётку",
+            // WARP-учётку используют ТРИ вида каналов (P0, 02-ответ спеца):
+            // WARP (masque), WG (Proton-подписка поверх WARP-выхода) и PSIPHON
+            // (ходит через WARP). Сброс при живом любом из них ломает туннель
+            // на ходу — блокируем честно.
+            let blocking = crate::proxy_core::live_instance_ids().into_iter().find(|id| {
+                matches!(
+                    crate::channels::instance_kind(id).as_deref(),
+                    Some(crate::channels::WARP)
+                        | Some(crate::channels::WG)
+                        | Some(crate::channels::PSIPHON)
+                )
+            });
+            if let Some(id) = blocking {
+                let title = crate::channels::instance_name(&id);
+                return Err(format!(
+                    "Канал «{}» сейчас активен и использует WARP-учётку — сначала выключи его, потом сбрасывай",
+                    title
                 ));
             }
             crate::warp::remove_account()?;
@@ -382,28 +431,31 @@ pub fn warp_setup(
 
 // ---------- Health-гард туннеля (per-instance) ----------
 
-static GUARD_RESTARTING: AtomicBool = AtomicBool::new(false);
 /// Гарды по id ячеек (warp/awg/pawg/psiphon): у каждой свой цикл и свой порт.
 /// Pawg-ячеек может быть несколько (разные WG-креды) — каждая под своим гардом.
-static GUARD_ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Generation-токен (P0, 02-ответ спеца): быстрый stop+start не плодит дубль
+/// гарда, а старый цикл при выходе не снимает запись нового.
+static GUARD_ACTIVE: crate::generation::GenerationTokens = crate::generation::GenerationTokens::new();
 
 fn owner_active(id: &str) -> bool {
-    GUARD_ACTIVE
-        .lock()
-        .map(|a| a.iter().any(|x| x == id))
-        .unwrap_or(false)
+    GUARD_ACTIVE.is_active(id)
+}
+
+/// Жива ли ИМЕННО эта генерация гарда (старый цикл после stop+start — нет).
+fn owner_active_generation(id: &str, generation: u64) -> bool {
+    GUARD_ACTIVE.is_generation_active(id, generation)
 }
 
 /// Trace-проба ЧЕРЕЗ порт конкретного инстанса (ревью спеца п.3): правило
 /// www.cloudflare.com→WARP гоняет запрос через туннель; warp=on отличает
 /// живой туннель от ложного «сеть работает» (запрос ушёл DIRECT'ом).
 fn trace_probe_for(instance_id: &str) -> Result<(String, String), String> {
-    // Порт гарда = порт инстанса-владельца гарда (мульти-инстанс): trace
-    // обязан идти через туннель именно этого канала, боевой 7897 тут может
-    // принадлежать другому каналу юзера.
-    let port = crate::proxy_core::instance_port(instance_id)
-        .or_else(|| crate::channels::port_of(instance_id))
-        .unwrap_or(crate::proxy_core::PROXY_PORT);
+    // Порт гарда = ФАКТИЧЕСКИЙ порт живого инстанса (P0, 02-ответ спеца):
+    // фолбэк на сохранённый порт/боевой 7897 мог увести trace в чужой канал
+    // или в мёртвый порт. Нет живого инстанса — честная ошибка.
+    let port = crate::proxy_core::instance_port(instance_id).ok_or_else(|| {
+        format!("инстанс «{}» не запущен — trace-порт неизвестен", instance_id)
+    })?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .proxy(
@@ -530,41 +582,25 @@ fn probe_healthy(kind: &str, warp: &str, loc: &str) -> Result<(String, String), 
 /// «зелёный» при мёртвом туннеле.
 pub fn start_guard_for(app: AppHandle, instance_id: &str) {
     let id = instance_id.to_string();
-    let already = match GUARD_ACTIVE.lock() {
-        Ok(mut a) => {
-            if a.iter().any(|x| *x == id) {
-                true
-            } else {
-                a.push(id.clone());
-                false
-            }
-        }
-        Err(_) => false,
-    };
-    if already {
+    let Some(generation) = GUARD_ACTIVE.register_if_absent(&id) else {
         return;
-    }
+    };
     crate::warp::WARP_GUARD_ON.store(true, Ordering::SeqCst);
-    std::thread::spawn(move || guard_loop_for(app, id));
+    std::thread::spawn(move || guard_loop_for(app, id, generation));
 }
 
 /// Остановить гард конкретной ячейки. WARP_GUARD_ON гасим только когда живых
 /// гардов не осталось — она общая для всех trace-гардов.
 pub fn stop_guard_for(instance_id: &str) {
-    if let Ok(mut a) = GUARD_ACTIVE.lock() {
-        a.retain(|x| x != instance_id);
-    }
-    let empty = GUARD_ACTIVE.lock().map(|a| a.is_empty()).unwrap_or(true);
-    if empty {
+    GUARD_ACTIVE.stop(instance_id);
+    if GUARD_ACTIVE.is_empty() {
         crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     }
 }
 
 /// Погасить все trace-гарды (полная остановка прокси/выход из приложения).
 pub fn stop_all_guards() {
-    if let Ok(mut a) = GUARD_ACTIVE.lock() {
-        a.clear();
-    }
+    GUARD_ACTIVE.stop_all();
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
 }
 
@@ -577,10 +613,19 @@ pub fn start_guard(app: AppHandle) {
     start_guard_for(app, &owner);
 }
 
-fn guard_loop_for(app: AppHandle, id: String) {
+fn guard_loop_for(app: AppHandle, id: String, generation: u64) {
+    // Локальный счётчик сбоев (P0, 02-ответ спеца): общий `health_fails`
+    // суммировал сбои РАЗНЫХ ячеек и перезапускал здоровую, а чужой успех
+    // сбрасывал счётчик. Теперь сбои считаются только для этого гарда.
+    let mut fails: u64 = 0;
+    // Per-instance restarting: глобальный GUARD_RESTARTING блокировал рестарт
+    // awg/pawg на всё время ротации TR у warp (до 120с).
+    let mut restarting = false;
     loop {
-        // Гард живёт, пока ячейка в активном списке и общий флаг поднят.
-        if !owner_active(&id) || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
+        // Гард живёт, пока жива ЕГО генерация и общий флаг поднят.
+        if !owner_active_generation(&id, generation)
+            || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst)
+        {
             break;
         }
         // Вид ячейки берём из реестра (SSOT kind); порт — у конкретного
@@ -598,7 +643,10 @@ fn guard_loop_for(app: AppHandle, id: String) {
         };
         match probe {
             Ok((warp, loc)) => {
+                fails = 0;
                 crate::warp::health_update(&warp, &loc, true, "", 0);
+                // Стабильность (Этап 4): одно событие на раунд своего гарда.
+                crate::stability::record_probe(&id, true, "");
                 if loc == "RU" && (kind == crate::channels::WARP || kind == crate::channels::AWG) {
                     emit_log(
                         &app,
@@ -607,8 +655,9 @@ fn guard_loop_for(app: AppHandle, id: String) {
                 }
             }
             Err(e) => {
-                let fails = crate::warp::health_fails() + 1;
+                fails = fails.saturating_add(1);
                 crate::warp::health_update("", "", false, &e, fails);
+                crate::stability::record_probe(&id, false, &e);
                 emit_log(
                     &app,
                     format!(
@@ -619,11 +668,8 @@ fn guard_loop_for(app: AppHandle, id: String) {
                         e
                     ),
                 );
-                if fails >= crate::warp::GUARD_FAIL_LIMIT
-                    && GUARD_RESTARTING
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
+                if fails >= crate::warp::GUARD_FAIL_LIMIT && !restarting {
+                    restarting = true;
                     // TR-ротация — только у WARP (masque с нодой-такси TR: медленные
                     // VPS не поднимают MASQUE за 8с, рестарт ядра это не лечит —
                     // нужна другая нода). У AWG/pawg/psiphon такси нет — сразу рестарт.
@@ -645,7 +691,7 @@ fn guard_loop_for(app: AppHandle, id: String) {
                                     ),
                                 );
                                 crate::warp::guard_reset_fails();
-                                GUARD_RESTARTING.store(false, Ordering::SeqCst);
+                                fails = 0;
                                 true
                             }
                             Ok(None) => {
@@ -672,31 +718,28 @@ fn guard_loop_for(app: AppHandle, id: String) {
                             Ok(msg) => emit_log(&app, format!("{} канал перезапущен: {}", tag, msg)),
                             Err(err) => emit_log(&app, format!("{} перезапуск не удался: {}", tag, err)),
                         }
-                        GUARD_RESTARTING.store(false, Ordering::SeqCst);
-                        // Перезапуск гасит СТАРЫЙ гард и поднимает НОВЫЙ — но
-                        // под тем же id: старый поток уже не существует (мы в нём),
-                        // новый не стартует (id уже в GUARD_ACTIVE), этот цикл
-                        // продолжает пробы. Гард restart_instance-а НЕ вызывает
-                        // start_guard_for — рестарт ядра ничего не меняет в гардах.
+                        // После рестарта начинаем счёт заново, иначе следующий
+                        // единичный сбой сразу снова дёргал бы рестарт.
+                        fails = 0;
                     }
+                    restarting = false;
                 }
             }
         }
         // Интервал 45–60с (ревью спеца п.3); спим порциями по 1с, чтобы
         // выключение канала замечалось почти мгновенно.
         for _ in 0..50 {
-            if !owner_active(&id) || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst) {
+            if !owner_active_generation(&id, generation)
+                || !crate::warp::WARP_GUARD_ON.load(Ordering::SeqCst)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    // Снимаем себя из активного списка; общий флаг гасим, если гардов не осталось.
-    if let Ok(mut a) = GUARD_ACTIVE.lock() {
-        a.retain(|x| *x != id);
-    }
-    let empty = GUARD_ACTIVE.lock().map(|a| a.is_empty()).unwrap_or(true);
-    if empty {
+    // Снимаем ТОЛЬКО свою генерацию; запись нового гарда того же id не трогаем.
+    GUARD_ACTIVE.unregister(&id, generation);
+    if GUARD_ACTIVE.is_empty() {
         crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     }
 }
@@ -811,18 +854,20 @@ mod guard_registry_tests {
     /// Шаг 6 PRP «мульти-ячейки»: гард per-instance — учёт по id ячейки;
     /// остановка/удаление одной ячейки не гасит гард чужой. Сам guard_loop
     /// требует AppHandle и живых портов — здесь покрыт реестр владельцев.
-    use super::{owner_active, stop_all_guards, stop_guard_for, GUARD_ACTIVE};
+    use super::{owner_active, owner_active_generation, stop_all_guards, stop_guard_for, GUARD_ACTIVE};
 
     #[test]
     fn guard_owners_tracked_per_instance() {
         stop_all_guards();
-        {
-            let mut a = GUARD_ACTIVE.lock().expect("GUARD_ACTIVE");
-            a.push(String::from("warp"));
-            a.push(String::from("pawg-2"));
-        }
+        let g_warp = GUARD_ACTIVE.register_replace("warp");
+        let _g_pawg = GUARD_ACTIVE.register_replace("pawg-2");
         assert!(owner_active("warp"));
         assert!(owner_active("pawg-2"));
+        assert!(owner_active_generation("warp", g_warp));
+        assert!(
+            !owner_active_generation("warp", g_warp.wrapping_add(1000)),
+            "чужая генерация не должна считаться живой"
+        );
         stop_guard_for("pawg-2");
         assert!(
             !owner_active("pawg-2"),

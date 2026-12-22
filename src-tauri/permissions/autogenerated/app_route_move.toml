@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-route-move"
+description = "Enables the app_route_move command without any pre-configured scope."
+commands.allow = ["app_route_move"]
+
+[[permission]]
+identifier = "deny-app-route-move"
+description = "Denies the app_route_move command without any pre-configured scope."
+commands.deny = ["app_route_move"]

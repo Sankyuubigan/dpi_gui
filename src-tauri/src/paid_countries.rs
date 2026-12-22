@@ -122,7 +122,7 @@ fn secret(id: &str) -> Option<String> {
     }
 }
 
-fn api_get(id: &str, path: &str, timeout: Duration) -> Result<Value, String> {
+pub(crate) fn api_get(id: &str, path: &str, timeout: Duration) -> Result<Value, String> {
     let url = format!("http://127.0.0.1:{}{}", paid_api_port(id), path);
     let mut req = client(timeout)?.get(&url);
     if let Some(s) = secret(id) {

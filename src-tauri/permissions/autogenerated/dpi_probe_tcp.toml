@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dpi-probe-tcp"
+description = "Enables the dpi_probe_tcp command without any pre-configured scope."
+commands.allow = ["dpi_probe_tcp"]
+
+[[permission]]
+identifier = "deny-dpi-probe-tcp"
+description = "Denies the dpi_probe_tcp command without any pre-configured scope."
+commands.deny = ["dpi_probe_tcp"]

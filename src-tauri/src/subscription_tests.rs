@@ -276,14 +276,19 @@ vless://u4@d.example.com:443?security=tls&sni=d.example.com#Mystery%20Node
             .unwrap_or_else(|| panic!("нет группы {}", name))
     };
     let nl = group_by_name("🇳🇱 NL");
-    assert_eq!(nl["type"], "select");
+    // 13-ответ §6: страна — fallback (автопереключение внутри страны), не select.
+    assert_eq!(nl["type"], "fallback");
+    assert_eq!(nl["url"], "https://www.gstatic.com/generate_204");
+    assert_eq!(nl["interval"].as_u64(), Some(180));
     assert_eq!(nl["proxies"][0].as_str(), Some("🇳🇱 NL 1"));
     assert_eq!(nl["proxies"][1].as_str(), Some("NL 2"));
 
     let de = group_by_name("🇩🇪 DE");
+    assert_eq!(de["type"], "fallback");
     assert_eq!(de["proxies"][0].as_str(), Some("DE Berlin"));
 
     let other = group_by_name("Прочее");
+    assert_eq!(other["type"], "fallback");
     assert_eq!(other["proxies"][0].as_str(), Some("Mystery Node"));
 
     let auto = group_by_name("⚡ Авто");

@@ -218,8 +218,9 @@ fn stale_udp_generation_cannot_write_into_restarted_pool() {
     let new_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("new test port")
         .local_addr().expect("new port").port();
     *POOL.lock().expect("old pool") = Some(SourcePortPool::reserve(old_port, old_port).expect("old reserve"));
-    let (source_port, old_generation, socket) = with_pool(SourcePortPool::take_udp).expect("old slot");
-    let old_lease = UdpPortLease::new(socket.into(), source_port, old_generation);
+    let (source_port, old_generation, socket) =
+        with_pool_kind(PoolKind::Live, SourcePortPool::take_udp).expect("old slot");
+    let old_lease = UdpPortLease::new(PoolKind::Live, socket.into(), source_port, old_generation);
     *POOL.lock().expect("new pool") = Some(SourcePortPool::reserve(new_port, new_port).expect("new reserve"));
     let current_generation = POOL.lock().expect("new generation").as_ref().expect("new pool").generation;
     assert_ne!(old_generation, current_generation);

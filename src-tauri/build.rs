@@ -36,8 +36,12 @@ fn main() {
     // browser-команд убил автоген прав init_app/get_config/get_profiles —
     // «профили исчезли»). SSOT списка — generate_handler в main.rs: любая
     // новая команда добавляется СЮДА + allow-* в capabilities/default.json.
-    // browser_ctx_action нужна внешним страницам (remote capability
-    // browser.json), остальные — главному окну (default.json).
+    // browser_* и get_doh_services удалены (22.12.26): их нет в generate_handler
+    // и нет remote-capability browser.json — это были мёртвые записи.
+    // Список ниже обязан совпадать с generate_handler в main.rs; расхождение
+    // ловит cargo-тест acl_check::acl_manifests_match_generate_handler.
+    println!("cargo:rerun-if-changed=src/main.rs");
+    println!("cargo:rerun-if-changed=capabilities/default.json");
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .windows_attributes(windows)
@@ -62,24 +66,13 @@ fn main() {
                 "remove_hosts_entry",
                 "hosts_entries_for_domains",
                 "verify_site_via_ip",
-                "browser_open",
-                "browser_close",
-                "browser_status",
-                "browser_set_bounds",
-                "browser_hide",
-                "browser_show",
-                "browser_apply_mapping",
-                "browser_apply_pick",
-                "browser_ctx_action",
-                "get_doh_services",
                 "grab_cookies",
                 "cookies_status",
                 "cookies_browsers",
                 // Вкладка «Канал» (PRP 18.11.26, редизайн: каналы юзера).
-                // channel_set принимает id канала из реестра (файл yaml или
-                // «__wg__»), не «paid»/«reserve» — хардкод-режимы убраны.
+                // channel_set снят (22-ответ): фронт перешёл на channel_enable(id)
+                // мульти-ячеек, легаси-путь гасил ВСЕ mihomo по имени.
                 "channel_status",
-                "channel_set",
                 "channel_fix_system",
                 // Системный PAC-подхват браузеров — отдельно от per-app правил;
                 // старые routing_status/routing_set_mode групп доменов удалены.
@@ -102,6 +95,41 @@ fn main() {
                 // Плашка «Тест каналов» (21.11.26): живой прогон по каналам.
                 "channel_test_one",
                 "channel_test_all",
+                // Мульти-ячейки каналов (22.12.26): реестр v2, CRUD ячеек,
+                // перехват/PAC/порт на ячейку, подписки и страны платного.
+                "channels_state",
+                "channel_enable",
+                "channel_set_port",
+                "channel_set_pac",
+                "channel_set_intercept",
+                "channel_select_paid_profile",
+                // Стабильность каналов (Этап 4): ручной сброс истории.
+                "stability_reset",
+                // Транспорт голоса Discord (Этап 3): quick scan / deep soak
+                // профиля через тест-стенд и проба живой ячейки по SOCKS5.
+                "profile_voice_quick",
+                "profile_voice_soak",
+                "channel_voice_probe",
+                "channel_add",
+                "channel_rename",
+                "channel_delete",
+                "channel_bind_config",
+                "dpi_probe_tcp",
+                "paid_subscription_add",
+                "paid_subscription_refresh",
+                "paid_countries_list",
+                "paid_country_select",
+                "paid_countries_health",
+                // Per-app правила перехвата (app_routes.json).
+                "app_routes_list",
+                "app_route_add",
+                "app_route_remove",
+                "app_route_set_enabled",
+                "app_route_move",
+                "app_route_resolve",
+                "app_routing_status",
+                "app_routing_start",
+                "app_routing_stop",
             ])),
     )
     .expect("failed to run tauri-build");

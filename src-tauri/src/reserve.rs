@@ -9,7 +9,6 @@
 //! переключение, а гард только честно сообщает статус и рестартует при смерти.
 //! Требование §9: ≤15с на холодный старт, ≤1 провал подряд.
 
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -47,16 +46,19 @@ impl Default for GuardState {
 
 /// Гарды per-instance: у каждой WG-ячейки свой цикл, свой порт/API и свой
 /// счётчик. BTreeMap::new() const-usable (в отличие от HashMap) — статик без
-/// LazyLock. ACTIVE_GUARDS — набор id, чьи циклы сейчас должны жить.
+/// LazyLock. ACTIVE_GUARDS — (id, generation) циклов, которые должны жить:
+/// generation-токен (P1, 02-ответ спеца) не даёт старому циклу снять запись
+/// нового гарда того же id после быстрого stop+start.
 static GUARDS: Mutex<std::collections::BTreeMap<String, GuardState>> =
     Mutex::new(std::collections::BTreeMap::new());
-static ACTIVE_GUARDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ACTIVE_GUARDS: crate::generation::GenerationTokens = crate::generation::GenerationTokens::new();
 
 fn guard_active(id: &str) -> bool {
-    ACTIVE_GUARDS
-        .lock()
-        .map(|a| a.iter().any(|x| x == id))
-        .unwrap_or(false)
+    ACTIVE_GUARDS.is_active(id)
+}
+
+fn guard_active_generation(id: &str, generation: u64) -> bool {
+    ACTIVE_GUARDS.is_generation_active(id, generation)
 }
 
 fn state_file_for(id: &str) -> std::path::PathBuf {
@@ -203,32 +205,39 @@ fn update_exit_cc(client: &reqwest::blocking::Client, app: &AppHandle, id: &str)
     }
 }
 
-fn guard_loop(app: AppHandle, id: String) {
-    load_state(&id);
-    emit_log(&app, format!("Гард PMASQUE «{}» запущен (204-проба каждые 60с, 3 провала → рестарт).", id));
-    let probe = match probe_client(&id) {
+fn guard_loop(app: AppHandle, id: String, generation: u64) {
+    guard_loop_inner(&app, &id, generation);
+    // Любой выход (включая ранние return) снимает ТОЛЬКО свою генерацию:
+    // иначе id навсегда оставался в ACTIVE_GUARDS и повторный старт был no-op.
+    ACTIVE_GUARDS.unregister(&id, generation);
+}
+
+fn guard_loop_inner(app: &AppHandle, id: &str, generation: u64) {
+    load_state(id);
+    emit_log(app, format!("Гард PMASQUE «{}» запущен (204-проба каждые 60с, 3 провала → рестарт).", id));
+    let probe = match probe_client(id) {
         Ok(c) => c,
         Err(e) => {
-            emit_log(&app, format!("Гард «{}» остановлен: {}", id, e));
+            emit_log(app, format!("Гард «{}» остановлен: {}", id, e));
             return;
         }
     };
-    update_exit_cc(&probe, &app, &id);
+    update_exit_cc(&probe, app, id);
 
     let mut fails: u32 = 0;
     loop {
         // Сон в мелких тиках: остановка гарда не ждёт минуту.
         for _ in 0..(HEALTH_INTERVAL.as_secs()) {
-            if !guard_active(&id)
-                || crate::proxy_core::instance_port(&id).is_none()
+            if !guard_active_generation(id, generation)
+                || crate::proxy_core::instance_port(id).is_none()
             {
-                emit_log(&app, format!("Гард PMASQUE «{}» остановлен.", id));
+                emit_log(app, format!("Гард PMASQUE «{}» остановлен.", id));
                 return;
             }
             thread::sleep(Duration::from_secs(1));
         }
-        if !guard_active(&id) {
-            emit_log(&app, format!("Гард PMASQUE «{}» остановлен.", id));
+        if !guard_active_generation(id, generation) {
+            emit_log(app, format!("Гард PMASQUE «{}» остановлен.", id));
             return;
         }
         let mut healthy = true;
@@ -243,40 +252,44 @@ fn guard_loop(app: AppHandle, id: String) {
         }
         if healthy {
             if let Ok(mut guards) = GUARDS.lock() {
-                let g = guards.entry(id.clone()).or_default();
+                let g = guards.entry(id.to_string()).or_default();
                 g.ok = true;
                 g.last_error.clear();
             }
             fails = 0;
-            save_state(&id);
+            // Стабильность (Этап 4): ОДНО событие на раунд (правка 1 спеца) —
+            // не на каждый из 3 внутренних probe_204 (break завышал бы процент).
+            crate::stability::record_probe(id, true, "");
+            save_state(id);
             continue;
         }
         fails += 1;
         if let Ok(mut guards) = GUARDS.lock() {
-            let g = guards.entry(id.clone()).or_default();
+            let g = guards.entry(id.to_string()).or_default();
             g.ok = false;
             g.last_error = format!("204×3 провалов подряд: {}", fails);
         }
-        save_state(&id);
+        crate::stability::record_probe(id, false, "204-проба не прошла");
+        save_state(id);
         if fails >= 3 {
-            emit_log(&app, format!("PMASQUE «{}»: три раунда без 204 — перезапускаю канал.", id));
+            emit_log(app, format!("PMASQUE «{}»: три раунда без 204 — перезапускаю канал.", id));
             // Три раунда без 204 → рестарт ТОЛЬКО этой ячейки (НЕ выбор ноды:
             // в PMASQUE один транспорт, лечить нечего). Счётчик честно пишется
             // в статус. Чужие WG-ячейки не трогаем.
             if let Ok(mut guards) = GUARDS.lock() {
-                let g = guards.entry(id.clone()).or_default();
+                let g = guards.entry(id.to_string()).or_default();
                 g.restarts += 1;
             }
-            save_state(&id);
-            match crate::proxy_core::restart_instance(&app, &id) {
-                Ok(msg) => emit_log(&app, format!("PMASQUE «{}»: канал перезапущен: {}", id, msg)),
-                Err(e) => emit_log(&app, format!("PMASQUE «{}»: перезапуск не удался: {}", id, e)),
+            save_state(id);
+            match crate::proxy_core::restart_instance(app, id) {
+                Ok(msg) => emit_log(app, format!("PMASQUE «{}»: канал перезапущен: {}", id, msg)),
+                Err(e) => emit_log(app, format!("PMASQUE «{}»: перезапуск не удался: {}", id, e)),
             }
             // restart_instance перезапускает ядро той же ячейки и НЕ трогает
             // гард — цикл продолжает наблюдать тот же id/порт.
             fails = 0;
         } else {
-            emit_log(&app, format!("PMASQUE «{}»: раунд провален ({}/3) — повтор через минуту.", id, fails));
+            emit_log(app, format!("PMASQUE «{}»: раунд провален ({}/3) — повтор через минуту.", id, fails));
         }
     }
 }
@@ -284,35 +297,20 @@ fn guard_loop(app: AppHandle, id: String) {
 /// Старт гарда конкретной WG-ячейки (идемпотентно: второй вызов — no-op).
 pub fn start_guard_for(app: AppHandle, instance_id: &str) {
     let id = instance_id.to_string();
-    let already = match ACTIVE_GUARDS.lock() {
-        Ok(mut a) => {
-            if a.iter().any(|x| *x == id) {
-                true
-            } else {
-                a.push(id.clone());
-                false
-            }
-        }
-        Err(_) => false,
-    };
-    if already {
+    let Some(generation) = ACTIVE_GUARDS.register_if_absent(&id) else {
         return;
-    }
-    thread::spawn(move || guard_loop(app, id));
+    };
+    thread::spawn(move || guard_loop(app, id, generation));
 }
 
 /// Остановить гард конкретной ячейки (её выключили/удалили).
 pub fn stop_guard_for(instance_id: &str) {
-    if let Ok(mut a) = ACTIVE_GUARDS.lock() {
-        a.retain(|x| x != instance_id);
-    }
+    ACTIVE_GUARDS.stop(instance_id);
 }
 
 /// Остановить все reserve-гарды (легаси-«off»/выход из GUI).
 pub fn stop_all_guards() {
-    if let Ok(mut a) = ACTIVE_GUARDS.lock() {
-        a.clear();
-    }
+    ACTIVE_GUARDS.stop_all();
 }
 
 /// Совместимость: старт гарда канонической WG-ячейки.
@@ -657,14 +655,39 @@ pub fn wg_creds_import_named(path: &str, name: Option<&str>, app: &AppHandle) ->
     // Единый reconciler (баг №1, ревью спеца 24.11.26): синкает встроенные
     // записи реестра по фактическому состоянию на диске.
     crate::proxy_core::reconcile_builtin_channels(app);
-    // Легаси-файл reserve_profile.yaml (если есть WARP-учётка) — необязательно:
-    // рабочие конфиги ячеек генерируются при включении/рестарте.
-    let _ = generate_reserve_config();
+    // C (22-ответ): честный частичный успех. Креды сохранены — это успех сам
+    // по себе; конфиг резерва генерим только при выполненной готовности WG
+    // (для PMASQUE нужна WARP-учётка). Иначе — `config_generated: false` и
+    // причина в `prerequisite_missing`, без тихого `let _ =`.
+    let readiness = crate::channels::readiness(crate::channels::WG, &json!({ "wg_creds": id }));
+    let (config_generated, prerequisite_missing) = match readiness {
+        Ok(()) => {
+            // Конфиг генерим для ИМЕННО этих кредов (P1, 02-ответ спеца):
+            // generate_reserve_config() брал каноническую запись, и при
+            // нескольких WG-ячейках свежий импорт молча не попадал в конфиг.
+            match generate_reserve_config_for(&id, &reserve_profile_path()) {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            }
+        }
+        Err(e) => (false, Some(e)),
+    };
     emit_log(app, format!(
         "WireGuard-креды «{}» импортированы ({}:{})", name, creds.server, creds.port
     ));
+    if let Some(reason) = &prerequisite_missing {
+        emit_log(app, format!(
+            "Креды «{}» сохранены, но конфиг резерва не сгенерирован: {}",
+            name, reason
+        ));
+    }
     let mut st = wg_creds_status();
     st["created_id"] = json!(id);
+    st["created_name"] = json!(name);
+    st["created_endpoint"] = json!(format!("{}:{}", creds.server, creds.port));
+    st["creds_saved"] = json!(true);
+    st["config_generated"] = json!(config_generated);
+    st["prerequisite_missing"] = json!(prerequisite_missing);
     Ok(st)
 }
 
@@ -749,7 +772,14 @@ pub fn generate_reserve_config_for(creds_id: &str, out_path: &Path) -> Result<Pa
         // В шаблоне ДВА public-key: у MASQUE и у PROTON-WG. PSK — поле
         // WireGuard: ищем его ТОЛЬКО после name: "PROTON-WG", иначе ключ
         // попадёт в masque-outbound и сломается TLS-рукопожатие.
-        let wg_i = lines.iter().position(|l| l.contains("name: \"PROTON-WG\"")).unwrap_or(0);
+        // Честная ошибка, а не вставка PSK в первый попавшийся public-key
+        // (22-ответ, C): без секции PROTON-WG ключ попал бы в masque-outbound.
+        let wg_i = lines
+            .iter()
+            .position(|l| l.contains("name: \"PROTON-WG\""))
+            .ok_or_else(|| String::from(
+                "Шаблон запасного: секция PROTON-WG не найдена — PSK некуда вставить",
+            ))?;
         if let Some(i) = lines.iter().enumerate().skip(wg_i).find_map(|(i, l)| {
             if l.trim_start().starts_with("public-key:") { Some(i) } else { None }
         }) {
@@ -897,18 +927,21 @@ mod guard_per_instance_tests {
     /// Шаг 6 PRP «мульти-ячейки»: reserve-гард per-instance — рестарт только
     /// своей ячейки. guard_loop требует AppHandle/живого порта, поэтому
     /// здесь покрыт реестр активных гардов и раздельные файлы состояния.
-    use super::{guard_active, state_file_for, stop_all_guards, stop_guard_for, ACTIVE_GUARDS, GUARDS};
+    use super::{guard_active, guard_active_generation, state_file_for, stop_all_guards, stop_guard_for, ACTIVE_GUARDS, GUARDS};
 
     #[test]
     fn reserve_guard_owners_and_state_are_per_instance() {
         stop_all_guards();
-        {
-            let mut a = ACTIVE_GUARDS.lock().expect("ACTIVE_GUARDS");
-            a.push(String::from("wg"));
-            a.push(String::from("wg-2"));
-        }
+        let g_wg = ACTIVE_GUARDS.register_replace("wg");
+        let g_wg2 = ACTIVE_GUARDS.register_replace("wg-2");
         assert!(guard_active("wg"));
         assert!(guard_active("wg-2"));
+        assert!(guard_active_generation("wg", g_wg));
+        assert!(
+            !guard_active_generation("wg", g_wg.wrapping_add(1000)),
+            "чужая генерация не должна считаться живой"
+        );
+        let _ = g_wg2;
         stop_guard_for("wg-2");
         assert!(
             !guard_active("wg-2"),

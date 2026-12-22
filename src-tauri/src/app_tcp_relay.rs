@@ -75,11 +75,19 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                 // Предварительная публикация записи БЕЗ job: stop уже видит
                 // cancel+local до spawn; настоящий JoinHandle подставляется
                 // под тем же id ниже (своего потока worker не join'ит).
-                if let Ok(mut jobs) = state.relay_connections.lock() {
-                    jobs.insert(id, crate::app_capture::RelayWorker::pending(
-                        entry_control.try_clone().expect("entry_control pre-clone"),
-                        Arc::clone(&cancel),
-                    ));
+                // try_clone, не expect (P0, 02-ответ спеца): исчерпание хендлов
+                // не должно паниковать поток accept. Без клона pending-запись
+                // просто не публикуется — worker зарегистрируется после spawn.
+                match entry_control.try_clone() {
+                    Ok(pending_control) => {
+                        if let Ok(mut jobs) = state.relay_connections.lock() {
+                            jobs.insert(id, crate::app_capture::RelayWorker::pending(
+                                pending_control,
+                                Arc::clone(&cancel),
+                            ));
+                        }
+                    }
+                    Err(e) => log::debug!("[AppRouting] pending relay clone: {}", e),
                 }
                 let handle_state = Arc::clone(&state);
                 let worker_cancel = Arc::clone(&cancel);
@@ -275,18 +283,21 @@ fn handle_connection(
     // Bounded close-лог (11-ответ §2 п.1): первые 16 завершений сессии на канал
     // + каждое ошибочное (read/write error), без бесконечного шума. По нему видно,
     // что поток ЖИВ (bytes в обе стороны), а не умер на первом ожидании ответа.
+    // 13-ответ §5.3: channel/exe называют владельца потока, а reason несёт
+    // конкретный io::ErrorKind (ConnectionReset vs TimedOut) — иначе по WARN
+    // не понять, чей звонок оборвался и почему.
     let error = stats.has_error();
     let seq = state.relay_closed_counter().saturating_add(1);
     if seq <= 16 || error {
         if error {
             log::warn!(
-                "[AppRouting] relay-close #{} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
-                seq, target, stats.bytes_up, stats.bytes_down,
+                "[AppRouting] relay-close #{} channel={} exe={} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
+                seq, flow.channel, flow.exe, target, stats.bytes_up, stats.bytes_down,
                 started.elapsed().as_millis(), stats.reason());
         } else {
             log::info!(
-                "[AppRouting] relay-close #{} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
-                seq, target, stats.bytes_up, stats.bytes_down,
+                "[AppRouting] relay-close #{} channel={} exe={} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
+                seq, flow.channel, flow.exe, target, stats.bytes_up, stats.bytes_down,
                 started.elapsed().as_millis(), stats.reason());
         }
     }

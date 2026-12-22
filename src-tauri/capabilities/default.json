@@ -38,7 +38,6 @@
     "allow-cookies-status",
     "allow-cookies-browsers",
     "allow-channel-status",
-    "allow-channel-set",
     "allow-channel-fix-system",
     "allow-pac-set",
     "allow-paid-profiles-list",
@@ -63,6 +62,8 @@
     "allow-app-route-add",
     "allow-app-route-remove",
     "allow-app-route-set-enabled",
+    "allow-app-route-move",
+    "allow-app-route-resolve",
     "allow-app-routing-status",
     "allow-app-routing-start",
     "allow-app-routing-stop",
@@ -72,6 +73,14 @@
     "allow-channel-set-port",
     "allow-channel-set-pac",
     "allow-channel-select-paid-profile",
-    "allow-dpi-probe-tcp"
+    "allow-channel-add",
+    "allow-channel-rename",
+    "allow-channel-delete",
+    "allow-channel-bind-config",
+    "allow-dpi-probe-tcp",
+    "allow-stability-reset",
+    "allow-profile-voice-quick",
+    "allow-profile-voice-soak",
+    "allow-channel-voice-probe"
   ]
 }

@@ -276,17 +276,9 @@ pub fn awg_register(app: &AppHandle) -> Result<Value, String> {
     emit_log(app, "[AWG] Учётка зарегистрирована (ключи в AppData, в логи не пишутся).".to_string());
     let _ = acct;
 
-    // Конфиги: awg всегда; pawg — только при наличии кредов Proton.
-    match crate::awg_config::generate_awg_config() {
-        Ok(p) => emit_log(app, format!("[AWG] Конфиг готов: {}", p.display())),
-        Err(e) => emit_log(app, format!("[AWG] Конфиг не сгенерился (канал всё равно в селекторе): {}", e)),
-    }
-    if crate::reserve::load_creds().is_some() {
-        match crate::awg_config::generate_pawg_config() {
-            Ok(p) => emit_log(app, format!("[PAWG] Конфиг готов: {}", p.display())),
-            Err(e) => emit_log(app, format!("[PAWG] Конфиг не сгенерился: {}", e)),
-        }
-    }
+    // Конфиги awg/pawg/psiphon генерирует ЕДИНЫЙ reconciler ниже (SSOT):
+    // дублирующая генерация здесь была вторым источником правды и могла
+    // разойтись с ним (22-ответ).
     // Единый reconciler (баг №1): синкает ВСЕ встроенные каналы по факту.
     // Раньше здесь был только special_channels_sync (AWG/pawg/Psiphon), без
     // WG/WARP — следующий хендлер (например wg_creds_import) мог забыть ресинк.
@@ -482,8 +474,15 @@ fn extract_endpoints_from_conf(text: &str) -> Result<Vec<String>, String> {
 
 /// Сброс AWG: учётка + скан-эндпоинты + конфиги. Активный канал — честный отказ.
 pub fn awg_reset(app: &AppHandle) -> Result<Value, String> {
-    let active = proxy_core::active_channel_id();
-    if active == proxy_core::AWG_CHANNEL_ID || active == proxy_core::PAWG_CHANNEL_ID {
+    // Мульти-ячейки (22-ответ): проверяем ВСЕ живые инстансы по kind, а не
+    // только primary-канал — живая «awg-2»/«pawg-2» тоже держит peer-key.
+    let live_awg = proxy_core::live_instance_ids().into_iter().any(|id| {
+        matches!(
+            crate::channels::instance_kind(&id).unwrap_or_default().as_str(),
+            crate::channels::AWG | crate::channels::PAWG
+        )
+    });
+    if live_awg {
         return Err(String::from(
             "AWG/Proton-over-AWG сейчас активен — сначала выключи канал, потом сбрасывай учётку",
         ));

@@ -43,6 +43,51 @@ fn verdict_from_http(r: &diagnostics_probe::HttpResult) -> (bool, String) {
     }
 }
 
+/// D1 (22-ответ, этап 3.1): единая точка отказа теста профилей ДО запуска
+/// winws. Вынесена из `test_single_profile`, чтобы юнит-тест мог проверить
+/// отказ без Wry-AppHandle (mock_app даёт MockRuntime, а start_winws_quiet
+/// принимает AppHandle<Wry>).
+pub fn profile_test_preflight() -> Result<(), String> {
+    match process::global_winws_blocker() {
+        Some(blocker) => Err(process::global_winws_blocker_message(blocker)),
+        None => Ok(()),
+    }
+}
+
+/// RAII-остановка тестового winws (P1, 02-ответ спеца): любой выход из
+/// `test_single_profile` (ранний return, `?`, паника) гасит ТОЛЬКО свой
+/// процесс по (pid, creation_time) и не трогает живой канал юзера.
+struct OwnedWinwsGuard {
+    pid: u32,
+    ct: u64,
+}
+
+impl OwnedWinwsGuard {
+    fn new(pid: u32, ct: u64) -> Self {
+        Self { pid, ct }
+    }
+
+    /// Явная остановка (финализация теста). Повторный Drop — no-op.
+    fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if self.pid == 0 && self.ct == 0 {
+            return;
+        }
+        let _ = process::stop_winws_owned(self.pid, self.ct);
+        self.pid = 0;
+        self.ct = 0;
+    }
+}
+
+impl Drop for OwnedWinwsGuard {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
 pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_filter: bool) -> Result<ProfileTestOutcome, String> {
     let started = Instant::now();
     let target_url = if !url.starts_with("http") { format!("https://{}", url) } else { url.to_string() };
@@ -62,6 +107,10 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
         return Ok(cancelled("остановлено до запуска профиля"));
     }
 
+    // D1 (22-ответ): при живом DPI-канале/перехвате тест обязан отказать
+    // СРАЗУ одним кодом, а не 48 одинаковыми ошибками spawn_winws.
+    profile_test_preflight()?;
+
     if let Err(e) = process::start_winws_quiet(app.clone(), profile_name, game_filter) {
         return Ok(ProfileTestOutcome {
             name: profile_name.to_string(),
@@ -71,6 +120,11 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
             elapsed_ms: started.elapsed().as_millis() as u64,
         });
     }
+    // Тест гасит ТОЛЬКО свой процесс по (pid, ct): глобальный stop_winws()
+    // снёс бы живой DPI-канал юзера (22-ответ, этап 3.2). RAII-гард
+    // гарантирует остановку на любом пути выхода.
+    let (test_pid, test_ct) = process::owned_winws();
+    let guard = OwnedWinwsGuard::new(test_pid, test_ct);
 
     // Даем WinDivert время на перехват трафика. Сон кусочками с проверкой
     // флага: тест рулит winws, «Стоп» не должен ждать лишних секунд.
@@ -80,7 +134,7 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
     let warmup_chunks = if profile_uses_zapret2(profile_name) { 16 } else { 8 };
     for _ in 0..warmup_chunks {
         if cancel::is_cancelled(cancel::PROFILE_TEST) {
-            let _ = process::stop_winws();
+            guard.stop();
             return Ok(cancelled("остановлено во время прогрева WinDivert"));
         }
         thread::sleep(Duration::from_millis(250));
@@ -112,7 +166,7 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
     // Финализация обязательна: тест сам поднимал winws — отменённый тест не
     // оставляет обход висеть. Факт отмены фиксируем ДО глушения.
     let was_cancelled = cancel::is_cancelled(cancel::PROFILE_TEST);
-    let _ = process::stop_winws();
+    guard.stop();
     if was_cancelled {
         return Ok(cancelled("остановлено во время пробы"));
     }
@@ -142,4 +196,36 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
         detail,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod d1_preflight_tests {
+    use super::*;
+
+    /// Этап 3.2: при scoped winws DPI-канала тест обязан отказать кодом
+    /// DPI_CHANNEL_ACTIVE и НЕ трогать владельца (scope/pid) — иначе отказ
+    /// сам сломал бы живой канал.
+    #[test]
+    fn preflight_refuses_when_dpi_owns_scoped_winws_and_keeps_owner_state() {
+        let prev_scope = process::winws_scope();
+        let prev_pid = process::winws_child_pid_for_test();
+        process::set_winws_scope_for_test(process::WinwsScope::BoundedDirectPorts);
+        let res = profile_test_preflight();
+        let scope_after = process::winws_scope();
+        let pid_after = process::winws_child_pid_for_test();
+        process::set_winws_scope_for_test(prev_scope);
+        let err = res.expect_err("scoped winws DPI-канала обязан блокировать тест");
+        assert!(err.starts_with(process::DPI_CHANNEL_ACTIVE), "err={err}");
+        assert_eq!(scope_after, process::WinwsScope::BoundedDirectPorts);
+        assert_eq!(pid_after, prev_pid);
+    }
+
+    /// Фронт распознаёт отказ по префиксу — коды обязаны быть в начале текста.
+    #[test]
+    fn blocker_messages_start_with_their_codes() {
+        assert!(process::global_winws_blocker_message(process::GlobalWinwsBlocker::DpiChannelActive)
+            .starts_with(process::DPI_CHANNEL_ACTIVE));
+        assert!(process::global_winws_blocker_message(process::GlobalWinwsBlocker::AppCaptureActive)
+            .starts_with(process::APP_CAPTURE_ACTIVE));
+    }
 }

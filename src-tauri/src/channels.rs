@@ -355,13 +355,20 @@ fn is_v2(v: &Value) -> bool {
 }
 
 /// Загрузка с терпимостью: v1 мигрируется в памяти (на диск — ensure_v2_on_disk
-/// при старте), битый JSON → дефолты.
+/// при старте), битый JSON → дефолты + копия файла `channels.corrupt.bak.json`
+/// (иначе следующая запись молча затрёт конфиг юзера без следов).
 pub fn load_state() -> Value {
     let path = state_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return defaults();
     };
     let Ok(saved) = serde_json::from_str::<Value>(&text) else {
+        let backup = path.with_extension("corrupt.bak.json");
+        let _ = std::fs::write(&backup, &text);
+        log::warn!(
+            "[Канал] channels.json повреждён — работаем на дефолтах, копия сохранена в {}",
+            backup.display()
+        );
         return defaults();
     };
     if is_v2(&saved) {
@@ -644,19 +651,22 @@ fn validate_name(st: &Value, name: &str, except_id: Option<&str>) -> Result<Stri
     Ok(name.to_string())
 }
 
-fn allocate_instance_id(st: &Value, kind: &str) -> String {
+fn allocate_instance_id(st: &Value, kind: &str) -> Result<String, String> {
     let map = st.get("instances").and_then(|v| v.as_object());
     let used = |id: &str| map.map(|m| m.contains_key(id)).unwrap_or(false);
     if !used(kind) {
-        return kind.to_string();
+        return Ok(kind.to_string());
     }
     for n in 2..1000 {
         let id = format!("{}-{}", kind, n);
         if !used(&id) {
-            return id;
+            return Ok(id);
         }
     }
-    format!("{}-{}", kind, crate::reserve::creds_ids().len() + 1)
+    Err(format!(
+        "достигнут лимит ячеек «{}» (999) — удали ненужную ячейку",
+        title_of(kind)
+    ))
 }
 
 fn allocate_slot(st: &Value, kind: &str, id: &str) -> Result<u16, String> {
@@ -678,6 +688,11 @@ fn allocate_slot(st: &Value, kind: &str, id: &str) -> Result<u16, String> {
     Err("достигнут лимит ячеек каналов (32 relay-слота) — удали ненужную ячейку".into())
 }
 
+/// Порты служебных стендов, которые не должны достаться ячейке канала:
+/// 7910/9110/7911 — bootstrap mini-mihomo AWG/psiphon (psiphon.rs),
+/// 10819 — aether-bootstrap SOCKS, 7920/9120 — тест-стенд каналов.
+const SERVICE_PORTS: [u16; 6] = [7910, 9110, 7911, 10819, 7920, 9120];
+
 fn allocate_port(st: &Value, kind: &str) -> Result<u16, String> {
     let desc = descriptor(kind).ok_or_else(|| format!("неизвестный тип канала «{}»", kind))?;
     let used: Vec<u16> = instance_ids(st)
@@ -690,11 +705,13 @@ fn allocate_port(st: &Value, kind: &str) -> Result<u16, String> {
         .filter(|p| *p != 0)
         .collect();
     for port in 7897u16..65000u16 {
-        if used.contains(&port) {
+        if used.contains(&port) || SERVICE_PORTS.contains(&port) {
             continue;
         }
         if desc.has_mihomo_api
-            && (used.contains(&api_port(port)) || port.checked_sub(1200).map(|p| used.contains(&p)).unwrap_or(false))
+            && (used.contains(&api_port(port))
+                || SERVICE_PORTS.contains(&api_port(port))
+                || port.checked_sub(1200).map(|p| used.contains(&p)).unwrap_or(false))
         {
             continue;
         }
@@ -707,6 +724,13 @@ fn allocate_port(st: &Value, kind: &str) -> Result<u16, String> {
 
 /// Создать ячейку множественного типа (имя + привязанный конфиг). Возвращает id.
 pub fn add_instance(kind: &str, name: &str, config: Value) -> Result<String, String> {
+    let _tx = channel_config_tx()?;
+    add_instance_inner(kind, name, config)
+}
+
+/// Тело без транзакционного лока: вызывать только под `channel_config_tx()`
+/// (или из другой `*_inner`-функции, уже владеющей локом).
+fn add_instance_inner(kind: &str, name: &str, config: Value) -> Result<String, String> {
     let desc = descriptor(kind).ok_or_else(|| format!("неизвестный тип канала «{}»", kind))?;
     if !is_multi(kind) {
         return Err(format!(
@@ -717,7 +741,7 @@ pub fn add_instance(kind: &str, name: &str, config: Value) -> Result<String, Str
     let config = normalize_config(kind, &config)?;
     let mut st = load_state();
     let name = validate_name(&st, name, None)?;
-    let id = allocate_instance_id(&st, kind);
+    let id = allocate_instance_id(&st, kind)?;
     let slot = allocate_slot(&st, kind, &id)?;
     let port = allocate_port(&st, kind)?;
     let inst = json!({
@@ -743,6 +767,14 @@ pub fn add_instance(kind: &str, name: &str, config: Value) -> Result<String, Str
 }
 
 pub fn rename_instance(id: &str, name: &str) -> Result<(), String> {
+    let _tx = channel_config_tx()?;
+    rename_instance_inner(id, name)
+}
+
+/// Переименование ВКЛЮЧЁННОЙ ячейки разрешено намеренно: идентичность канала —
+/// неизменяемый `id` (порты/конфиг/правила привязаны к нему), а `name` — только
+/// подпись в UI. Поэтому гейта `enabled` здесь нет.
+fn rename_instance_inner(id: &str, name: &str) -> Result<(), String> {
     let mut st = load_state();
     let Some(kind) = instance_kind_in(&st, id) else {
         return Err(format!("канал «{}» не найден", id));
@@ -763,6 +795,11 @@ pub fn rename_instance(id: &str, name: &str) -> Result<(), String> {
 
 /// Сменить привязку конфига ячейки (платный профиль / WG-креды).
 pub fn bind_config(id: &str, key: &str, value: &str) -> Result<(), String> {
+    let _tx = channel_config_tx()?;
+    bind_config_inner(id, key, value)
+}
+
+fn bind_config_inner(id: &str, key: &str, value: &str) -> Result<(), String> {
     let mut st = load_state();
     let Some(kind) = instance_kind_in(&st, id) else {
         return Err(format!("канал «{}» не найден", id));
@@ -789,7 +826,12 @@ pub fn bind_config(id: &str, key: &str, value: &str) -> Result<(), String> {
         return Err(format!("канал «{}» не найден", id));
     };
     inst["config"] = config;
-    save_state(&st)
+    save_state(&st)?;
+    // Сменилась привязка конфига — поведение канала другое, история
+    // стабильности к нему больше не относится (правка 7 спеца).
+    crate::stability::reset_on_config_change(id);
+    crate::node_stability::reset(id);
+    Ok(())
 }
 
 /// Гейты удаления ячейки: выключена, не выбрана для PAC, не упомянута в правилах.
@@ -810,8 +852,31 @@ fn instance_delete_guard(st: &Value, id: &str, referenced: bool) -> Result<(), S
     Ok(())
 }
 
+/// Предварительная проверка гейтов удаления (22-ответ): команда удаления
+/// обязана сначала проверить гейты, и только потом гасить перехват ячейки —
+/// иначе отказ «сначала выключи канал» оставляет ячейку с уже снятым
+/// intercept. `remove_instance` повторяет гейты под транзакцией (TOCTOU).
+pub fn can_delete(id: &str) -> Result<(), String> {
+    let st = load_state();
+    let Some(kind) = instance_kind_in(&st, id) else {
+        return Err(format!("канал «{}» не найден", id));
+    };
+    if !is_multi(&kind) {
+        return Err(format!(
+            "канал «{}» одиночный — удалить его нельзя",
+            title_of(&kind)
+        ));
+    }
+    instance_delete_guard(&st, id, crate::app_routing::channel_referenced(id))
+}
+
 /// Удалить ячейку множественного типа (выключенную и не упомянутую в правилах/PAC).
 pub fn remove_instance(id: &str) -> Result<(), String> {
+    let _tx = channel_config_tx()?;
+    remove_instance_inner(id)
+}
+
+fn remove_instance_inner(id: &str) -> Result<(), String> {
     let mut st = load_state();
     let Some(kind) = instance_kind_in(&st, id) else {
         return Err(format!("канал «{}» не найден", id));
@@ -829,7 +894,11 @@ pub fn remove_instance(id: &str) -> Result<(), String> {
     if let Some(order) = st.get_mut("order").and_then(|v| v.as_array_mut()) {
         order.retain(|x| x.as_str() != Some(id));
     }
-    save_state(&st)
+    save_state(&st)?;
+    // Ячейки больше нет: пробер стоп, запись истории удалена (правка 7).
+    crate::stability::forget(id);
+    crate::node_stability::forget(id);
+    Ok(())
 }
 
 // ===================== Флаги, порты, PAC, режимы =====================
@@ -922,6 +991,12 @@ pub fn state() -> Value {
         if kind == WG {
             card["reserve"] = crate::reserve::guard_status_for(&id);
         }
+        // Стабильность (Этап 4): снимок из in-memory кэша, без диска на poll.
+        card["stability"] = crate::stability::snapshot(&id);
+        // Стабильность нод (Этап 5): только paid — history из mihomo /proxies.
+        if kind == PAID {
+            card["node_stability"] = crate::node_stability::snapshot(&id);
+        }
         cards.push(card);
     }
 
@@ -953,6 +1028,33 @@ pub fn state() -> Value {
 }
 
 /// Включить/выключить ЯЧЕЙКУ. Гейты — ДО остановки живого канала (AGENTS §8).
+/// P4 (02-ответ, вариант А): PAWG-ячейки делят одну AWG-учётку Cloudflare
+/// (endpoint + `ip: 172.16.0.2`), два одновременных туннеля перебивают
+/// handshake друг другу. Возвращаем имя другой живой/включённой pawg-ячейки.
+/// Per-cell AWG-аккаунт (вариант Б) — отдельная долгосрочная задача.
+fn pawg_conflict(before: &Value, id: &str) -> Option<String> {
+    let instances = before.get("instances").and_then(|v| v.as_object())?;
+    let live = crate::proxy_core::live_instance_ids();
+    for (other_id, inst) in instances {
+        if other_id == id {
+            continue;
+        }
+        if inst.get("kind").and_then(|v| v.as_str()) != Some(PAWG) {
+            continue;
+        }
+        let enabled = inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        if enabled || live.iter().any(|x| x == other_id) {
+            return Some(
+                inst.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(other_id)
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
 pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, String> {
     let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
     // Reconcile ДО config lock (12-ответ).
@@ -966,6 +1068,16 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
     if on {
         let config = inst.get("config").cloned().unwrap_or_else(|| json!({}));
         readiness(desc.id, &config)?;
+        // P4 (02-ответ, вариант А): две PAWG-ячейки на одной AWG-учётке
+        // Cloudflare перебивают handshake друг другу — вторую не включаем.
+        if desc.id == PAWG {
+            if let Some(other) = pawg_conflict(&before, id) {
+                return Err(format!(
+                    "PAWG-ячейки пока делят одну AWG-учётку Cloudflare; выключи «{}» или дождись per-cell регистрации",
+                    other
+                ));
+            }
+        }
     }
 
     if !on && desc.id == DPI {
@@ -973,7 +1085,22 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
         crate::dpi_channel::stop_bounded()?;
         crate::proxy_core::channel_enable_id(app, id, on)?;
     } else {
-        crate::proxy_core::channel_enable_id(app, id, on)?;
+        match crate::proxy_core::channel_enable_id(app, id, on) {
+            Ok(_) => {}
+            // P2 (02-ответ спеца): adopted scoped winws + сбой in-process
+            // перехвата возвращает Err при ЖИВОМ транспорте (phase=Running).
+            // Писать enabled=false поверх работающего обхода нельзя — статус
+            // честно остаётся включённым, а причина уходит в лог.
+            Err(e) if on && desc.id == DPI && crate::dpi_channel::owns_transport() => {
+                log::warn!("[DPI] включение вернуло ошибку, но транспорт жив: {}", e);
+                let _ = tauri::Emitter::emit(
+                    app,
+                    "log",
+                    format!("[DPI] канал работает, но не всё поднялось: {}", e),
+                );
+            }
+            Err(e) => return Err(e),
+        }
     }
     let mut next = load_state();
     if let Some(entry) = next.get_mut("instances").and_then(|v| v.get_mut(id)) {
@@ -1006,16 +1133,19 @@ fn persist_enabled_or_rollback(
 
 /// Чекбокс перехвата ячейки (желаемое состояние в channels.json).
 pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
-    let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    if !desc.supports_intercept {
-        return Err(format!("у канала «{}» нет пути перехвата программ", desc.title));
+    {
+        let _tx = channel_config_tx()?;
+        let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+        if !desc.supports_intercept {
+            return Err(format!("у канала «{}» нет пути перехвата программ", desc.title));
+        }
+        let mut st = load_state();
+        if find_instance(&st, id).is_none() {
+            return Err(format!("канал «{}» не найден", id));
+        }
+        st["instances"][id]["intercept"] = json!(on);
+        save_state(&st)?;
     }
-    let mut st = load_state();
-    if find_instance(&st, id).is_none() {
-        return Err(format!("канал «{}» не найден", id));
-    }
-    st["instances"][id]["intercept"] = json!(on);
-    save_state(&st)?;
     Ok(state())
 }
 
@@ -1057,34 +1187,40 @@ fn set_port_inner(id: &str, port: u16) -> Result<Value, String> {
 /// Канал «для браузеров» (PAC): пустая строка = выключить подхват.
 pub fn set_pac(id: &str) -> Result<Value, String> {
     let id = id.trim();
-    if !id.is_empty() {
-        let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-        if !desc.supports_pac {
-            return Err(format!(
-                "«{}» не входит в автоматическую PAC-маршрутизацию",
-                desc.title
-            ));
+    {
+        let _tx = channel_config_tx()?;
+        if !id.is_empty() {
+            let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+            if !desc.supports_pac {
+                return Err(format!(
+                    "«{}» не входит в автоматическую PAC-маршрутизацию",
+                    desc.title
+                ));
+            }
+            let st = load_state();
+            if find_instance(&st, id).is_none() {
+                return Err(format!("канал «{}» не найден", id));
+            }
         }
-        let st = load_state();
-        if find_instance(&st, id).is_none() {
-            return Err(format!("канал «{}» не найден", id));
-        }
+        let mut st = load_state();
+        st["pac_instance"] = json!(id);
+        save_state(&st)?;
     }
-    let mut st = load_state();
-    st["pac_instance"] = json!(id);
-    save_state(&st)?;
     Ok(state())
 }
 
 /// Выбранный профиль платного канала (легаси-команда): привязать к ячейке
-/// «paid», создав её при необходимости.
+/// «paid», создав её при необходимости. Одна транзакция на обе ветки.
 pub fn set_paid_profile(profile: &str) -> Result<Value, String> {
     let profile = profile.trim();
-    let st = load_state();
-    if find_instance(&st, PAID).is_some() {
-        bind_config(PAID, "paid_profile", profile)?;
-    } else {
-        add_instance(PAID, title_of(PAID), json!({ "paid_profile": profile }))?;
+    {
+        let _tx = channel_config_tx()?;
+        let st = load_state();
+        if find_instance(&st, PAID).is_some() {
+            bind_config_inner(PAID, "paid_profile", profile)?;
+        } else {
+            add_instance_inner(PAID, title_of(PAID), json!({ "paid_profile": profile }))?;
+        }
     }
     Ok(state())
 }
@@ -1268,19 +1404,57 @@ mod tests {
             false,
             "",
         );
-        assert_eq!(allocate_instance_id(&st, PAID), "paid");
+        assert_eq!(allocate_instance_id(&st, PAID).unwrap(), "paid");
         assert_eq!(allocate_slot(&st, PAID, "paid").unwrap(), 0);
         let p = allocate_port(&st, PAID).unwrap();
         assert_eq!(p, 7897);
         st["instances"]["paid"] = base_instance(PAID, "A", 0, p, json!({"paid_profile": "x.yaml"}));
         st["order"] = json!(["paid", "dpi", "warp", "awg", "psiphon"]);
-        assert_eq!(allocate_instance_id(&st, PAID), "paid-2");
+        assert_eq!(allocate_instance_id(&st, PAID).unwrap(), "paid-2");
         assert_eq!(allocate_slot(&st, PAID, "paid-2").unwrap(), 7);
         let p2 = allocate_port(&st, PAID).unwrap();
         assert_ne!(p2, p);
         assert_ne!(p2, api_port(p));
         assert_ne!(p2, DPI_DEFAULT_SOCKS_PORT);
         assert_ne!(p2, crate::pac_server::PAC_PORT);
+    }
+
+    #[test]
+    fn allocate_port_never_takes_service_ports() {
+        let mut st = migrate_v1_with(
+            &json!({"channels": {}, "paid_profile": "", "pac_channel": ""}),
+            false,
+            false,
+            "",
+        );
+        // Занимаем все порты ниже служебных — аллокатор обязан перепрыгнуть
+        // 7910/9110/7911/10819/7920/9120 и их api-пару (port+1200).
+        let mut used = Vec::new();
+        for port in 7897u16..7910 {
+            used.push(port);
+        }
+        for port in 7912u16..10820 {
+            if port != 9110 && port != 9120 {
+                used.push(port);
+            }
+        }
+        let ids: Vec<String> = (0..used.len())
+            .map(|n| {
+                let id = format!("paid-{}", n + 2);
+                st["instances"][&id] = base_instance(
+                    PAID,
+                    &format!("K{}", n),
+                    (7 + n) as u16,
+                    used[n],
+                    json!({"paid_profile": "x.yaml"}),
+                );
+                id
+            })
+            .collect();
+        st["order"] = json!(ids);
+        let p = allocate_port(&st, PAID).unwrap();
+        assert!(!SERVICE_PORTS.contains(&p), "порт {} служебный", p);
+        assert!(!SERVICE_PORTS.contains(&api_port(p)), "api-порт {} служебный", api_port(p));
     }
 
     #[test]
@@ -1355,6 +1529,24 @@ mod tests {
         assert!(error.contains("сбой сохранения"));
         assert!(error.contains("worker ещё жив"));
         assert!(!error.contains("возвращён в прежнее состояние"));
+    }
+
+    #[test]
+    fn pawg_conflict_blocks_second_enabled_cell() {
+        let st = json!({"instances": {
+            "pawg": {"kind": "pawg", "name": "AWG WARP", "enabled": true},
+            "pawg-2": {"kind": "pawg", "name": "AWG WARP 2", "enabled": false},
+            "paid-2": {"kind": "paid", "name": "Платный 2", "enabled": true}
+        }});
+        assert_eq!(pawg_conflict(&st, "pawg-2").as_deref(), Some("AWG WARP"));
+        // Первую при включении вторая (выключенная) не блокирует.
+        assert_eq!(pawg_conflict(&st, "pawg"), None);
+        // Выключенная соседка не конфликт; другой тип (paid) не в счёт.
+        let off = json!({"instances": {
+            "pawg": {"kind": "pawg", "enabled": false},
+            "pawg-2": {"kind": "pawg", "enabled": false}
+        }});
+        assert_eq!(pawg_conflict(&off, "pawg-2"), None);
     }
 
     #[test]

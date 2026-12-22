@@ -27,7 +27,8 @@ serde_json = "1.0"
 # Структурный патчер платного профиля (Этап A 19.11.26): якоря/алиасы и любые
 # вложенности переживает парсер — построчный патч на них хрупок (инцидент 19.11).
 serde_yaml = "0.9"
-reqwest = { version = "0.12", features = ["blocking"] }
+# "socks" — fetch подписки через DPI-канал (socks5h, 22-ответ B2).
+reqwest = { version = "0.12", features = ["blocking", "socks"] }
 headless_chrome = { version = "1.0", features = ["fetch"] }
 sysinfo = "0.32"
 dirs = "5.0"

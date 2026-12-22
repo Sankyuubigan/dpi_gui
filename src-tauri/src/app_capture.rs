@@ -104,6 +104,10 @@ pub struct RelayFlow {
     pub remote_ip: [u8; 4],
     pub remote_port: u16,
     pub channel: String,
+    /// Basename exe-владельца потока (13-ответ §5.3): relay-close WARN должен
+    /// называть приложение, а не только target — иначе по логу не понять,
+    /// чей звонок/поток оборвался.
+    pub exe: String,
     pub last_seen: Instant,
 }
 
@@ -136,6 +140,9 @@ pub struct CaptureState {
     owner_missing_samples: Mutex<Vec<String>>,
     /// IPv6-пакеты без атрибуции owner (exe basename), cap 16 (11-ответ Q3).
     unmatched_ipv6_exes: Mutex<std::collections::HashSet<String>>,
+    /// IPv6-пакеты, где owner-PID не найден вовсе (H, 22-ответ): отдельно от
+    /// exe-набора, чтобы не мусорить его строками «pid=17:…».
+    ipv6_unresolved: Mutex<std::collections::HashSet<String>>,
     /// Короткий кэш атрибуции AF_INET6 по (proto,sport): полные таблицы TCP6/UDP6
     /// не опрашиваем на каждый IPv6-пакет одного потока (TTL 1с).
     ipv6_owner_cache: Mutex<HashMap<(u8, u16), (Instant, Option<u32>)>>,
@@ -171,6 +178,10 @@ pub struct CaptureStats {
     /// Отказы upstream: DPI connect_tcp / SOCKS CONNECT / UDP open/send
     /// (11-ответ Q10). Показывается в Panels рядом с matched_route/relay_reply.
     pub upstream_errors: u64,
+    /// Отказы SOCKS5 UDP ASSOCIATE (13-ответ §5.4 п.5): mihomo-канал не поднял
+    /// UDP-релей или датаграмма не ушла. >0 = голос Discord/QUIC через этот
+    /// канал не работают — UI обязан сказать это явно, а не молчать.
+    pub udp_associate_errors: u64,
 }
 
 impl CaptureState {
@@ -190,6 +201,7 @@ impl CaptureState {
             relay_closed: AtomicU64::new(0),
             owner_missing_samples: Mutex::new(Vec::new()),
             unmatched_ipv6_exes: Mutex::new(std::collections::HashSet::new()),
+            ipv6_unresolved: Mutex::new(std::collections::HashSet::new()),
             ipv6_owner_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -219,14 +231,22 @@ impl CaptureState {
     pub fn remember_flow_ch(
         &self, key: FlowKey, local_port: u16, remote: (IpAddr, u16), channel: String,
     ) -> RelayFlow {
+        self.remember_flow_full(key, local_port, remote, channel, String::new())
+    }
+
+    /// Полная запись потока: канал + basename exe-владельца (для relay-close).
+    pub fn remember_flow_full(
+        &self, key: FlowKey, local_port: u16, remote: (IpAddr, u16), channel: String,
+        exe: String,
+    ) -> RelayFlow {
         let remote_port = remote.1;
         let IpAddr::V4(remote) = remote.0 else { return RelayFlow {
             client_ipv4: key.1, local_port, remote_ip: [0; 4], remote_port,
-            channel, last_seen: Instant::now(),
+            channel, exe, last_seen: Instant::now(),
         }; };
         let flow = RelayFlow {
             client_ipv4: key.1, local_port, remote_ip: remote.octets(), remote_port,
-            channel, last_seen: Instant::now(),
+            channel, exe, last_seen: Instant::now(),
         };
         if let Ok(mut map) = self.flows.lock() {
             let cutoff = Instant::now() - Duration::from_secs(FLOW_IDLE_SECS);
@@ -238,6 +258,12 @@ impl CaptureState {
 
     /// Точное соответствие TCP/UDP identity + remote endpoint. Особенно важно
     /// для одного Chromium UDP-сокета с STUN, QUIC и voice одновременно.
+    ///
+    /// ОГРАНИЧЕНИЕ NAT (P1, 02-ответ спеца): ключ строится по адресу/порту,
+    /// которые видел перехватчик ДО NAT. Если пакет уже прошёл NAT (или
+    /// приложение сменило локальный порт между записью и ответом), точного
+    /// совпадения не будет — вызывающий код обязан иметь фолбэк
+    /// (`find_by_client`), а не считать None фатальной ошибкой.
     pub fn find_exact_flow(
         &self, proto: u8, client_ip: [u8; 4], client_port: u16, remote_ip: [u8; 4],
     ) -> Option<RelayFlow> {
@@ -326,16 +352,38 @@ impl CaptureState {
                 pid
             }
         };
-        let exe = pid.and_then(crate::process_owner::exe_path_by_pid)
-            .map(|exe| exe.replace('/', "\\").rsplit('\\').next().unwrap_or("?").to_string())
-            .unwrap_or_else(|| format!("pid={:?}:{}:{}", proto, sport, dport));
-        if let Ok(mut set) = self.unmatched_ipv6_exes.lock() {
-            if set.len() < 16 || set.contains(&exe) { set.insert(exe); }
+        // H (22-ответ): метка протокола — tcp/udp, а не номер (раньше `pid={:?}`
+        // печатал proto). Без PID — отдельный набор ipv6_unresolved, чтобы
+        // ipv6_exes не забивался строками «pid=17:…».
+        let p = if proto == 6 { "tcp" } else if proto == 17 { "udp" } else { "?" };
+        match pid {
+            Some(pid) => {
+                let exe = crate::process_owner::exe_path_by_pid(pid)
+                    .map(|exe| exe.replace('/', "\\").rsplit('\\').next().unwrap_or("?").to_string())
+                    .unwrap_or_else(|| format!("pid={}(no_path):{}:{}:{}", pid, p, sport, dport));
+                if let Ok(mut set) = self.unmatched_ipv6_exes.lock() {
+                    if set.len() < 16 || set.contains(&exe) { set.insert(exe); }
+                }
+            }
+            None => {
+                let key = format!("no_pid:{}:{}:{}", p, sport, dport);
+                if let Ok(mut set) = self.ipv6_unresolved.lock() {
+                    if set.len() < 16 || set.contains(&key) { set.insert(key); }
+                }
+            }
         }
     }
 
     pub fn unmatched_ipv6_exes(&self) -> Vec<String> {
         self.unmatched_ipv6_exes.lock().map(|set| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort_unstable();
+            v
+        }).unwrap_or_default()
+    }
+
+    pub fn ipv6_unresolved(&self) -> Vec<String> {
+        self.ipv6_unresolved.lock().map(|set| {
             let mut v: Vec<String> = set.iter().cloned().collect();
             v.sort_unstable();
             v
@@ -351,8 +399,11 @@ impl CaptureState {
 
     fn ipv6_suffix(&self) -> String {
         let exes = self.unmatched_ipv6_exes();
-        if exes.is_empty() { String::new() }
-        else { format!(" ipv6_exes=[{}]", exes.join(",")) }
+        let unresolved = self.ipv6_unresolved();
+        let mut out = String::new();
+        if !exes.is_empty() { out.push_str(&format!(" ipv6_exes=[{}]", exes.join(","))); }
+        if !unresolved.is_empty() { out.push_str(&format!(" ipv6_unresolved=[{}]", unresolved.join(","))); }
+        out
     }
 
     /// Для UDP ответ с реального source создаёт exact reverse mapping; не
@@ -451,7 +502,10 @@ impl CaptureState {
         });
         let count = self.pending_flow_events.fetch_add(1, Ordering::Relaxed) + 1;
         let elapsed = self.summary_started.lock().map(|at| at.elapsed()).unwrap_or(Duration::from_secs(30));
-        if count < 32 && elapsed < Duration::from_secs(30) { return; }
+        // G (22-ответ): строгий рейт-лимит 60с — summary съедало лог
+        // (наблюдение: 4900/4999 строк за 11 минут). Уровень остаётся INFO:
+        // при LevelFilter::Info DEBUG-строки в файл не попадают вообще.
+        if elapsed < Duration::from_secs(60) || count == 0 { return; }
         let remaining = self.pending_flow_events.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |_| Some(0)).unwrap_or(count);
         if let Ok(mut at) = self.summary_started.lock() { *at = Instant::now(); }
         let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
@@ -497,8 +551,10 @@ impl CaptureState {
             "inbound_passthrough": s.inbound_passthrough,
             "tcp_midstream_passthrough": s.tcp_midstream_passthrough,
             "upstream_errors": s.upstream_errors,
+            "udp_associate_errors": s.udp_associate_errors,
             "unmatched_exes": unmatched_exes,
             "unmatched_ipv6_exes": self.unmatched_ipv6_exes(),
+            "ipv6_unresolved": self.ipv6_unresolved(),
         })
     }
 
@@ -627,8 +683,11 @@ impl Drop for RelayConnectionGuard {
 /// WinDivert допускает несколько хендлов с разными приоритетами; общий
 /// диспетчер +1000 выбран чтобы не размножать таблицы и правила reinject.
 /// Диспетчер жив, пока жив хотя бы один включённый релей канала.
-pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<CaptureState>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+/// BTreeMap, а не HashMap (P1, 02-ответ спеца): `active_states()` отдаёт
+/// детерминированный порядок, и диспетчерские счётчики (`agg_state`) больше
+/// не уезжают в случайный канал от итерации к итерации.
+pub static CAPTURES: std::sync::LazyLock<Mutex<std::collections::BTreeMap<String, Arc<CaptureState>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
 /// Поток релея канала (по одному на канал), чтобы `stop_channel` дождался
 /// закрытия слушателя; диспетчер — отдельно (DISPATCH_THREAD).
@@ -1093,7 +1152,14 @@ fn stop_channel_inner(channel: &str) -> Result<(), String> {
     st.flush_flow_summary();
     if let Err(e) = st.stop_relay_connections() { errors.push(e); }
 
-    if active_states().iter().all(|(id, s)| id == channel && !s.running.load(Ordering::Relaxed)) {
+    // Диспетчер общий: гасим, только когда НИ ОДНА ячейка не running.
+    // Сравнивать `id == channel` нельзя (22-ответ): недодренированный state
+    // ДРУГОГО канала (running=false, но ещё в CAPTURES) навсегда держал бы
+    // диспетчер живым — смотрим только флаг running, безотносительно id.
+    if active_states()
+        .iter()
+        .all(|(_, s)| !s.running.load(Ordering::Relaxed))
+    {
         if let Err(e) = stop_dispatcher() {
             log::warn!("[AppRouting] NETWORK-диспетчер ещё завершается: {}", e);
         }
@@ -1225,7 +1291,7 @@ pub fn status_json() -> serde_json::Value {
         "passthrough": 0, "redirected": tot_redir,
         "reinjected": tot_reinj, "direct": 0, "errors": tot_err,
         "mihomo_pid": states.first().map(|(_, s)| s.mihomo_pid.load(Ordering::Relaxed)).unwrap_or(0),
-        "rules": crate::app_routing::load().map(|c| c.rules.len()).unwrap_or(0),
+        "rules": crate::app_routing::rules_total_count(),
         "channels": channels,
         "dispatcher_alive": dispatcher_alive,
         "dispatcher_generation": dispatcher_generation,
@@ -1246,7 +1312,14 @@ pub fn can_stop_windivert() -> bool {
 /// Фильтр NETWORK-хендла: только TCP/UDP, не impostor, без loopback и
 /// служебных портов (наш релей, mihomo proxy/API, winws-фильтр не ломаем).
 pub fn network_filter() -> String {
-    network_filter_for_pool_state(crate::dpi_direct::source_port_pool_is_active())
+    let mut f = network_filter_for_pool_state(crate::dpi_direct::source_port_pool_is_active());
+    // Тест-стенд голосовых проб (38400..=38415) — отдельный пул: пока он
+    // активен, его пакеты не должны попадать в перехват программ, иначе
+    // проба видит двойную обработку и врёт.
+    if crate::dpi_direct::test_pool_active() {
+        f.push_str(&format!(" and ({})", crate::dpi_direct::capture_test_pool_exclusion()));
+    }
+    f
 }
 
 pub(crate) fn network_filter_for_pool_state(pool_active: bool) -> String {
