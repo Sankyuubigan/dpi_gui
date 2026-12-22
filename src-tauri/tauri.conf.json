@@ -1,6 +1,6 @@
 {
   "productName": "DPI_GUI",
-  "version": "26.12.7",
+  "version": "26.12.8",
   "identifier": "com.dpigui.app",
   "build": {
     "beforeDevCommand": "npm run dev",
