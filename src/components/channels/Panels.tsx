@@ -2,6 +2,7 @@ import {
   Loader2, Plus, Trash2, FileUp, KeyRound, RotateCcw, Cloud, Shield, Radio,
   Link2, RefreshCw,
 } from "lucide-react";
+import StabilityCapsule from "./StabilityCapsule";
 
 /** Панели, специфичные для ТИПА канала (редизайн 08.12.26).
  *  Всё состояние/действия приходят сверху одним объектом `p` (CardCtx):
@@ -33,26 +34,21 @@ function StabilityLine({ p }: { p: any }) {
   const st = p.card?.stability;
   const probes = Number(st?.probes ?? 0);
   if (probes <= 0) return null;
-  const percent = Number(st?.percent ?? 0);
-  const sufficient = Boolean(st?.sufficient);
-  const cls = !sufficient
-    ? "text-gray-600"
-    : percent >= 99.5
-      ? "text-green-700"
-      : percent >= 97
-        ? "text-amber-700"
-        : "text-red-600";
   const source = st?.source === "prober"
     ? "собственный пробер канала (1/мин)"
     : "гард канала";
   return (
-    <p className={"mt-2 text-xs " + cls}>
-      Стабильность: <b>{percent}%</b> — проб {probes} (успешных {st?.ok ?? 0}, сбоев {st?.fail ?? 0}) за {st?.window_hours ?? 24}ч,
-      покрытие {st?.covered_hours ?? 0}ч; источник: {source}.
-      {!sufficient && " Данных мало для вердикта (нужно ≥20 проб и ≥1ч наблюдения)."}
-      {st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : ""}
-      {p.card?.kind === "dpi" && " DPI: только TCP через SOCKS-порт ячейки; UDP/QUIC-стабильность не измеряется."}
-    </p>
+    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-gray-600">
+      <span>Стабильность:</span>
+      <StabilityCapsule st={st} size="xs" />
+      <span>
+        проб {probes} (успешных {st?.ok ?? 0}, сбоев {st?.fail ?? 0}) за {st?.window_hours ?? 24}ч,
+        покрытие {st?.covered_hours ?? 0}ч; источник: {source}.
+        {!st?.sufficient && " Данных мало для вердикта (нужно ≥20 проб и ≥1ч наблюдения)."}
+        {st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : ""}
+        {p.card?.kind === "dpi" && " DPI: только TCP через SOCKS-порт ячейки; UDP/QUIC-стабильность не измеряется."}
+      </span>
+    </div>
   );
 }
 

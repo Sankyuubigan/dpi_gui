@@ -1,7 +1,8 @@
-import { useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
-import { Activity, Stethoscope, Globe, FolderOpen, Square, Volume2 } from "lucide-react";
+import { Activity, Stethoscope, Globe, FolderOpen, Square, Volume2, Loader2 } from "lucide-react";
 import { useTestingLog } from "./useTestingLog";
 import { OP_DIAGNOSTICS, OP_PROFILE_TEST, runOp } from "../ops";
 
@@ -39,7 +40,25 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     String(config?.selected_profile ?? config?.dpiProfile ?? profiles[0]?.name ?? ""),
   );
   const [voiceBusy, setVoiceBusy] = useState(false);
+  // Какая именно проба идёт (для спиннера на нужной кнопке) и прогресс замера
+  // N/30 из события voice-soak-progress (замер идёт ~5 минут — без прогресса
+  // он выглядел зависанием).
+  const [voiceMode, setVoiceMode] = useState<"quick" | "soak" | null>(null);
+  const [voiceProgress, setVoiceProgress] = useState<{ sent: number; received: number; total: number } | null>(null);
   const [voiceResult, setVoiceResult] = useState<any>(null);
+
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    void listen<any>("voice-soak-progress", (ev) => {
+      const p = ev?.payload || {};
+      setVoiceProgress({
+        sent: Number(p.sent ?? 0),
+        received: Number(p.received ?? 0),
+        total: Number(p.total ?? 30),
+      });
+    }).then((fn) => { un = fn; });
+    return () => { un?.(); };
+  }, []);
   const [testProgress, setTestProgress] = useState<{ total: number; done: number; current: string } | null>(null);
   // «Стоп» нажат: рвёт фронт-цикл по профилям и помечает Err-ответы бэкенда
   // как ожидаемую остановку, а не ошибку.
@@ -199,6 +218,8 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     const profileName = voiceSel || String(config?.selected_profile ?? config?.dpiProfile ?? profiles[0]?.name ?? "");
     if (!profileName) return;
     setVoiceBusy(true);
+    setVoiceMode(deep ? "soak" : "quick");
+    setVoiceProgress(deep ? { sent: 0, received: 0, total: 30 } : null);
     setVoiceResult(null);
     try {
       const r: any = deep
@@ -217,7 +238,16 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
       appendEntry(`[Голос] Ошибка пробы: ${e}`, "fail");
     } finally {
       setVoiceBusy(false);
+      setVoiceMode(null);
+      setVoiceProgress(null);
     }
+  };
+
+  const stopVoiceProbe = async () => {
+    try {
+      await invoke("cancel_operation", { name: OP_PROFILE_TEST });
+      appendEntry("[Голос] Остановка замера: завершится на текущей пробе (шаг ожидания прервётся)...", "warn");
+    } catch { /* сигнал отмены не важнее операции */ }
   };
 
   const runDiagnostics = async () => {
@@ -334,40 +364,91 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
             Проверить транспорт Discord (UDP)
           </label>
           {voiceCheck && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-              <select
-                value={voiceSel}
-                onChange={(e) => setVoiceSel(e.target.value)}
-                disabled={voiceBusy}
-                className="border border-gray-300 rounded-lg px-2 py-1.5 bg-white max-w-full"
-              >
-                {profiles.map((p: any) => (
-                  <option key={p.name} value={p.name}>{p.name}</option>
-                ))}
-              </select>
-              <button
-                onClick={() => runVoiceProbe(false)}
-                disabled={voiceBusy || !profiles.length}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white text-xs font-semibold"
-              >
-                {voiceBusy ? <Activity size={14} className="animate-pulse" /> : <Volume2 size={14} />}
-                Быстрая проба
-              </button>
-              <button
-                onClick={() => runVoiceProbe(true)}
-                disabled={voiceBusy || !profiles.length}
-                title="30 STUN-проб с шагом 10с через выбранный профиль"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-300 text-sky-700 hover:bg-sky-50 disabled:text-gray-400 text-xs font-semibold"
-              >
-                Долгий замер (30 проб)
-              </button>
+            <div className="mt-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-xs font-semibold text-gray-600">Профиль обхода для проверки:</span>
+                <select
+                  value={voiceSel}
+                  onChange={(e) => setVoiceSel(e.target.value)}
+                  disabled={voiceBusy}
+                  className="border border-gray-300 rounded-lg px-2 py-1.5 bg-white max-w-full"
+                >
+                  {profiles.map((p: any) => (
+                    <option key={p.name} value={p.name}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="text-[11px] leading-snug text-gray-500">
+                Обе кнопки проверяют <b>только профиль, выбранный в списке выше</b> — не все.
+                «Быстрая»: 5 STUN + Discord IP Discovery + TCP gateway.discord.gg (~секунды).
+                «Замер голоса»: 30 STUN-проб с шагом 10 с (~5 минут) — потери/джиттер UDP-транспорта
+                голоса через этот профиль. Если DPI-канал включён — проба идёт через его пул,
+                иначе поднимается временный тест-стенд с этим профилем.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <button
+                  onClick={() => runVoiceProbe(false)}
+                  disabled={voiceBusy || !profiles.length}
+                  title="Быстрая проверка ВЫБРАННОГО профиля: STUN UDP + Discord IP Discovery + TCP gateway.discord.gg"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white text-xs font-semibold"
+                >
+                  {voiceMode === "quick" ? <Loader2 size={14} className="animate-spin" /> : <Volume2 size={14} />}
+                  Быстрая проверка выбранного профиля
+                </button>
+                <button
+                  onClick={() => runVoiceProbe(true)}
+                  disabled={voiceBusy || !profiles.length}
+                  title="30 STUN-проб с шагом 10 секунд (~5 минут) через ВЫБРАННЫЙ профиль (не все профили)"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-300 text-sky-700 hover:bg-sky-50 disabled:text-gray-400 text-xs font-semibold"
+                >
+                  {voiceMode === "soak" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+                  {voiceMode === "soak"
+                    ? "Идёт замер выбранного профиля…"
+                    : "Замер голоса: 30 проб × 10 с (~5 мин, только этот профиль)"}
+                </button>
+                {voiceBusy && voiceMode === "soak" && (
+                  <button
+                    onClick={() => void stopVoiceProbe()}
+                    title="Остановить замер: завершится на текущей пробе (ожидание шага прервётся)"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 text-rose-600 hover:bg-rose-50 text-xs font-semibold"
+                  >
+                    <Square size={12} /> Стоп
+                  </button>
+                )}
+              </div>
+              {voiceBusy && voiceMode === "soak" && (() => {
+                const sent = voiceProgress?.sent ?? 0;
+                const received = voiceProgress?.received ?? 0;
+                const total = voiceProgress?.total ?? 30;
+                const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
+                const loss = sent > 0 ? Math.round(((sent - received) / sent) * 1000) / 10 : 0;
+                return (
+                  <div className="rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        <Loader2 size={13} className="animate-spin" />
+                        Замер «{voiceSel || "…"}»: {sent}/{total} проб
+                      </span>
+                      <span className="text-sky-700">
+                        получено {received}, потери {loss}%
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 rounded-full bg-sky-100 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-sky-500 transition-all duration-300"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
           {voiceResult && (
             <div className="mt-2 text-xs text-gray-700 space-y-1">
               {voiceResult.mode === "deep" ? (
                 <p>
-                  <b>Долгий замер:</b> {voiceResult.verdict} · получено{" "}
+                  <b>Замер голоса:</b> {voiceResult.verdict} · получено{" "}
                   {voiceResult.metrics?.received ?? 0}/{voiceResult.metrics?.sent ?? 0}, потери{" "}
                   {voiceResult.metrics?.loss_pct ?? "—"}%
                 </p>

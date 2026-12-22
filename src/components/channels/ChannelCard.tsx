@@ -6,6 +6,7 @@ import {
 import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
 import { localSocksAddress } from "./channelNote";
+import StabilityCapsule from "./StabilityCapsule";
 
 export type Card = {
   id: string;
@@ -129,17 +130,8 @@ export default function ChannelCard({ p }: { p: any }) {
   // До порога (≥20 проб и ≥1ч) показываем «наблюдаем», а не 100%.
   const st = c.stability;
   const stProbes = Number(st?.probes ?? 0);
-  const stPercent = Number(st?.percent ?? 0);
   const stFail = Number(st?.fail ?? 0);
   const stSufficient = Boolean(st?.sufficient);
-  const stLabel = String(st?.label ?? "");
-  const stBadgeClass = !stSufficient
-    ? "bg-gray-100 text-gray-500"
-    : stPercent >= 99.5
-      ? "bg-green-100 text-green-700"
-      : stPercent >= 97
-        ? "bg-amber-100 text-amber-700"
-        : "bg-red-100 text-red-700";
   const stTitle = stProbes > 0
     ? `Проб за ${st?.window_hours ?? 24}ч: ${stProbes} (успешных ${st?.ok ?? 0}, сбоев ${stFail}); ` +
       `покрытие ${st?.covered_hours ?? 0}ч.` +
@@ -149,11 +141,6 @@ export default function ChannelCard({ p }: { p: any }) {
         : " Источник: гард канала.") +
       (stSufficient ? "" : " Для вердикта нужно ≥20 проб и ≥1ч наблюдения.")
     : "Проб ещё нет: включи канал — стабильность начнёт считаться по пробам 1/мин.";
-  const stBadgeText = stProbes === 0
-    ? "наблюдаем: 0 проб"
-    : stSufficient
-      ? `${stPercent}% · ${stLabel}`
-      : `наблюдаем: ${stProbes}/20 проб${stFail > 0 ? `, ошибок ${stFail}` : ""}`;
 
   async function copyAddress(address: string) {
     try {
@@ -197,12 +184,7 @@ export default function ChannelCard({ p }: { p: any }) {
                     : "ВЫКЛЮЧЕН"}
           </span>
           {(experimental || stProbes > 0) && (
-            <span
-              className={"inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold " + stBadgeClass}
-              title={stTitle}
-            >
-              {stBadgeText}
-            </span>
+            <StabilityCapsule st={st} title={stTitle} />
           )}
           <TestStatusIcons r={testResult} />
         </div>
@@ -290,13 +272,14 @@ export default function ChannelCard({ p }: { p: any }) {
       )}
 
       {c.kind === "dpi" && st?.udp && (
-        <p className="mt-1 text-xs text-gray-500" title="UDP-ряд: STUN через живой DPI-пул, отдельно от TCP.">
-          UDP (STUN): {Number(st.udp.probes ?? 0) === 0
-            ? "наблюдаем: 0 проб"
-            : st.udp.sufficient
-              ? `${st.udp.percent}% · ${st.udp.label}`
-              : `наблюдаем: ${st.udp.probes}/20 проб${st.udp.fail > 0 ? `, ошибок ${st.udp.fail}` : ""}`}
-        </p>
+        <div className="mt-1.5 flex items-center gap-1.5 text-xs text-gray-500">
+          <span>UDP (STUN):</span>
+          <StabilityCapsule
+            st={st.udp}
+            size="xs"
+            title="UDP-ряд: STUN через живой DPI-пул, отдельно от TCP."
+          />
+        </div>
       )}
 
       {c.kind === "paid" && c.node_stability && (c.node_stability.worst?.length ?? 0) > 0 && (

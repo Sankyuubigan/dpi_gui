@@ -402,6 +402,14 @@ fn voice_probe_profile(
                 "log",
                 format!("Голос (замер): отправлено {}, получено {}", sent, received),
             );
+            // Отдельное событие для UI-прогресса замера (фронт не парсит текст
+            // лога): кнопка обязана показывать N/30, иначе замер выглядит
+            // «зависанием» на ~5 минут.
+            let _ = tauri::Emitter::emit(
+                app,
+                "voice-soak-progress",
+                serde_json::json!({ "sent": sent, "received": received, "total": probes }),
+            );
         })
     } else {
         voice_probe::quick_scan(path)

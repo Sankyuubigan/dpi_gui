@@ -6,6 +6,7 @@ import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
 import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
+import StabilityCapsule from "./channels/StabilityCapsule";
 
 /// Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
 ///  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -1253,19 +1254,12 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
               const sel = selectedCard?.id === c.id;
               const tr = testCache.results[testKeyFor(c.id)];
               const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-red-500";
-              // Стабильность (Этап 4): маленький процент рядом со статусом,
-              // только когда пробы уже есть (иначе не рисуем фиктивные цифры).
+              // Стабильность (Этап 4): капсула рядом со статусом, только когда
+              // пробы уже есть (иначе не рисуем фиктивные цифры).
               const st = (c as any).stability;
               const stProbes = Number(st?.probes ?? 0);
               const stPercent = Number(st?.percent ?? 0);
               const stSufficient = Boolean(st?.sufficient);
-              const stCls = !stSufficient
-                ? "text-gray-500"
-                : stPercent >= 99.5
-                  ? "text-green-700"
-                  : stPercent >= 97
-                    ? "text-amber-700"
-                    : "text-red-600";
               const openMenu = menuId === c.id;
               return (
                 <div
@@ -1362,12 +1356,12 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                           <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
                         )}
                         {stProbes > 0 && (
-                          <span
-                            className={"font-semibold " + stCls}
+                          <StabilityCapsule
+                            st={st}
+                            size="xs"
+                            showLabel={false}
                             title={`Стабильность: ${stPercent}% (успешных ${st?.ok ?? 0} из ${stProbes} проб за ${st?.window_hours ?? 24}ч, покрытие ${st?.covered_hours ?? 0}ч)${stSufficient ? "" : " — данных мало для вердикта"}`}
-                          >
-                            {stPercent}%
-                          </span>
+                          />
                         )}
                         {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
                           <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
