@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
-  Globe, KeyRound, Shield, Cloud, Radio, Loader2, CheckCircle2, RotateCcw, Copy, FlaskConical,
+  Globe, KeyRound, Shield, Cloud, Radio, Loader2, CheckCircle2, RotateCcw, Copy, FlaskConical, Volume2,
 } from "lucide-react";
 import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
@@ -30,6 +31,44 @@ export type Card = {
   config?: { paid_profile?: string; wg_creds?: string };
   slot?: number;
   reserve?: any;
+  // Стабильность (Этап 4): доля успешных проб через сам канал за 24ч.
+  stability?: {
+    percent: number;
+    ok: number;
+    fail: number;
+    probes: number;
+    window_hours: number;
+    covered_hours: number;
+    sufficient: boolean;
+    label: string;
+    last_error: string;
+    last_fail_ts: number;
+    source: string;
+    // DPI: второй ряд — UDP STUN через живой DPI-пул (раздельные TCP/UDP).
+    udp?: {
+      percent: number;
+      ok: number;
+      fail: number;
+      probes: number;
+      covered_hours: number;
+      sufficient: boolean;
+      label: string;
+      last_error: string;
+    };
+  };
+  // Стабильность нод (Этап 5, paid): худшие ноды по history mihomo /proxies.
+  node_stability?: {
+    window_hours: number;
+    nodes: number;
+    worst: {
+      node: string;
+      probes: number;
+      fail: number;
+      fail_rate: number;
+      consec_fail: number;
+      label: string;
+    }[];
+  };
   dpi?: {
     phase: string;
     configured_port: number;
@@ -60,6 +99,19 @@ export default function ChannelCard({ p }: { p: any }) {
   const { card, isLive, isDead, channelBusy, missing, testResult, testRunning, onEnable, onRetest } = p;
   const c: Card = card;
   const [copyResult, setCopyResult] = useState("");
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voice, setVoice] = useState<any>(null);
+  async function runVoiceProbe() {
+    setVoiceBusy(true);
+    setVoice(null);
+    try {
+      setVoice(await invoke("channel_voice_probe", { id: c.id }));
+    } catch (e: any) {
+      setVoice({ error: String(e) });
+    } finally {
+      setVoiceBusy(false);
+    }
+  }
   const experimental = c.kind !== "paid";
   const dpiStopError = c.kind === "dpi" && !isLive && Boolean(c.dpi?.stop_error);
   const retryDpi = c.kind === "dpi" && c.enabled && !isLive && !dpiStopError;
@@ -73,6 +125,35 @@ export default function ChannelCard({ p }: { p: any }) {
   const liveSocksAddress = isLive && c.kind !== "dpi" && c.has_socks_port
     ? localSocksAddress(p.livePort ?? null)
     : null;
+  // Стабильность (Этап 4): честный процент по пробам через сам канал.
+  // До порога (≥20 проб и ≥1ч) показываем «наблюдаем», а не 100%.
+  const st = c.stability;
+  const stProbes = Number(st?.probes ?? 0);
+  const stPercent = Number(st?.percent ?? 0);
+  const stFail = Number(st?.fail ?? 0);
+  const stSufficient = Boolean(st?.sufficient);
+  const stLabel = String(st?.label ?? "");
+  const stBadgeClass = !stSufficient
+    ? "bg-gray-100 text-gray-500"
+    : stPercent >= 99.5
+      ? "bg-green-100 text-green-700"
+      : stPercent >= 97
+        ? "bg-amber-100 text-amber-700"
+        : "bg-red-100 text-red-700";
+  const stTitle = stProbes > 0
+    ? `Проб за ${st?.window_hours ?? 24}ч: ${stProbes} (успешных ${st?.ok ?? 0}, сбоев ${stFail}); ` +
+      `покрытие ${st?.covered_hours ?? 0}ч.` +
+      (st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : "") +
+      (st?.source === "prober"
+        ? " Источник: собственный пробер канала (1/мин, целевой хост redirector.googlevideo.com/generate_204)."
+        : " Источник: гард канала.") +
+      (stSufficient ? "" : " Для вердикта нужно ≥20 проб и ≥1ч наблюдения.")
+    : "Проб ещё нет: включи канал — стабильность начнёт считаться по пробам 1/мин.";
+  const stBadgeText = stProbes === 0
+    ? "наблюдаем: 0 проб"
+    : stSufficient
+      ? `${stPercent}% · ${stLabel}`
+      : `наблюдаем: ${stProbes}/20 проб${stFail > 0 ? `, ошибок ${stFail}` : ""}`;
 
   async function copyAddress(address: string) {
     try {
@@ -115,12 +196,12 @@ export default function ChannelCard({ p }: { p: any }) {
                     ? "НЕ ЗАПУЩЕН"
                     : "ВЫКЛЮЧЕН"}
           </span>
-          {experimental && (
+          {(experimental || stProbes > 0) && (
             <span
-              className="text-xs text-amber-600"
-              title="Канал ещё не прошёл суточную проверку стабильности (§9) — резерв, не решение"
+              className={"inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold " + stBadgeClass}
+              title={stTitle}
             >
-              ⚠ стабильность не подтверждена
+              {stBadgeText}
             </span>
           )}
           <TestStatusIcons r={testResult} />
@@ -202,6 +283,38 @@ export default function ChannelCard({ p }: { p: any }) {
               : "Порт применяется при включении канала."} Порт не должен совпадать с listener,
             API другого канала или служебными диапазонами DPI — сохранение проверит конфликты.
           </span>
+          {p.portErr && (
+            <span className="basis-full text-xs text-red-600 break-words">{p.portErr}</span>
+          )}
+        </div>
+      )}
+
+      {c.kind === "dpi" && st?.udp && (
+        <p className="mt-1 text-xs text-gray-500" title="UDP-ряд: STUN через живой DPI-пул, отдельно от TCP.">
+          UDP (STUN): {Number(st.udp.probes ?? 0) === 0
+            ? "наблюдаем: 0 проб"
+            : st.udp.sufficient
+              ? `${st.udp.percent}% · ${st.udp.label}`
+              : `наблюдаем: ${st.udp.probes}/20 проб${st.udp.fail > 0 ? `, ошибок ${st.udp.fail}` : ""}`}
+        </p>
+      )}
+
+      {c.kind === "paid" && c.node_stability && (c.node_stability.worst?.length ?? 0) > 0 && (
+        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs">
+          <p className="font-semibold text-amber-800">
+            Нестабильные ноды за {c.node_stability.window_hours}ч (из {c.node_stability.nodes} наблюдаемых):
+          </p>
+          <ul className="mt-1 space-y-0.5 text-amber-900">
+            {c.node_stability.worst.map((n) => (
+              <li key={n.node} title={`Сбоев ${n.fail} из ${n.probes}; подряд в конце серии: ${n.consec_fail}`}>
+                {n.node} — {n.fail}/{n.probes} сбоев ({n.fail_rate}%)
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1 text-amber-700">
+            Источник: history проб самого ядра mihomo (/proxies). Ноды не исключаются автоматически —
+            это информация, а не действие.
+          </p>
         </div>
       )}
 
@@ -289,6 +402,42 @@ export default function ChannelCard({ p }: { p: any }) {
       )}
 
       <TypePanel p={p} />
+      {isLive && (
+        <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-xs text-gray-700">
+          <button
+            onClick={runVoiceProbe}
+            disabled={voiceBusy}
+            title="Пробы транспорта голоса Discord через живой канал: TCP gateway, STUN UDP, IP Discovery (если задан endpoint)"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded border border-gray-300 bg-white hover:bg-gray-50 disabled:text-gray-400 text-xs"
+          >
+            {voiceBusy ? <Loader2 size={12} className="animate-spin" /> : <Volume2 size={12} />}
+            Проверить транспорт голоса (UDP)
+          </button>
+          {voice && (
+            <div className="mt-2 space-y-0.5">
+              {voice.error ? (
+                <p className="text-red-700">{voice.error}</p>
+              ) : (
+                <>
+                  <p>
+                    <b>TCP gateway:</b>{" "}
+                    {voice.tcp?.ok ? `OK (${voice.tcp?.rtt_ms} мс)` : `FAIL (${voice.tcp?.error ?? "нет ответа"})`}
+                    {" · "}
+                    <b>STUN:</b> {voice.stun?.received ?? 0}/{voice.stun?.sent ?? 0} ({voice.stun?.verdict ?? "—"})
+                  </p>
+                  <p>
+                    <b>IP Discovery:</b>{" "}
+                    {voice.ipd?.status === "probed"
+                      ? `${voice.ipd?.received ?? 0}/${voice.ipd?.sent ?? 0} (${voice.ipd?.verdict ?? "—"})`
+                      : "пропущено (нет voice_ipd_endpoint в config.json)"}
+                  </p>
+                </>
+              )}
+              {voice.note && <p className="text-amber-700">{String(voice.note)}</p>}
+            </div>
+          )}
+        </div>
+      )}
       {c.supports_intercept && <InterceptBlock p={p} />}
       {p.footer && (
         <div className="mt-4 pt-4 border-t border-gray-200">{p.footer}</div>

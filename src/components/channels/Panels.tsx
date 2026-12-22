@@ -7,16 +7,53 @@ import {
  *  Всё состояние/действия приходят сверху одним объектом `p` (CardCtx):
  *  панель — чистая разметка, решения принимает ChannelTab. */
 export default function TypePanel({ p }: { p: any }) {
-  switch (p.card.kind) {
-    case "paid": return <PaidPanel p={p} />;
-    case "dpi": return <DpiPanel p={p} />;
-    case "wg": return <WgPanel p={p} />;
-    case "warp": return <WarpPanel p={p} />;
-    case "awg": return <AwgPanel p={p} />;
-    case "pawg": return <PawgPanel p={p} />;
-    case "psiphon": return <PsiphonPanel p={p} />;
-    default: return null;
-  }
+  const panel = (() => {
+    switch (p.card.kind) {
+      case "paid": return <PaidPanel p={p} />;
+      case "dpi": return <DpiPanel p={p} />;
+      case "wg": return <WgPanel p={p} />;
+      case "warp": return <WarpPanel p={p} />;
+      case "awg": return <AwgPanel p={p} />;
+      case "pawg": return <PawgPanel p={p} />;
+      case "psiphon": return <PsiphonPanel p={p} />;
+      default: return null;
+    }
+  })();
+  return (
+    <>
+      {panel}
+      <StabilityLine p={p} />
+    </>
+  );
+}
+
+/** Строка стабильности (Этап 4): пробы/сбои/последняя ошибка из карточки.
+ *  Процент — доля УСПЕШНЫХ ПРОБ через сам канал, не «доля запросов юзера». */
+function StabilityLine({ p }: { p: any }) {
+  const st = p.card?.stability;
+  const probes = Number(st?.probes ?? 0);
+  if (probes <= 0) return null;
+  const percent = Number(st?.percent ?? 0);
+  const sufficient = Boolean(st?.sufficient);
+  const cls = !sufficient
+    ? "text-gray-600"
+    : percent >= 99.5
+      ? "text-green-700"
+      : percent >= 97
+        ? "text-amber-700"
+        : "text-red-600";
+  const source = st?.source === "prober"
+    ? "собственный пробер канала (1/мин)"
+    : "гард канала";
+  return (
+    <p className={"mt-2 text-xs " + cls}>
+      Стабильность: <b>{percent}%</b> — проб {probes} (успешных {st?.ok ?? 0}, сбоев {st?.fail ?? 0}) за {st?.window_hours ?? 24}ч,
+      покрытие {st?.covered_hours ?? 0}ч; источник: {source}.
+      {!sufficient && " Данных мало для вердикта (нужно ≥20 проб и ≥1ч наблюдения)."}
+      {st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : ""}
+      {p.card?.kind === "dpi" && " DPI: только TCP через SOCKS-порт ячейки; UDP/QUIC-стабильность не измеряется."}
+    </p>
+  );
 }
 
 /** Платный канал: профиль подписки (.yaml), страна выхода, живые пробы стран. */
@@ -24,7 +61,8 @@ function PaidPanel({ p }: { p: any }) {
   const {
     card, registry, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
     paidCountriesSorted, onPaidProfile, onAddYaml, onDeleteEntry, onPaidCountry, onPaidHealth,
-    onAddSubscription, onRefreshSubscription, subUrl, onSubUrl, subBusy, subError,
+    onAddSubscription, onRefreshSubscription, onRefreshRestartSubscription,
+    subUrl, onSubUrl, subBusy, subError,
   } = p;
   // Legacy-записи платного реестра (миграция paid_source) могут не иметь type:
   // платность определяется именем файла, как в paid_names_canonicalize.
@@ -75,9 +113,9 @@ function PaidPanel({ p }: { p: any }) {
           type="text"
           value={subUrl || ""}
           onChange={(e) => onSubUrl(e.target.value)}
-          placeholder="https://… или happ://crypt… ссылка подписки HAPP"
+          placeholder="https://…, happ://crypt… или vless://… (одиночный URI)"
           disabled={subBusy || listBusy}
-          title="Ссылка подписки: https://…, happ://add/… или зашифрованная happ://crypt… (base64-список URI) либо готовый YAML mihomo"
+          title="Ссылка подписки: https://…, happ://add/…, зашифрованная happ://crypt… (base64-список URI), готовый YAML mihomo или одиночный proxy-URI (vless/vmess/trojan/ss/hysteria2/tuic) — URI принимается без сети"
           className="flex-1 min-w-[240px] border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 text-xs disabled:opacity-60"
         />
         <button
@@ -94,20 +132,38 @@ function PaidPanel({ p }: { p: any }) {
         <p className="mt-1 text-xs text-red-600 break-words">Не удалось: {subError}</p>
       )}
 
-      {selected && selected.type === "subscription" && (
+      {selected && (selected.type === "subscription" || selected.type === "uri") && (
         <div className="mt-2 flex items-center gap-2 flex-wrap text-xs text-sky-900/80">
-          <span>Подписка: <b>{selected.source || "ссылка скрыта"}</b></span>
+          <span>
+            {selected.type === "uri" ? "URI-канал" : "Подписка"}:{" "}
+            <b>{selected.source || "ссылка скрыта"}</b>
+          </span>
           {typeof selected.nodes === "number" && <span>· узлов: <b>{selected.nodes}</b></span>}
           {selected.updated && <span>· обновлена {selected.updated}</span>}
-          <button
-            onClick={() => onRefreshSubscription(selected)}
-            disabled={subBusy || listBusy}
-            title="Перекачать подписку по сохранённой ссылке и заменить профиль"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sky-300 text-sky-800 font-semibold hover:bg-sky-100 disabled:opacity-60"
-          >
-            {subBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-            Обновить
-          </button>
+          {selected.can_refresh && (
+            <button
+              onClick={() => onRefreshSubscription(selected)}
+              disabled={subBusy || listBusy}
+              title="Перекачать подписку по сохранённой ссылке и заменить профиль"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sky-300 text-sky-800 font-semibold hover:bg-sky-100 disabled:opacity-60"
+            >
+              {subBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+              Обновить
+            </button>
+          )}
+          {selected.can_refresh && (
+            <button
+              onClick={() => onRefreshRestartSubscription(selected)}
+              disabled={subBusy || listBusy || !p.isLive}
+              title={p.isLive
+                ? "Перекачать подписку и перезапустить этот живой платный канал, чтобы новый список узлов применился сразу"
+                : "Доступно для включённого канала: сначала включи этот платный канал"}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 text-amber-800 font-semibold hover:bg-amber-50 disabled:opacity-50"
+            >
+              {subBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+              Обновить и перезапустить канал
+            </button>
+          )}
           {Array.isArray(selected.warnings) && selected.warnings.length > 0 && (
             <details className="w-full">
               <summary className="cursor-pointer text-amber-700">
@@ -458,7 +514,7 @@ function PsiphonPanel({ p }: { p: any }) {
 
 /** Перехват программ у ЭТОГО канала: правила свои, остальные процессы идут напрямую. */
 export function InterceptBlock({ p }: { p: any }) {
-  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule, interceptOn, interceptRunning, captureHealth, captureStats, onInterceptToggle, relayBusy } = p;
+  const { card, isLive, myRules, ruleDrafts, onDraft, onAddRule, onRemoveRule, onToggleRule, onResolveConflict, channelTitle, interceptOn, interceptRunning, captureHealth, captureStats, onInterceptToggle, relayBusy } = p;
   const d = ruleDrafts[card.id] || { kind: "exe", value: "" };
   // 10-ответ Q8: диспетчер мёртв при включённом перехвате — честная ошибка,
   // а не зелёный «релей активен» (инцидент 14.12: UI врал при мёртвом пути).
@@ -512,24 +568,43 @@ export function InterceptBlock({ p }: { p: any }) {
           {captureHealth ? ` · пакетов в диспетчере: ${captureHealth.packetsSeen}` : ""}
         </p>
       )}
+      {interceptRunning && (captureStats?.udp_associate_errors ?? 0) > 0 && (
+        <p className="mt-1 text-xs text-amber-700">
+          UDP (голос Discord / QUIC) через этот канал не работает — только TCP
+          {" "}(отказов UDP ASSOCIATE: {captureStats.udp_associate_errors}).
+        </p>
+      )}
       {myRules.length > 0 && (
         <ul className="mt-2 divide-y divide-gray-100">
-          {myRules.map(({ r, index }: any) => (
-            <li key={index} className="flex items-center gap-2 py-1.5 text-sm flex-wrap">
+          {myRules.map(({ r, key, conflict }: any) => (
+            <li key={key} className="flex items-center gap-2 py-1.5 text-sm flex-wrap">
               <input
                 type="checkbox"
                 checked={r.enabled}
-                onChange={(e) => onToggleRule(index, e.target.checked)}
+                onChange={(e) => onToggleRule(r, e.target.checked)}
                 title="Включить/выключить правило"
               />
               <span className="px-2 py-0.5 bg-gray-100 rounded text-xs">{r.kind}</span>
               <span className="flex-1 break-all">{r.value}</span>
               <button
-                onClick={() => onRemoveRule(index)}
+                onClick={() => onRemoveRule(r)}
                 className="text-red-600 text-xs font-semibold hover:underline"
               >
                 Удалить
               </button>
+              {conflict && (
+                <span className="basis-full text-xs text-amber-700">
+                  ⚠ конфликт: это правило есть в каналах{" "}
+                  {conflict.channels.map((id: string) => `«${channelTitle(id)}»`).join(", ")} —
+                  побеждает первое активное правило.{" "}
+                  <button
+                    onClick={() => onResolveConflict(conflict, card.id)}
+                    className="underline font-semibold"
+                  >
+                    Оставить только здесь
+                  </button>
+                </span>
+              )}
             </li>
           ))}
         </ul>
@@ -562,6 +637,9 @@ export function InterceptBlock({ p }: { p: any }) {
           ? "DPI без доменов: TCP и UDP (голос) выбранной программы. Перехват переводит winws в режим только этих программ."
           : "DNS (порт 53) не перехватывается. У каждого канала свой список правил."}
       </p>
+      {p.routeErr && (
+        <p className="mt-1 text-xs text-red-600 break-words">{p.routeErr}</p>
+      )}
     </div>
   );
 }

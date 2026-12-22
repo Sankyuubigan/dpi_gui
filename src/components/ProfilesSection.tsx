@@ -1,13 +1,14 @@
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, Stethoscope, Globe, FolderOpen, Square } from "lucide-react";
+import { confirm as tauriConfirm } from "@tauri-apps/plugin-dialog";
+import { Activity, Stethoscope, Globe, FolderOpen, Square, Volume2 } from "lucide-react";
 import { useTestingLog } from "./useTestingLog";
 import { OP_DIAGNOSTICS, OP_PROFILE_TEST, runOp } from "../ops";
 
 /// Секция «Профили обхода» (16.11.26: отдельная вкладка «Профили обхода»
 /// убрана; 21.12.26: плашка перенесена в футер карточки DPI-канала): открытие
 /// profiles.json, тест всех профилей по домену и диагностика с авто-профилем.
-export default function ProfilesSection({ profiles, setProfiles, config, url, setUrl, isTesting, setIsTesting, activeOp, setActiveOp, embedded = false }: {
+export default function ProfilesSection({ profiles, setProfiles, config, url, setUrl, isTesting, setIsTesting, activeOp, setActiveOp, embedded = false, dpiActive = false, activeInterceptChannels = [] }: {
   profiles: any[];
   setProfiles: Dispatch<SetStateAction<any[]>>;
   config: any;
@@ -21,9 +22,24 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
   setActiveOp: Dispatch<SetStateAction<string | null>>;
   /// Внутри карточки канала: без внешней белой рамки/тени (не «карточка в карточке»).
   embedded?: boolean;
+  /// DPI-канал сейчас включён (chState): тест профилей/диагностика требуют
+  /// выключить его — иначе бэкенд откажет кодом DPI_CHANNEL_ACTIVE.
+  dpiActive?: boolean;
+  /// Каналы с живым перехватом программ (app_capture): тест выгружает
+  /// WinDivert и остановит релей — спрашиваем подтверждение заранее.
+  activeInterceptChannels?: string[];
 }) {
   const gameFilter = Boolean(config?.game_filter);
   const [diag, setDiag] = useState<any>(null);
+  // Этап 3 (02-ответ): проверка ТРАНСПОРТА голоса Discord (STUN/IP Discovery/
+  // TCP gateway). Галочка — чтобы явно включить голосовую пробу; результат
+  // всегда с честной пометкой, что SRTP/Opus не проверяются.
+  const [voiceCheck, setVoiceCheck] = useState(false);
+  const [voiceSel, setVoiceSel] = useState<string>(
+    String(config?.selected_profile ?? config?.dpiProfile ?? profiles[0]?.name ?? ""),
+  );
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceResult, setVoiceResult] = useState<any>(null);
   const [testProgress, setTestProgress] = useState<{ total: number; done: number; current: string } | null>(null);
   // «Стоп» нажат: рвёт фронт-цикл по профилям и помечает Err-ответы бэкенда
   // как ожидаемую остановку, а не ошибку.
@@ -50,8 +66,47 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     } catch { /* сигнал отмены не важнее операции: ошибку игнорируем */ }
   };
 
+  // D1 (22-ответ, этап 3.1): до цикла по 48 профилям — честный вопрос и
+  // выключение DPI-канала. Бэкенд всё равно откажет кодом DPI_CHANNEL_ACTIVE,
+  // но юзер должен узнать причину ДО прогона, а не из 48 ошибок.
+  const confirmDialog = async (msg: string): Promise<boolean> => {
+    try { return await tauriConfirm(msg); }
+    catch { appendLog(`Диалог подтверждения недоступен: ${msg}`); return false; }
+  };
+
+  const preflight = async (): Promise<boolean> => {
+    if (dpiActive) {
+      const ok = await confirmDialog(
+        "DPI-канал сейчас включён. Тест профилей и диагностика требуют выключить его на время проверки. Выключить DPI-канал и продолжить?"
+      );
+      if (!ok) {
+        appendEntry("[Тест] Отменено: DPI-канал активен.", "warn");
+        return false;
+      }
+      try {
+        await invoke("channel_enable", { id: "dpi", on: false });
+        appendLog("[Тест] DPI-канал выключен на время проверки.");
+      } catch (e: any) {
+        appendEntry(`[Ошибка] Не удалось выключить DPI-канал: ${e}`, "fail");
+        return false;
+      }
+    }
+    if (activeInterceptChannels.length > 0) {
+      const names = activeInterceptChannels.map((n) => `«${n}»`).join(", ");
+      const ok = await confirmDialog(
+        `Во время теста перехват программ на каналах ${names} будет остановлен (выгружается WinDivert). Продолжить?`
+      );
+      if (!ok) {
+        appendEntry("[Тест] Отменено: активен перехват программ.", "warn");
+        return false;
+      }
+    }
+    return true;
+  };
+
   const runProfileTest = async () => {
     if (!url) return;
+    if (!await preflight()) return;
     setIsTesting(true);
     stopRef.current = false;
     const total = profiles.length;
@@ -94,6 +149,14 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
             failures.push({ name: String(p.name ?? ""), verdict: outcome.verdict || "Неудача" });
           }
         } catch (e: any) {
+          const text = String(e);
+          // Кодированный отказ бэкенда (D1): глобальный winws занят — рвём
+          // цикл сразу, а не показываем 48 одинаковых ошибок.
+          if (text.startsWith("DPI_CHANNEL_ACTIVE") || text.startsWith("APP_CAPTURE_ACTIVE")) {
+            appendEntry(`   Результат: ${text}`, "fail");
+            appendLog(`=== ТЕСТ ПРЕРВАН (пройдено ${i} из ${total}): глобальный winws занят DPI-каналом/перехватом ===`);
+            break;
+          }
           appendEntry(`   Результат: Ошибка теста: ${e}`, "fail");
           counts["Ошибка теста"] = (counts["Ошибка теста"] ?? 0) + 1;
           failures.push({ name: String(p.name ?? ""), verdict: "Ошибка теста" });
@@ -132,8 +195,34 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     }
   };
 
+  const runVoiceProbe = async (deep: boolean) => {
+    const profileName = voiceSel || String(config?.selected_profile ?? config?.dpiProfile ?? profiles[0]?.name ?? "");
+    if (!profileName) return;
+    setVoiceBusy(true);
+    setVoiceResult(null);
+    try {
+      const r: any = deep
+        ? await invoke("profile_voice_soak", { profileName, probes: 30 })
+        : await invoke("profile_voice_quick", { profileName });
+      setVoiceResult(r);
+      const tcpOk = Boolean(r?.tcp?.ok);
+      const stunVerdict = r?.stun?.verdict ?? "—";
+      appendEntry(
+        `[Голос] ${profileName}: TCP gateway ${tcpOk ? "OK" : "FAIL"}; ` +
+          `STUN ${r?.stun?.received ?? 0}/${r?.stun?.sent ?? 0} (${stunVerdict}); путь: ${r?.path ?? "—"}`,
+        tcpOk ? "ok" : "warn",
+      );
+      if (r?.note) appendLog(String(r.note));
+    } catch (e: any) {
+      appendEntry(`[Голос] Ошибка пробы: ${e}`, "fail");
+    } finally {
+      setVoiceBusy(false);
+    }
+  };
+
   const runDiagnostics = async () => {
     if (!url) return;
+    if (!await preflight()) return;
     setIsTesting(true);
     stopRef.current = false;
     setDiag(null);
@@ -230,6 +319,91 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
           >
             <FolderOpen size={18} className="text-gray-600" />
           </button>
+        </div>
+
+        {/* Этап 3: транспорт голоса Discord — отдельная галочка/кнопка. */}
+        <div className="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3">
+          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={voiceCheck}
+              onChange={(e) => setVoiceCheck(e.target.checked)}
+              disabled={voiceBusy}
+            />
+            <Volume2 size={16} className="text-sky-600" />
+            Проверить транспорт Discord (UDP)
+          </label>
+          {voiceCheck && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+              <select
+                value={voiceSel}
+                onChange={(e) => setVoiceSel(e.target.value)}
+                disabled={voiceBusy}
+                className="border border-gray-300 rounded-lg px-2 py-1.5 bg-white max-w-full"
+              >
+                {profiles.map((p: any) => (
+                  <option key={p.name} value={p.name}>{p.name}</option>
+                ))}
+              </select>
+              <button
+                onClick={() => runVoiceProbe(false)}
+                disabled={voiceBusy || !profiles.length}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:bg-gray-400 text-white text-xs font-semibold"
+              >
+                {voiceBusy ? <Activity size={14} className="animate-pulse" /> : <Volume2 size={14} />}
+                Быстрая проба
+              </button>
+              <button
+                onClick={() => runVoiceProbe(true)}
+                disabled={voiceBusy || !profiles.length}
+                title="30 STUN-проб с шагом 10с через выбранный профиль"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-300 text-sky-700 hover:bg-sky-50 disabled:text-gray-400 text-xs font-semibold"
+              >
+                Долгий замер (30 проб)
+              </button>
+            </div>
+          )}
+          {voiceResult && (
+            <div className="mt-2 text-xs text-gray-700 space-y-1">
+              {voiceResult.mode === "deep" ? (
+                <p>
+                  <b>Долгий замер:</b> {voiceResult.verdict} · получено{" "}
+                  {voiceResult.metrics?.received ?? 0}/{voiceResult.metrics?.sent ?? 0}, потери{" "}
+                  {voiceResult.metrics?.loss_pct ?? "—"}%
+                </p>
+              ) : (
+                <>
+                  <p>
+                    <b>TCP gateway.discord.gg:</b>{" "}
+                    {voiceResult.tcp?.ok
+                      ? `OK (${voiceResult.tcp?.rtt_ms} мс)`
+                      : `FAIL (${voiceResult.tcp?.error ?? "нет ответа"})`}
+                  </p>
+                  <p>
+                    <b>STUN UDP:</b> {voiceResult.stun?.received ?? 0}/{voiceResult.stun?.sent ?? 0} ·{" "}
+                    {voiceResult.stun?.verdict ?? "—"}
+                  </p>
+                  <p>
+                    <b>Discord IP Discovery:</b>{" "}
+                    {voiceResult.ipd?.status === "probed"
+                      ? `${voiceResult.ipd?.received ?? 0}/${voiceResult.ipd?.sent ?? 0} · ${voiceResult.ipd?.verdict ?? "—"}`
+                      : `пропущено — ${voiceResult.ipd?.hint ?? "нет voice_ipd_endpoint"}`}
+                  </p>
+                  <p>
+                    <b>Порт &gt;50100:</b>{" "}
+                    {voiceResult.high_port?.status === "probed"
+                      ? voiceResult.high_port?.ok
+                        ? `OK (${voiceResult.high_port?.rtt_ms} мс)`
+                        : `FAIL (${voiceResult.high_port?.error ?? "нет ответа"})`
+                      : `пропущено — ${voiceResult.high_port?.hint ?? "нет voice_high_port_endpoint"}`}
+                  </p>
+                </>
+              )}
+              {voiceResult.note && (
+                <p className="text-amber-700">{String(voiceResult.note)}</p>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

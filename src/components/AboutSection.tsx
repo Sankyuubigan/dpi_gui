@@ -9,6 +9,7 @@ import {
   type ReleaseInfo,
 } from "@my-tauri-plugins/plugin-about-updates";
 import { APP_NAME } from "../brand";
+import appIcon from "../../src-tauri/icons/app-icon.png";
 
 // Хост-хуки стора обновлений (SSOT стейта — в плагине): остановка обхода перед
 // скачиванием/установкой (winws.exe и WinDivert держат файлы в bin/ заблокированными —
@@ -114,8 +115,15 @@ export default function AboutSection() {
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="p-4 border rounded-lg bg-gray-50">
-            <h3 className="font-bold text-gray-700">{APP_NAME}</h3>
-            <p className="text-xs text-gray-500">GUI-агрегатор прокси для контроля и шифрования трафика.</p>
+            <div className="flex items-center gap-3">
+              <img
+                src={appIcon}
+                alt={APP_NAME}
+                className="w-12 h-12 rounded-xl shadow-sm shrink-0"
+              />
+              <h3 className="font-bold text-gray-700">{APP_NAME}</h3>
+            </div>
+            <p className="mt-2 text-xs text-gray-500">GUI-агрегатор прокси для контроля и шифрования трафика.</p>
             <p className="mt-2 text-sm text-gray-600">
               Версия: <span className="font-semibold">{version || "..."}</span>
             </p>

@@ -42,6 +42,8 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const [subError, setSubError] = useState("");
   // Правила перехвата (общий файл, у каждого правила свой channel) + релей.
   const [rules, setRules] = useState<any[]>([]);
+  // Старые файлы до SSOT J2: одно правило в нескольких каналах (WARN + бейдж в UI).
+  const [routeConflicts, setRouteConflicts] = useState<any[]>([]);
   const [relay, setRelay] = useState<any>(null);
   const [relayBusy, setRelayBusy] = useState(false);
   const [ruleDrafts, setRuleDrafts] = useState<Record<string, { kind: string; value: string }>>({});
@@ -97,13 +99,42 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     credsId: string;
     busy: boolean;
     error: string;
+    /// Янтарное замечание частичного успеха (креды сохранены, конфиг не собран).
+    notice?: string;
   }>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [menuId, setMenuId] = useState<string | null>(null);
+  // Инлайн-ошибки операций (22-ответ): отказ ACL/гейта обязан быть виден у
+  // контрола, а не только в логе — иначе «нажал и ничего не произошло».
+  const [cellErr, setCellErr] = useState<Record<string, string>>({});
+  // Янтарные замечания частичного успеха (C, 22-ответ): креды сохранены, но
+  // канал не включится без предпосылки (например, WARP-учётка для PMASQUE).
+  const [cellNotice, setCellNotice] = useState<Record<string, string>>({});
+  const setCellNoticeMsg = (id: string, msg: string) =>
+    setCellNotice((m) => ({ ...m, [id]: msg }));
+  const clearCellNotice = (id: string) =>
+    setCellNotice((m) => {
+      if (!(id in m)) return m;
+      const n = { ...m };
+      delete n[id];
+      return n;
+    });
+  const [routeErr, setRouteErr] = useState<Record<string, string>>({});
+  const [portErr, setPortErr] = useState<Record<string, string>>({});
+  const setCellError = (id: string, msg: string) =>
+    setCellErr((m) => ({ ...m, [id]: msg }));
+  const clearCellError = (id: string) =>
+    setCellErr((m) => {
+      if (!(id in m)) return m;
+      const n = { ...m };
+      delete n[id];
+      return n;
+    });
   // Честные catch поллингов: одно сообщение на переход в ошибку, не каждые 3с.
   const statusErrRef = useRef(false);
   const routesErrRef = useRef(false);
+  const stateErrRef = useRef(false);
   useTestTick();
 
   useEffect(() => {
@@ -136,8 +167,18 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     let stop = false;
     const poll = () => {
       invoke("channels_state")
-        .then((s: any) => { if (!stop) setChState(s); })
-        .catch(() => {});
+        .then((s: any) => {
+          if (!stop) {
+            setChState(s);
+            if (stateErrRef.current) stateErrRef.current = false;
+          }
+        })
+        .catch((e: any) => {
+          if (!stop && !stateErrRef.current) {
+            stateErrRef.current = true;
+            logMsg(`Канал: состояние ячеек недоступно: ${e}`);
+          }
+        });
     };
     poll();
     const t = setInterval(poll, 3000);
@@ -152,6 +193,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         .then((r: any) => {
           if (!stop) {
             setRules(Array.isArray(r?.rules) ? r.rules : []);
+            setRouteConflicts(Array.isArray(r?.conflicts) ? r.conflicts : []);
             if (routesErrRef.current) routesErrRef.current = false;
           }
         })
@@ -221,7 +263,19 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     invoke("psiphon_status").then(setPsiphon).catch((e: any) => logMsg(`Канал: статус Psiphon недоступен: ${e}`));
     invoke("get_config").then(setConfig).catch((e: any) => logMsg(`Канал: конфиг недоступен: ${e}`));
     invoke("get_profiles").then((p: any) => setProfiles(Array.isArray(p) ? p : [])).catch((e: any) => logMsg(`Канал: профили недоступны: ${e}`));
-    invoke("channels_state").then(setChState).catch(() => {});
+    invoke("channels_state")
+      .then((st: any) => {
+        setChState(st);
+        if (stateErrRef.current) stateErrRef.current = false;
+      })
+      .catch((e: any) => {
+        // Молчаливый catch скрывал отказ ACL/бэкенда (22-ответ): одно
+        // сообщение на переход в ошибку, не на каждый вызов.
+        if (!stateErrRef.current) {
+          stateErrRef.current = true;
+          logMsg(`Канал: состояние ячеек недоступно: ${e}`);
+        }
+      });
   }
   useEffect(() => {
     // config.json и profiles.json готовит init_app(); до appReady чтение
@@ -303,7 +357,17 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       logMsg(`DPI TCP probe не удался: ${error}`);
     } finally {
       setDpiProbeBusy(false);
-      invoke("channels_state").then(setChState).catch(() => {});
+      invoke("channels_state")
+        .then((st: any) => {
+          setChState(st);
+          if (stateErrRef.current) stateErrRef.current = false;
+        })
+        .catch((e: any) => {
+          if (!stateErrRef.current) {
+            stateErrRef.current = true;
+            logMsg(`Канал: состояние ячеек недоступно: ${e}`);
+          }
+        });
     }
   };
 
@@ -312,6 +376,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     const raw = portDraft[id] ?? String(card?.port ?? "");
     const port = Number(raw);
     if (!Number.isInteger(port) || port <= 0) {
+      setPortErr((m) => ({ ...m, [id]: "порт должен быть положительным числом" }));
       logMsg("Канал: порт должен быть числом");
       return;
     }
@@ -319,9 +384,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       const st: any = await invoke("channel_set_port", { id, port });
       if (st?.error) throw st.error;
       setChState(st);
+      setPortErr((m) => { const n = { ...m }; delete n[id]; return n; });
       setPortDraft((d) => { const n = { ...d }; delete n[id]; return n; });
       logMsg(`Канал: «${titleFor(id)}» — порт ${port} сохранён.`);
     } catch (e: any) {
+      setPortErr((m) => ({ ...m, [id]: String(e) }));
       logMsg(`Канал: порт не сохранён — ${e}`);
     }
   };
@@ -471,6 +538,26 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
+  // B2 UX (22-ответ): добавление профиля/подписки из карточки paid без
+  // привязанного профиля — сразу привязываем новый (иначе «добавлено» и пустая
+  // карточка). Привязка идёт через SSOT-команду channel_bind_config.
+  const autoBindNewProfile = async (prevFiles: Set<string>, reg: any) => {
+    const sc = selectedCard;
+    if (!sc || sc.kind !== "paid" || String(sc.config?.paid_profile || "").trim()) return;
+    const added = ((reg?.profiles || []) as any[]).find(
+      (p) => typeof p.file === "string" && !p.file.startsWith("__") && !prevFiles.has(p.file),
+    );
+    if (!added) return;
+    try {
+      const st: any = await invoke("channel_bind_config", { id: sc.id, key: "paid_profile", value: added.file });
+      if (st?.error) throw st.error;
+      setChState(st);
+      logMsg(`Канал: «${titleFor(sc.id)}» → профиль «${added.name || added.file}».`);
+    } catch (e: any) {
+      logMsg(`Канал: профиль добавлен, но привязать к «${titleFor(sc.id)}» не удалось: ${e}`);
+    }
+  };
+
   const addChannelPick = async () => {
     if (listBusy) return;
     const path = await open({
@@ -480,11 +567,13 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     if (!path) return;
     setListBusy(true);
     logMsg("Канал: добавляю профиль (имя — канон метода)...");
+    const prevFiles = new Set(((registry?.profiles || []) as any[]).map((p) => String(p.file || "")));
     try {
       const reg: any = await invoke("paid_profile_add", { path: String(path) });
       setRegistry(reg);
       refreshRegistry();
       logMsg("Канал: профиль добавлен — выбери его в карточке «Платный».");
+      await autoBindNewProfile(prevFiles, reg);
     } catch (e: any) {
       logMsg(`Канал: не добавить профиль: ${e}`);
     } finally {
@@ -498,12 +587,14 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     setSubBusy(true);
     setSubError("");
     logMsg("Канал: скачиваю подписку по ссылке…");
+    const prevFiles = new Set(((registry?.profiles || []) as any[]).map((p) => String(p.file || "")));
     try {
       const reg: any = await invoke("paid_subscription_add", { url });
       setRegistry(reg);
       setSubUrl("");
       refreshRegistry();
       logMsg("Канал: подписка добавлена — выбери её в карточке «Платный».");
+      await autoBindNewProfile(prevFiles, reg);
     } catch (e: any) {
       const msg = String(e);
       setSubError(msg);
@@ -532,14 +623,57 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
+  // P18 (02-ответ): «Обновить и перезапустить канал» — строго по явному клику:
+  // перекачиваем подписку и перезапускаем живой платный канал с той же
+  // привязкой, чтобы новый список узлов применился сразу.
+  const refreshSubscriptionAndRestart = async (entry: any) => {
+    if (!entry || subBusy) return;
+    const target = cards.find(
+      (c) => c.kind === "paid" && c.config?.paid_profile === entry.file && c.running,
+    );
+    if (!target) {
+      logMsg("Канал: живой платный канал с этой подпиской не найден — обнови подписку кнопкой «Обновить».");
+      return;
+    }
+    setSubBusy(true);
+    setSubError("");
+    try {
+      const reg: any = await invoke("paid_subscription_refresh", { fileId: entry.file });
+      setRegistry(reg);
+      refreshRegistry();
+      logMsg(`Канал: подписка «${entry.name}» обновлена; перезапускаю «${target.title}»…`);
+      try {
+        await invoke("channel_enable", { id: target.id, on: false });
+        await invoke("channel_enable", { id: target.id, on: true });
+        logMsg(`Канал: «${target.title}» перезапущен с новым списком узлов.`);
+      } catch (e: any) {
+        const msg = String(e);
+        setSubError(msg);
+        logMsg(`Канал: подписка обновлена, но перезапустить «${target.title}» не удалось: ${msg}`);
+      }
+      const st: any = await invoke("channels_state");
+      setChState(st);
+    } catch (e: any) {
+      const msg = String(e);
+      setSubError(msg);
+      logMsg(`Канал: не обновить подписку «${entry.name}»: ${msg}`);
+    } finally {
+      setSubBusy(false);
+    }
+  };
+
   // Импорт .conf: без cellId — просто в реестр кредов; с cellId — сразу привязать к ячейке.
-  const importWgPick = async (cellId?: string, explicitName?: string): Promise<string> => {
-    if (listBusy) return "";
+  // Ошибка возвращается вызывающему (мастер покажет wizard.error, панель — cellErr).
+  const importWgPick = async (
+    cellId?: string,
+    explicitName?: string,
+  ): Promise<{ id: string; error: string; notice?: string }> => {
+    if (listBusy) return { id: "", error: "идёт другая операция — повтори" };
     const path = await open({
       multiple: false,
       filters: [{ name: "WireGuard конфигурация", extensions: ["conf"] }],
     });
-    if (!path) return "";
+    if (!path) return { id: "", error: "" };
     setListBusy(true);
     logMsg("Канал: импортирую WireGuard .conf...");
     try {
@@ -548,32 +682,53 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       const s: any = await invoke("wg_creds_import", args);
       setCreds(s);
       refreshRegistry();
-      logMsg(`Канал: креды импортированы (${s.endpoint}).`);
+      // C (22-ответ): поля created_* — SSOT ответа импорта; s.endpoint/s.name
+      // относятся к первой записи и врут при мульти-кредах.
+      const endpoint = String(s?.created_endpoint || s?.endpoint || "");
+      const createdName = String(s?.created_name || s?.name || "");
+      logMsg(`Канал: креды импортированы (${endpoint}).`);
       const createdId = s?.created_id ? String(s.created_id) : "";
+      const notice = s?.prerequisite_missing
+        ? `Креды сохранены (${endpoint}), но канал пока не включится: ${s.prerequisite_missing}`
+        : "";
+      if (notice) logMsg(`Канал: ${notice}`);
+      if (cellId) {
+        if (notice) setCellNoticeMsg(cellId, notice);
+        else clearCellNotice(cellId);
+      }
       if (cellId && createdId) {
         const st: any = await invoke("channel_bind_config", { id: cellId, key: "wg_creds", value: createdId });
         if (st?.error) throw st.error;
         setChState(st);
-        logMsg(`Канал: «${titleFor(cellId)}» → WG-креды «${s.name || createdId}». Применится при следующем включении.`);
+        clearCellError(cellId);
+        logMsg(`Канал: «${titleFor(cellId)}» → WG-креды «${createdName || createdId}». Применится при следующем включении.`);
       }
-      return createdId;
+      return { id: createdId, error: "", notice };
     } catch (e: any) {
-      logMsg(`Канал: не импортировать .conf: ${e}`);
-      return "";
+      const msg = `не импортировать .conf: ${e}`;
+      logMsg(`Канал: ${msg}`);
+      if (cellId) setCellError(cellId, msg);
+      return { id: "", error: msg };
     } finally {
       setListBusy(false);
     }
   };
 
-  const wgReset = async () => {
+  // Сброс кредов — по id записи (22-ответ): без id сбрасывается только
+  // легаси-запись «wg», а не все импортированные конфиги юзера.
+  const wgReset = async (credsId?: string) => {
     if (listBusy) return;
-    if (!await safeConfirm("Сбросить WireGuard-креды? Каналы PMASQUE и PAWG перестанут работать до нового импорта .conf.")) return;
+    if (!await safeConfirm(
+      credsId
+        ? "Сбросить эти WireGuard-креды? Ячейки, привязанные к ним, перестанут работать до нового импорта .conf."
+        : "Сбросить WireGuard-креды? Каналы PMASQUE и PAWG перестанут работать до нового импорта .conf.",
+    )) return;
     setListBusy(true);
     try {
-      await invoke("wg_creds_reset");
+      await invoke("wg_creds_reset", credsId ? { id: credsId } : {});
       setCreds({ present: false });
       refreshRegistry();
-      logMsg("Канал: WG-креды сброшены.");
+      logMsg(credsId ? `Канал: WG-креды «${credsId}» сброшены.` : "Канал: WG-креды сброшены.");
     } catch (e: any) {
       logMsg(`Канал: не сбросить креды: ${e}`);
     } finally {
@@ -657,7 +812,18 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   // ==== Перехват программ ====
   const applyRoutes = (res: any) => {
     if (Array.isArray(res?.rules)) setRules(res.rules);
+    if (Array.isArray(res?.conflicts)) setRouteConflicts(res.conflicts);
   };
+
+  // Ошибка бэкенда приходит либо строкой, либо структурой (route_conflict).
+  const errText = (e: any): string =>
+    typeof e === "string" ? e : (e?.message ?? String(e));
+
+  // Нормализация пути для сверки с бэкендом (SSOT — normalize_path в Rust).
+  const normPath = (v: string) =>
+    v.trim().replace(/^"+|"+$/g, "").replace(/\//g, "\\").toLowerCase();
+  const conflictFor = (r: any) =>
+    routeConflicts.find((c: any) => c.kind === r.kind && c.value === normPath(r.value));
 
   const onDraft = (channel: string, patch: { kind?: string; value?: string }) =>
     setRuleDrafts((d) => ({
@@ -668,6 +834,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const addRule = async (channel: string) => {
     const d = ruleDrafts[channel] || { kind: "exe", value: "" };
     if (!d.value.trim()) {
+      setRouteErr((m) => ({ ...m, [channel]: "укажи путь к exe или папке" }));
       logMsg("Перехват: укажи путь к exe или папке");
       return;
     }
@@ -679,29 +846,90 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         channel,
       });
       applyRoutes(res);
+      setRouteErr((m) => { const n = { ...m }; delete n[channel]; return n; });
       onDraft(channel, { value: "" });
       logMsg(`Перехват: правило для «${titleFor(channel)}» добавлено.`);
     } catch (e: any) {
-      logMsg(`Перехват: не добавить правило — ${e}`);
+      // SSOT J2: тот же exe/папка уже в другом канале — предложить перенос.
+      if (e?.code === "route_conflict") {
+        const ok = await safeConfirm(String(e.message));
+        if (!ok) {
+          setRouteErr((m) => ({
+            ...m,
+            [channel]: `правило осталось в канале «${e.existing_channel_title}»`,
+          }));
+          return;
+        }
+        try {
+          const res = await invoke("app_route_move", {
+            channel: e.existing_channel,
+            kind: d.kind,
+            value: d.value.trim(),
+            toChannel: channel,
+          });
+          applyRoutes(res);
+          setRouteErr((m) => { const n = { ...m }; delete n[channel]; return n; });
+          onDraft(channel, { value: "" });
+          logMsg(`Перехват: правило перенесено в «${titleFor(channel)}».`);
+        } catch (e2: any) {
+          const msg = errText(e2);
+          setRouteErr((m) => ({ ...m, [channel]: msg }));
+          logMsg(`Перехват: не перенести правило — ${msg}`);
+        }
+        return;
+      }
+      const msg = errText(e);
+      setRouteErr((m) => ({ ...m, [channel]: msg }));
+      logMsg(`Перехват: не добавить правило — ${msg}`);
     }
   };
 
-  const removeRule = async (index: number) => {
+  const removeRule = async (r: any) => {
     try {
-      const res = await invoke("app_route_remove", { index });
+      const res = await invoke("app_route_remove", {
+        channel: r.channel,
+        kind: r.kind,
+        value: r.value,
+      });
       applyRoutes(res);
       logMsg("Перехват: правило удалено.");
     } catch (e: any) {
-      logMsg(`Перехват: не удалить правило — ${e}`);
+      const msg = errText(e);
+      setRouteErr((m) => ({ ...m, [r.channel]: msg }));
+      logMsg(`Перехват: не удалить правило — ${msg}`);
     }
   };
 
-  const toggleRule = async (index: number, enabled: boolean) => {
+  const toggleRule = async (r: any, enabled: boolean) => {
     try {
-      const res = await invoke("app_route_set_enabled", { index, enabled });
+      const res = await invoke("app_route_set_enabled", {
+        channel: r.channel,
+        kind: r.kind,
+        value: r.value,
+        enabled,
+      });
       applyRoutes(res);
     } catch (e: any) {
-      logMsg(`Перехват: не переключить правило — ${e}`);
+      const msg = errText(e);
+      setRouteErr((m) => ({ ...m, [r.channel]: msg }));
+      logMsg(`Перехват: не переключить правило — ${msg}`);
+    }
+  };
+
+  // Старый конфликт (одно правило в нескольких каналах): оставить только здесь.
+  const resolveConflict = async (conflict: any, keepChannel: string) => {
+    try {
+      const res = await invoke("app_route_resolve", {
+        kind: conflict.kind,
+        value: conflict.value,
+        keepChannel,
+      });
+      applyRoutes(res);
+      logMsg(`Перехват: конфликт разрешён — правило оставлено в «${titleFor(keepChannel)}».`);
+    } catch (e: any) {
+      const msg = errText(e);
+      setRouteErr((m) => ({ ...m, [keepChannel]: msg }));
+      logMsg(`Перехват: не разрешить конфликт — ${msg}`);
     }
   };
 
@@ -747,6 +975,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const saveRename = async (id: string) => {
     const name = renameDraft.trim();
     if (!name) {
+      setCellError(id, "имя ячейки не может быть пустым");
       logMsg("Канал: имя ячейки не может быть пустым.");
       return;
     }
@@ -754,9 +983,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       const st: any = await invoke("channel_rename", { id, name });
       if (st?.error) throw st.error;
       setChState(st);
+      clearCellError(id);
       setRenamingId(null);
       logMsg(`Канал: ячейка переименована → «${name}».`);
     } catch (e: any) {
+      setCellError(id, String(e));
       logMsg(`Канал: не переименовать ячейку — ${e}`);
     }
   };
@@ -768,9 +999,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       const st: any = await invoke("channel_delete", { id: c.id });
       if (st?.error) throw st.error;
       setChState(st);
+      clearCellError(c.id);
       if (selectedId === c.id) pickChannel(st?.live_id || "");
       logMsg(`Канал: ячейка «${c.title}» удалена.`);
     } catch (e: any) {
+      setCellError(c.id, String(e));
       logMsg(`Канал: не удалить ячейку — ${e}`);
     }
   };
@@ -780,9 +1013,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   const wizardImportWg = async () => {
     if (!wizard || listBusy) return;
-    const createdId = await importWgPick(undefined, wizard.name);
-    if (createdId) {
-      setWizard((w) => w ? { ...w, credsId: createdId, error: "" } : w);
+    const res = await importWgPick(undefined, wizard.name);
+    if (res.id) {
+      setWizard((w) => w ? { ...w, credsId: res.id, error: "", notice: res.notice } : w);
+    } else if (res.error) {
+      setWizard((w) => w ? { ...w, error: res.error } : w);
     }
   };
 
@@ -826,7 +1061,13 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       || (c.kind === "dpi" && c.enabled)
     );
     const myRules = rules
-      .map((r: any, index: number) => ({ r, index }))
+      .map((r: any, index: number) => ({
+        r,
+        index,
+        // Стабильный ключ: индекс в общем массиве сдвигается поллингом.
+        key: `${r.channel}\u0000${r.kind}\u0000${r.value}`,
+        conflict: conflictFor(r),
+      }))
       .filter(({ r }) => (r.channel || "") === c.id);
     // chState и ch опрашиваются НЕЗАВИСИМО: при ошибке channel_status ch=null,
     // а свежий chState ещё может говорить running=true. Функция обязана пережить null.
@@ -849,6 +1090,8 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       onInterceptToggle: toggleChannelIntercept, relayBusy,
       testResult: testCache.results[testKeyFor(c.id)], testRunning: testCache.running,
       portDraft, livePort: c.kind === "dpi" ? c.dpi?.bound_port ?? null : channelRuntimePort(ch, c.id),
+      portErr: portErr[c.id] ?? "",
+      routeErr: routeErr[c.id] ?? "",
       dpiProbe, dpiProbeBusy, dpiProbeTarget, onProbeDpi: probeDpi,
       onDpiProbeTarget: (field: "host" | "port", value: string) =>
         setDpiProbeTarget((target) => ({ ...target, [field]: value })),
@@ -857,10 +1100,12 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
       onPaidProfile: bindPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
       onAddSubscription: addSubscription, onRefreshSubscription: refreshSubscription,
+      onRefreshRestartSubscription: refreshSubscriptionAndRestart,
       subUrl, onSubUrl: setSubUrl, subBusy, subError,
       onImportWg: importWgPick, onBindWg: bindWgCreds, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
       onPaidCountry: selectPaidCountry, onPaidHealth: checkPaidHealth, onSaveDpi: saveDpiProfile,
       onDraft, onAddRule: addRule, onRemoveRule: removeRule, onToggleRule: toggleRule,
+      onResolveConflict: resolveConflict, channelTitle: titleFor,
       chState, registry, config, profiles, creds, hasCreds, warp, hasWarpAccount, awg, awgBusy,
       hasAwgAccount, psiphon, listBusy, paidSel: paidSelFor, paidSelBusy, paidHealth: paidHealthFor, paidHealthBusy,
       paidCountriesSorted: sortedCountries(paidSelFor, paidHealthFor),
@@ -1008,6 +1253,19 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
               const sel = selectedCard?.id === c.id;
               const tr = testCache.results[testKeyFor(c.id)];
               const dot = p.isLive ? "bg-green-500" : p.isDead ? "bg-amber-500" : "bg-red-500";
+              // Стабильность (Этап 4): маленький процент рядом со статусом,
+              // только когда пробы уже есть (иначе не рисуем фиктивные цифры).
+              const st = (c as any).stability;
+              const stProbes = Number(st?.probes ?? 0);
+              const stPercent = Number(st?.percent ?? 0);
+              const stSufficient = Boolean(st?.sufficient);
+              const stCls = !stSufficient
+                ? "text-gray-500"
+                : stPercent >= 99.5
+                  ? "text-green-700"
+                  : stPercent >= 97
+                    ? "text-amber-700"
+                    : "text-red-600";
               const openMenu = menuId === c.id;
               return (
                 <div
@@ -1020,30 +1278,38 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                   }
                 >
                   {renamingId === c.id ? (
-                    <div className="p-2 flex items-center gap-1">
-                      <input
-                        autoFocus
-                        value={renameDraft}
-                        onChange={(e) => setRenameDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") void saveRename(c.id);
-                          if (e.key === "Escape") setRenamingId(null);
-                        }}
-                        className="border rounded px-2 py-1 text-sm flex-1 min-w-0"
-                      />
-                      <button
-                        onClick={() => void saveRename(c.id)}
-                        className="px-2 py-1 rounded bg-sky-600 text-white text-xs font-semibold"
-                      >
-                        OK
-                      </button>
-                      <button
-                        onClick={() => setRenamingId(null)}
-                        title="Отменить"
-                        className="px-2 py-1 rounded border text-xs"
-                      >
-                        ×
-                      </button>
+                    <div className="p-2">
+                      <div className="flex items-center gap-1">
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void saveRename(c.id);
+                            if (e.key === "Escape") setRenamingId(null);
+                          }}
+                          className="border rounded px-2 py-1 text-sm flex-1 min-w-0"
+                        />
+                        <button
+                          onClick={() => void saveRename(c.id)}
+                          className="px-2 py-1 rounded bg-sky-600 text-white text-xs font-semibold"
+                        >
+                          OK
+                        </button>
+                        <button
+                          onClick={() => setRenamingId(null)}
+                          title="Отменить"
+                          className="px-2 py-1 rounded border text-xs"
+                        >
+                          ×
+                        </button>
+                      </div>
+                      {cellErr[c.id] && (
+                        <p className="mt-1 text-xs text-red-600 break-words">{cellErr[c.id]}</p>
+                      )}
+                      {cellNotice[c.id] && (
+                        <p className="mt-1 text-xs text-amber-700 break-words">{cellNotice[c.id]}</p>
+                      )}
                     </div>
                   ) : (
                     <div
@@ -1095,6 +1361,14 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                         {c.has_socks_port && p.interceptRunning && (
                           <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">перехват</span>
                         )}
+                        {stProbes > 0 && (
+                          <span
+                            className={"font-semibold " + stCls}
+                            title={`Стабильность: ${stPercent}% (успешных ${st?.ok ?? 0} из ${stProbes} проб за ${st?.window_hours ?? 24}ч, покрытие ${st?.covered_hours ?? 0}ч)${stSufficient ? "" : " — данных мало для вердикта"}`}
+                          >
+                            {stPercent}%
+                          </span>
+                        )}
                         {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
                           <span className="px-1.5 py-0 rounded bg-gray-100 text-gray-500">перехват: чекбокс вкл, релей выкл</span>
                         )}
@@ -1120,6 +1394,12 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                       </button>
                     </div>
                   )}
+                  {renamingId !== c.id && cellErr[c.id] && (
+                    <p className="px-3 pb-2 text-xs text-red-600 break-words">{cellErr[c.id]}</p>
+                  )}
+                  {renamingId !== c.id && cellNotice[c.id] && (
+                    <p className="px-3 pb-2 text-xs text-amber-700 break-words">{cellNotice[c.id]}</p>
+                  )}
                 </div>
               );
             })}
@@ -1144,6 +1424,10 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                       setIsTesting={setIsTesting}
                       activeOp={activeOp}
                       setActiveOp={setActiveOp}
+                      dpiActive={cards.some((c) => c.kind === "dpi" && c.running)}
+                      activeInterceptChannels={relayActiveCh
+                        .filter((x: any) => x.id !== "dpi")
+                        .map((x: any) => titleFor(x.id))}
                     />
                   ) : undefined,
                 }}
@@ -1318,6 +1602,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                     </>
                   )}
                   {wizard.error && <p className="text-xs text-red-600 break-words">{wizard.error}</p>}
+                  {wizard.notice && (
+                    <p className="text-xs text-amber-700 break-words">{wizard.notice}</p>
+                  )}
                   <div className="flex justify-between gap-2">
                     <button
                       onClick={() => setWizard((w) => w ? { ...w, step: "name" } : w)}
