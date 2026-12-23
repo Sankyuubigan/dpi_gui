@@ -20,7 +20,8 @@
     "@tauri-apps/plugin-updater": "^2.10.1",
     "lucide-react": "^0.378.0",
     "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "react-dom": "^18.2.0",
+    "@my-tauri-plugins/web-ui-utils": "file:../cross-app-plugins/web-ui-utils"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.0.0",

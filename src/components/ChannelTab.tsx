@@ -7,6 +7,7 @@ import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
 import StabilityCapsule from "./channels/StabilityCapsule";
+import { useBackdropClose } from "@my-tauri-plugins/web-ui-utils/react";
 
 /// Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
 ///  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -103,6 +104,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     /// Янтарное замечание частичного успеха (креды сохранены, конфиг не собран).
     notice?: string;
   }>(null);
+  // Фон мастера: закрытие только при клике, начавшемся на фоне (выделение
+  // текста в input и отпускание мыши снаружи не закрывает окно).
+  const wizardBackdropRef = useBackdropClose<HTMLDivElement>(() => setWizard(null), Boolean(wizard));
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [menuId, setMenuId] = useState<string | null>(null);
@@ -1485,13 +1489,10 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         ];
         return (
           <div
+            ref={wizardBackdropRef}
             className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4"
-            onClick={() => setWizard(null)}
           >
-            <div
-              className="bg-white rounded-xl shadow-xl w-full max-w-md p-4"
-              onClick={(e) => e.stopPropagation()}
-            >
+            <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-4">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="font-bold text-gray-800">
                   Новый канал — шаг {wizard.step === "type" ? "1/3 тип" : wizard.step === "name" ? "2/3 имя" : "3/3 конфиг"}
