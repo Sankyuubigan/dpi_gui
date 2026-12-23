@@ -1,8 +1,9 @@
 import {
-  Loader2, Plus, Trash2, FileUp, KeyRound, RotateCcw, Cloud, Shield, Radio,
-  Link2, RefreshCw,
+  Loader2, Plus, FileUp, KeyRound, RotateCcw, Cloud, Shield, Radio,
+  RefreshCw,
 } from "lucide-react";
 import StabilityCapsule from "./StabilityCapsule";
+import PaidProfilePicker, { paidYamlProfiles } from "./PaidProfilePicker";
 
 /** Панели, специфичные для ТИПА канала (редизайн 08.12.26).
  *  Всё состояние/действия приходят сверху одним объектом `p` (CardCtx):
@@ -60,73 +61,26 @@ function PaidPanel({ p }: { p: any }) {
     onAddSubscription, onRefreshSubscription, onRefreshRestartSubscription,
     subUrl, onSubUrl, subBusy, subError,
   } = p;
-  // Legacy-записи платного реестра (миграция paid_source) могут не иметь type:
-  // платность определяется именем файла, как в paid_names_canonicalize.
-  const yaml = ((registry?.profiles || []) as any[]).filter(
-    (e) => e.type === "yaml"
-      || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
-  );
+  const yaml = paidYamlProfiles(registry);
   const boundProfile = card?.config?.paid_profile || "";
   const selected = yaml.find((e) => e.file === boundProfile);
   return (
     <div className="mt-3 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm">
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="font-semibold text-sky-800">Профиль подписки:</span>
-        <select
-          value={boundProfile}
-          onChange={(e) => onPaidProfile(e.target.value)}
-          disabled={listBusy}
-          title="Какой .yaml-профиль привязан к этой ячейке канала"
-          className="border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 max-w-[280px]"
-        >
-          <option value="">— не выбран —</option>
-          {yaml.map((e) => (
-            <option key={e.file} value={e.file}>{e.name}</option>
-          ))}
-        </select>
-        <button
-          onClick={onAddYaml}
-          disabled={listBusy}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white font-semibold"
-        >
-          {listBusy ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
-          Добавить .yaml
-        </button>
-        {selected && (
-          <button
-            onClick={() => onDeleteEntry(selected)}
-            disabled={listBusy}
-            title="Удалить профиль и его файл с диска"
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-red-200 text-red-500 hover:bg-red-50 font-semibold"
-          >
-            <Trash2 size={12} /> Удалить профиль
-          </button>
-        )}
-      </div>
-
-      <div className="mt-2 flex items-center gap-2 flex-wrap">
-        <input
-          type="text"
-          value={subUrl || ""}
-          onChange={(e) => onSubUrl(e.target.value)}
-          placeholder="https://…, happ://crypt… или vless://… (одиночный URI)"
-          disabled={subBusy || listBusy}
-          title="Ссылка подписки: https://…, happ://add/…, зашифрованная happ://crypt… (base64-список URI), готовый YAML mihomo или одиночный proxy-URI (vless/vmess/trojan/ss/hysteria2/tuic) — URI принимается без сети"
-          className="flex-1 min-w-[240px] border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 text-xs disabled:opacity-60"
-        />
-        <button
-          onClick={onAddSubscription}
-          disabled={subBusy || listBusy || !(subUrl || "").trim()}
-          title="Скачать подписку (happ://crypt… расшифруется автоматически), сконвертировать в профиль mihomo и добавить в список"
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white font-semibold"
-        >
-          {subBusy ? <Loader2 size={12} className="animate-spin" /> : <Link2 size={12} />}
-          Добавить по ссылке
-        </button>
-      </div>
-      {subError && (
-        <p className="mt-1 text-xs text-red-600 break-words">Не удалось: {subError}</p>
-      )}
+      <PaidProfilePicker
+        yaml={yaml}
+        value={boundProfile}
+        onChange={onPaidProfile}
+        onAddYaml={onAddYaml}
+        onDeleteEntry={onDeleteEntry}
+        showDelete
+        listBusy={listBusy}
+        subUrl={subUrl || ""}
+        onSubUrl={onSubUrl}
+        onAddSubscription={onAddSubscription}
+        subBusy={subBusy}
+        subError={subError}
+        framed={false}
+      />
 
       {selected && (selected.type === "subscription" || selected.type === "uri") && (
         <div className="mt-2 flex items-center gap-2 flex-wrap text-xs text-sky-900/80">

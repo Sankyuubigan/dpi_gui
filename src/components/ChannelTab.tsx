@@ -7,6 +7,7 @@ import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
 import StabilityCapsule from "./channels/StabilityCapsule";
+import PaidProfilePicker, { paidYamlProfiles } from "./channels/PaidProfilePicker";
 import { useBackdropClose } from "@my-tauri-plugins/web-ui-utils/react";
 
 /// Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
@@ -94,7 +95,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const paidHealthKeyRef = useRef("");
   // Мульти-ячейки: мастер «+ Добавить канал», переименование и меню ячейки.
   const [wizard, setWizard] = useState<null | {
-    step: "type" | "name" | "config";
     kind: string;
     name: string;
     paidFile: string;
@@ -563,13 +563,13 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const addChannelPick = async () => {
-    if (listBusy) return;
+  const addChannelPick = async (): Promise<{ file: string; error?: string }> => {
+    if (listBusy) return { file: "", error: "идёт другая операция — повтори позже" };
     const path = await open({
       multiple: false,
       filters: [{ name: "Профиль mihomo/clash (YAML)", extensions: ["yaml", "yml"] }],
     });
-    if (!path) return;
+    if (!path) return { file: "" };
     setListBusy(true);
     logMsg("Канал: добавляю профиль (имя — канон метода)...");
     const prevFiles = new Set(((registry?.profiles || []) as any[]).map((p) => String(p.file || "")));
@@ -577,18 +577,24 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       const reg: any = await invoke("paid_profile_add", { path: String(path) });
       setRegistry(reg);
       refreshRegistry();
+      const added = ((reg?.profiles || []) as any[]).find(
+        (e) => typeof e.file === "string" && !e.file.startsWith("__") && !prevFiles.has(e.file),
+      );
       logMsg("Канал: профиль добавлен — выбери его в карточке «Платный».");
       await autoBindNewProfile(prevFiles, reg);
+      return { file: added ? String(added.file) : "" };
     } catch (e: any) {
       logMsg(`Канал: не добавить профиль: ${e}`);
+      return { file: "", error: String(e) };
     } finally {
       setListBusy(false);
     }
   };
 
-  const addSubscription = async () => {
+  const addSubscription = async (): Promise<{ file: string; error?: string }> => {
     const url = subUrl.trim();
-    if (!url || subBusy) return;
+    if (!url) return { file: "" };
+    if (subBusy) return { file: "", error: "идёт другая операция — повтори позже" };
     setSubBusy(true);
     setSubError("");
     logMsg("Канал: скачиваю подписку по ссылке…");
@@ -598,12 +604,17 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       setRegistry(reg);
       setSubUrl("");
       refreshRegistry();
+      const added = ((reg?.profiles || []) as any[]).find(
+        (e) => typeof e.file === "string" && !e.file.startsWith("__") && !prevFiles.has(e.file),
+      );
       logMsg("Канал: подписка добавлена — выбери её в карточке «Платный».");
       await autoBindNewProfile(prevFiles, reg);
+      return { file: added ? String(added.file) : "" };
     } catch (e: any) {
       const msg = String(e);
       setSubError(msg);
       logMsg(`Канал: не добавить подписку: ${msg}`);
+      return { file: "", error: msg };
     } finally {
       setSubBusy(false);
     }
@@ -1014,7 +1025,28 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   };
 
   const openWizard = () =>
-    setWizard({ step: "type", kind: "", name: "", paidFile: "", credsId: "", busy: false, error: "" });
+    setWizard({ kind: "", name: "", paidFile: "", credsId: "", busy: false, error: "" });
+
+  // Этап 5 (спец): добавление профиля/подписки прямо из мастера шага 3/3 —
+  // раньше без единого .yaml это был тупик. Новый файл авто-выбирается
+  // в wizard.paidFile, ошибка — в wizard.error.
+  const wizardAddYaml = async () => {
+    const r = await addChannelPick();
+    if (r.error) {
+      setWizard((w) => w ? { ...w, error: r.error! } : w);
+    } else if (r.file) {
+      setWizard((w) => w ? { ...w, paidFile: r.file, error: "" } : w);
+    }
+  };
+
+  const wizardAddSubscription = async () => {
+    const r = await addSubscription();
+    if (r.error) {
+      setWizard((w) => w ? { ...w, error: r.error! } : w);
+    } else if (r.file) {
+      setWizard((w) => w ? { ...w, paidFile: r.file, error: "" } : w);
+    }
+  };
 
   const wizardImportWg = async () => {
     if (!wizard || listBusy) return;
@@ -1477,10 +1509,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       </div>
 
       {wizard && (() => {
-        const yaml = ((registry?.profiles || []) as any[]).filter(
-          (e) => e.type === "yaml"
-            || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
-        );
+        const yaml = paidYamlProfiles(registry);
         const wgList = (creds?.creds || []) as any[];
         const types = [
           { kind: "paid", title: "Платный", hint: "профиль .yaml или подписка" },
@@ -1492,11 +1521,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
             ref={wizardBackdropRef}
             className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4"
           >
-            <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-4">
+            <div className="bg-white rounded-xl shadow-xl w-full max-w-lg p-4 max-h-[90vh] overflow-y-auto">
               <div className="flex items-center justify-between gap-2">
-                <h4 className="font-bold text-gray-800">
-                  Новый канал — шаг {wizard.step === "type" ? "1/3 тип" : wizard.step === "name" ? "2/3 имя" : "3/3 конфиг"}
-                </h4>
+                <h4 className="font-bold text-gray-800">Новый канал</h4>
                 <button
                   onClick={() => setWizard(null)}
                   title="Закрыть"
@@ -1505,118 +1532,108 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                   <X size={16} />
                 </button>
               </div>
-              {wizard.step === "type" && (
-                <div className="mt-3 flex flex-col gap-2">
-                  {types.map((t) => (
-                    <button
-                      key={t.kind}
-                      onClick={() => setWizard((w) => w ? { ...w, kind: t.kind, step: "name" } : w)}
-                      className="text-left rounded-lg border border-gray-200 px-3 py-2 hover:border-sky-300 hover:bg-sky-50"
-                    >
-                      <span className="block font-semibold text-gray-800 text-sm">{t.title}</span>
-                      <span className="block text-xs text-gray-500">{t.hint}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {wizard.step === "name" && (
-                <div className="mt-3 flex flex-col gap-2">
-                  <label className="text-xs text-gray-600">Имя ячейки (видно в списке слева; должно быть уникальным)</label>
-                  <input
-                    autoFocus
-                    value={wizard.name}
-                    onChange={(e) => setWizard((w) => w ? { ...w, name: e.target.value, error: "" } : w)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && wizard.name.trim()) {
-                        setWizard((w) => w ? { ...w, step: "config" } : w);
-                      }
-                    }}
-                    placeholder="Например: Proton NL"
-                    className="border rounded px-2 py-1.5 text-sm"
-                  />
-                  {wizard.error && <p className="text-xs text-red-600">{wizard.error}</p>}
-                  <div className="flex justify-between gap-2">
-                    <button
-                      onClick={() => setWizard((w) => w ? { ...w, step: "type" } : w)}
-                      className="px-3 py-1 rounded border text-sm"
-                    >
-                      Назад
-                    </button>
-                    <button
-                      disabled={!wizard.name.trim()}
-                      onClick={() => setWizard((w) => w ? { ...w, step: "config", error: "" } : w)}
-                      className="px-3 py-1 rounded bg-sky-600 text-white text-sm font-semibold disabled:bg-gray-300"
-                    >
-                      Далее
-                    </button>
-                  </div>
-                </div>
-              )}
-              {wizard.step === "config" && (
-                <div className="mt-3 flex flex-col gap-2 text-sm">
-                  {wizard.kind === "paid" ? (
-                    <>
-                      <label className="text-xs text-gray-600">Профиль подписки для этой ячейки:</label>
-                      <select
-                        value={wizard.paidFile}
-                        onChange={(e) => setWizard((w) => w ? { ...w, paidFile: e.target.value, error: "" } : w)}
-                        className="border rounded px-2 py-1.5"
-                      >
-                        <option value="">— выбери профиль —</option>
-                        {yaml.map((e) => (
-                          <option key={e.file} value={e.file}>{e.name}</option>
-                        ))}
-                      </select>
-                      {yaml.length === 0 && (
-                        <p className="text-xs text-amber-700">
-                          Профилей ещё нет: добавь .yaml или подписку в панели существующей платной
-                          ячейки и повтори.
-                        </p>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <label className="text-xs text-gray-600">WireGuard-креды для этой ячейки:</label>
-                      <select
-                        value={wizard.credsId}
-                        onChange={(e) => setWizard((w) => w ? { ...w, credsId: e.target.value, error: "" } : w)}
-                        className="border rounded px-2 py-1.5"
-                      >
-                        <option value="">— выбери или импортируй —</option>
-                        {wgList.map((c: any) => (
-                          <option key={c.id} value={c.id}>{c.name} · {c.endpoint}</option>
-                        ))}
-                      </select>
+
+              <div className="mt-3">
+                <label className="text-xs text-gray-600 font-semibold">Тип канала</label>
+                <div className="mt-1 grid grid-cols-1 gap-2">
+                  {types.map((t) => {
+                    const active = wizard.kind === t.kind;
+                    return (
                       <button
-                        onClick={() => void wizardImportWg()}
-                        disabled={listBusy}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold text-sm"
+                        key={t.kind}
+                        onClick={() => setWizard((w) => w ? { ...w, kind: t.kind, error: "" } : w)}
+                        className={`text-left rounded-lg border px-3 py-2 transition-colors ${
+                          active
+                            ? "border-sky-500 bg-sky-50 ring-1 ring-sky-400"
+                            : "border-gray-200 hover:border-sky-300 hover:bg-sky-50"
+                        }`}
                       >
-                        <FileUp size={12} /> Импортировать .conf
+                        <span className="block font-semibold text-gray-800 text-sm">
+                          {t.title}
+                        </span>
+                        <span className="block text-xs text-gray-500">{t.hint}</span>
                       </button>
-                    </>
-                  )}
-                  {wizard.error && <p className="text-xs text-red-600 break-words">{wizard.error}</p>}
-                  {wizard.notice && (
-                    <p className="text-xs text-amber-700 break-words">{wizard.notice}</p>
-                  )}
-                  <div className="flex justify-between gap-2">
-                    <button
-                      onClick={() => setWizard((w) => w ? { ...w, step: "name" } : w)}
-                      className="px-3 py-1 rounded border text-sm"
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-col gap-1">
+                <label className="text-xs text-gray-600 font-semibold">
+                  Имя ячейки (видно в списке слева; должно быть уникальным)
+                </label>
+                <input
+                  value={wizard.name}
+                  onChange={(e) => setWizard((w) => w ? { ...w, name: e.target.value, error: "" } : w)}
+                  placeholder="Например: Proton NL"
+                  className="border rounded px-2 py-1.5 text-sm"
+                />
+              </div>
+
+              <div className="mt-3">
+                {!wizard.kind ? (
+                  <p className="text-xs text-gray-500">
+                    Выбери тип канала — ниже появится его конфигурация.
+                  </p>
+                ) : wizard.kind === "paid" ? (
+                  <PaidProfilePicker
+                    yaml={yaml}
+                    value={wizard.paidFile}
+                    onChange={(file) => setWizard((w) => w ? { ...w, paidFile: file, error: "" } : w)}
+                    onAddYaml={() => void wizardAddYaml()}
+                    listBusy={listBusy}
+                    subUrl={subUrl}
+                    onSubUrl={setSubUrl}
+                    onAddSubscription={() => void wizardAddSubscription()}
+                    subBusy={subBusy}
+                    subError={""}
+                  />
+                ) : (
+                  <div className="flex flex-col gap-2 text-sm border border-sky-200 bg-sky-50 rounded-lg p-3">
+                    <label className="text-xs text-gray-600 font-semibold">
+                      WireGuard-креды для этой ячейки:
+                    </label>
+                    <select
+                      value={wizard.credsId}
+                      onChange={(e) => setWizard((w) => w ? { ...w, credsId: e.target.value, error: "" } : w)}
+                      className="border rounded px-2 py-1.5"
                     >
-                      Назад
-                    </button>
+                      <option value="">— выбери или импортируй —</option>
+                      {wgList.map((c: any) => (
+                        <option key={c.id} value={c.id}>{c.name} · {c.endpoint}</option>
+                      ))}
+                    </select>
                     <button
-                      onClick={() => void createFromWizard()}
-                      disabled={wizard.busy}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-sm font-semibold"
+                      onClick={() => void wizardImportWg()}
+                      disabled={listBusy}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white font-semibold text-sm self-start"
                     >
-                      {wizard.busy && <Loader2 size={12} className="animate-spin" />} Создать
+                      <FileUp size={12} /> Импортировать .conf
                     </button>
                   </div>
-                </div>
+                )}
+              </div>
+
+              {wizard.error && <p className="mt-2 text-xs text-red-600 break-words">{wizard.error}</p>}
+              {wizard.notice && (
+                <p className="mt-1 text-xs text-amber-700 break-words">{wizard.notice}</p>
               )}
+
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  onClick={() => setWizard(null)}
+                  className="px-3 py-1 rounded border text-sm"
+                >
+                  Отмена
+                </button>
+                <button
+                  onClick={() => void createFromWizard()}
+                  disabled={wizard.busy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-sm font-semibold"
+                >
+                  {wizard.busy && <Loader2 size={12} className="animate-spin" />} Создать
+                </button>
+              </div>
             </div>
           </div>
         );
