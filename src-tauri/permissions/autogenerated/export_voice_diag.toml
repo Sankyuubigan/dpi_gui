@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-export-voice-diag"
+description = "Enables the export_voice_diag command without any pre-configured scope."
+commands.allow = ["export_voice_diag"]
+
+[[permission]]
+identifier = "deny-export-voice-diag"
+description = "Denies the export_voice_diag command without any pre-configured scope."
+commands.deny = ["export_voice_diag"]

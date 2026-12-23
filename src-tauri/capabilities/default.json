@@ -79,6 +79,8 @@
     "allow-profile-voice-quick",
     "allow-profile-voice-soak",
     "allow-channel-voice-probe",
+    "allow-dpi-profile-preflight",
+    "allow-export-voice-diag",
     "allow-job-start",
     "allow-job-cancel",
     "allow-job-get-state"

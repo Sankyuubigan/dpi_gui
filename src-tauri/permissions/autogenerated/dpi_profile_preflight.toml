@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dpi-profile-preflight"
+description = "Enables the dpi_profile_preflight command without any pre-configured scope."
+commands.allow = ["dpi_profile_preflight"]
+
+[[permission]]
+identifier = "deny-dpi-profile-preflight"
+description = "Denies the dpi_profile_preflight command without any pre-configured scope."
+commands.deny = ["dpi_profile_preflight"]

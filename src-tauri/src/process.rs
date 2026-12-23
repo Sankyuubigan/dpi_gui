@@ -1951,6 +1951,65 @@ mod tests {
         assert!(checked >= 40, "Discord-секций найдено слишком мало: {}", checked);
     }
 
+    /// Контрактный аудит Discord-покрытия профилей (этап 4.1 ответа спеца 05):
+    /// фиксируем ФАКТ текущего корпуса, не меняя 48+ профилей вслепую.
+    /// 1) `Discord Media` с `--hostlist-domains=discord.media` намеренно НЕ
+    ///    включает порт 443 (wss://*.discord.media:443 обслуживают Domain/IP TLS);
+    /// 2) только профиль `2.0.0 - General (EXP)` (минимум) несёт в `Discord Voice`
+    ///    расширенный l7-фильтр `discord,stun,unknown` + `--payload=unknown`.
+    /// Изменение этих фактов требует живого замера на стенде и обновления теста.
+    #[test]
+    fn discord_profile_contract_audit_voice_l7_and_media_443() {
+        let profiles = default_profiles();
+        let mut voice_unknown_l7: Vec<String> = Vec::new();
+        let mut media_sections = 0usize;
+        for p in &profiles {
+            if WinwsEngine::from_profile(p).ok() != Some(WinwsEngine::Zapret2) {
+                continue;
+            }
+            let name = p["name"].as_str().unwrap_or("?");
+            let args = p["args"].as_str().unwrap_or("");
+            for section in args.split("--new") {
+                if section.contains("--hostlist-domains=discord.media") {
+                    media_sections += 1;
+                    let filter_tcp = section
+                        .split_whitespace()
+                        .find(|a| a.starts_with("--filter-tcp="))
+                        .unwrap_or("");
+                    let has_443 = filter_tcp
+                        .strip_prefix("--filter-tcp=")
+                        .is_some_and(|ports| {
+                            ports.split(',').any(|p| {
+                                p == "443"
+                                    || p.strip_prefix("443-").is_some()
+                                    || p.strip_suffix("-443").is_some()
+                            })
+                        });
+                    assert!(
+                        !has_443,
+                        "{}: Discord Media неожиданно включает 443 в {}: {}",
+                        name,
+                        filter_tcp,
+                        section.trim()
+                    );
+                }
+                if section.contains("Discord Voice") {
+                    if section.contains("--filter-l7=discord,stun,unknown")
+                        && section.contains("--payload=unknown")
+                    {
+                        voice_unknown_l7.push(name.to_string());
+                    }
+                }
+            }
+        }
+        assert!(media_sections >= 20, "Discord Media секций слишком мало: {}", media_sections);
+        assert!(
+            voice_unknown_l7.iter().any(|n| n == "2.0.0 - General (EXP)"),
+            "2.0.0 - General (EXP) обязан нести --filter-l7=discord,stun,unknown + --payload=unknown в Discord Voice; найдено: {:?}",
+            voice_unknown_l7
+        );
+    }
+
     #[test]
     fn dpi_off_channel_skips_general_and_google_appends_channel_exclude() {
         // Этап A (группы маршрутизации, 19.11.26): dpi-группа НЕ на winws →

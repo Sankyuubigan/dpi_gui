@@ -8,11 +8,32 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::app_capture::CaptureState;
 use crate::app_socks;
+
+/// Последние relay-close строки с ошибкой или `bytes_down=0` для экспорта
+/// голосовой диагностики (этап 5 ответа спеца 05). Bounded, без payload/секретов.
+static RELAY_CLOSE_RING: LazyLock<Mutex<std::collections::VecDeque<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+fn remember_relay_close(line: String) {
+    if let Ok(mut ring) = RELAY_CLOSE_RING.lock() {
+        if ring.len() >= 200 {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+}
+
+/// Последние `limit` relay-close с ошибками / `bytes_down=0` (новые в конце).
+pub fn recent_relay_close_errors(limit: usize) -> Vec<String> {
+    let Ok(ring) = RELAY_CLOSE_RING.lock() else { return Vec::new(); };
+    let skip = ring.len().saturating_sub(limit);
+    ring.iter().skip(skip).cloned().collect()
+}
 
 /// Единственный владелец relay-порта (07-Q6): reuse выключен (= SO_EXCLUSIVEADDRUSE
 /// на Windows, паттерн dpi_direct), чтобы чужой процесс не перехватил 5800x.
@@ -141,6 +162,90 @@ enum RelayUpstream {
     Dpi(crate::dpi_direct::DpiTcpStream),
 }
 
+/// Пассивная обёртка: наблюдает исходящие байты (ClientHello) до отправки в
+/// upstream, не добавляя peek/таймаутов и не меняя latency.
+struct ObservingUpstream {
+    inner: RelayUpstream,
+    sniffer: Arc<std::sync::Mutex<crate::tls_meta::ClientHelloSniffer>>,
+}
+
+impl Read for ObservingUpstream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.inner.read(buf) }
+}
+
+impl Write for ObservingUpstream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Ok(mut sniffer) = self.sniffer.lock() {
+            sniffer.observe(buf);
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+
+impl crate::app_socks::RelayStream for ObservingUpstream {
+    fn try_clone_stream(&self) -> io::Result<Self> {
+        Ok(Self {
+            inner: self.inner.try_clone_stream()?,
+            sniffer: Arc::clone(&self.sniffer),
+        })
+    }
+    fn shutdown_write(&self) -> io::Result<()> { self.inner.shutdown_write() }
+    fn shutdown_both(&self) -> io::Result<()> { self.inner.shutdown_both() }
+    fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        self.inner.set_io_timeouts(read, write)
+    }
+}
+
+/// Неизменяемый снимок контекста DPI на момент старта соединения (защита от
+/// гонки при смене профиля во время жизни потока).
+#[derive(Clone, Debug, Default)]
+struct RelayMetaSnapshot {
+    dpi_sport: Option<u16>,
+    profile: Option<String>,
+    engine: Option<&'static str>,
+}
+
+impl RelayMetaSnapshot {
+    fn from_upstream(upstream: &RelayUpstream) -> Self {
+        match upstream {
+            RelayUpstream::Dpi(s) => {
+                let profile = crate::process::owned_winws_profile();
+                Self {
+                    dpi_sport: Some(s.source_port()),
+                    profile: if profile.is_empty() { None } else { Some(profile) },
+                    engine: Some(crate::process::owned_winws_engine().as_str()),
+                }
+            }
+            RelayUpstream::Socks(_) => Self::default(),
+        }
+    }
+}
+
+/// Рейт-лимит только на повторяющиеся одинаковые WARN-строки relay-close
+/// (error && bytes_down==0): первый уникальный случай пишется всегда.
+fn warn_close_is_duplicate(key: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(mut m) = map.lock() {
+        if let Some(prev) = m.get(key) {
+            if now.duration_since(*prev) < Duration::from_secs(5) {
+                return true;
+            }
+        }
+        if m.len() >= 128 {
+            m.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+            if m.len() >= 128 { m.clear(); }
+        }
+        m.insert(key.to_string(), now);
+    }
+    false
+}
+
 impl Read for RelayUpstream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self { Self::Socks(s) => s.read(buf), Self::Dpi(s) => s.read(buf) }
@@ -250,6 +355,9 @@ fn handle_connection(
             }
         }
     };
+    let snapshot = RelayMetaSnapshot::from_upstream(&upstream);
+    let sniffer = Arc::new(std::sync::Mutex::new(crate::tls_meta::ClientHelloSniffer::new()));
+    let upstream = ObservingUpstream { inner: upstream, sniffer: Arc::clone(&sniffer) };
     // Upstream публикуется в worker-слот СРАЗУ после connect (12-ответ):
     // stop теперь может закрыть обе стороны. Если отменили во время
     // connect — register вернёт false: pump не стартуем, upstream дропаем.
@@ -288,18 +396,33 @@ fn handle_connection(
     // не понять, чей звонок оборвался и почему.
     let error = stats.has_error();
     let seq = state.relay_closed_counter().saturating_add(1);
-    if seq <= 16 || error {
+    let meta = sniffer.lock().ok().and_then(|g| g.take_meta().cloned());
+    let phase = if stats.bytes_down > 0 { "established" } else { "handshake" };
+    let sni = meta.as_ref().and_then(|m| m.sni.as_deref()).unwrap_or("-");
+    let ch_len = meta.as_ref().map(|m| m.record_len).unwrap_or(0);
+    let dpi_sport = snapshot.dpi_sport.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string());
+    let profile = snapshot.profile.as_deref().unwrap_or("-");
+    let engine = snapshot.engine.unwrap_or("-");
+    let no_down_error = error && stats.bytes_down == 0;
+    let reason = stats.reason();
+    let dup_key = format!(
+        "{}|{}|{}|{}|{}|{}", target, reason, sni, profile, phase, ch_len
+    );
+    let suppress_dup = no_down_error && warn_close_is_duplicate(&dup_key);
+    let close_line = format!(
+        "[AppRouting] relay-close #{} channel={} exe={} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={} phase={} sni={} ch_len={} dpi_sport={} profile=\"{}\" engine={}",
+        seq, flow.channel, flow.exe, target, stats.bytes_up, stats.bytes_down,
+        started.elapsed().as_millis(), reason, phase, sni, ch_len, dpi_sport,
+        profile, engine);
+    if !suppress_dup && (seq <= 16 || error) {
         if error {
-            log::warn!(
-                "[AppRouting] relay-close #{} channel={} exe={} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
-                seq, flow.channel, flow.exe, target, stats.bytes_up, stats.bytes_down,
-                started.elapsed().as_millis(), stats.reason());
+            log::warn!("{}", close_line);
         } else {
-            log::info!(
-                "[AppRouting] relay-close #{} channel={} exe={} target={} bytes_up={} bytes_down={} elapsed_ms={} reason={}",
-                seq, flow.channel, flow.exe, target, stats.bytes_up, stats.bytes_down,
-                started.elapsed().as_millis(), stats.reason());
+            log::info!("{}", close_line);
         }
+    }
+    if !suppress_dup && (error || stats.bytes_down == 0) {
+        remember_relay_close(close_line);
     }
     guard.close_stream();
 }

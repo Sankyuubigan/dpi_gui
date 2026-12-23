@@ -192,13 +192,21 @@ fn process_packet(
     if addr.is_ipv6() {
         if let Some(st) = agg {
             st.note_flow("ipv6_passthrough");
-            // 11-ответ Q3 шаг 1: атрибуция IPv6-пакета процессу по AF_INET6,
-            // bounded кэш 1с и список ipv6_exes cap 16 в summary. Только
-            // исходящие — для ответов owner не ищем. Drop/suppress НЕ включаем
-            // в этом заходе: спека требует сначала замер ipv6_exes.
+            // 11-ответ Q3 шаг 1 + явная политика IPv6: атрибуция исходящего
+            // IPv6 по AF_INET6 (кэш 1с). При SuppressForMatchedApps режем
+            // пакет ТОЛЬКО для процесса, чей маршрут ведёт в активный
+            // IPv4-only канал (не own/mihomo, не Direct, не остановленный).
             if addr.is_outbound() {
                 if let Some((proto, sport, src, dst, dport)) = parse_ipv6_owner(pkt) {
-                    st.note_ipv6_packet(proto, sport, src, dport, dst);
+                    if let Some(owner) = st.note_ipv6_packet(proto, sport, src, dport, dst) {
+                        let active = app_capture::active_states();
+                        if app_capture::should_suppress_ipv6(&active, &owner) {
+                            st.bump_stat(|s| {
+                                s.ipv6_suppressed = s.ipv6_suppressed.saturating_add(1)
+                            });
+                            return;
+                        }
+                    }
                 }
             }
         }

@@ -111,6 +111,108 @@ pub struct RelayFlow {
     pub last_seen: Instant,
 }
 
+/// Политика обработки IPv6 для проксируемых приложений (11-ответ Q3:
+/// Passthrough по умолчанию ничего не дропает; Suppress включается явно).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ipv6Policy {
+    /// Дефолт: замер ipv6_exes, весь IPv6 пропускается как есть.
+    Passthrough,
+    /// Подавлять исходящий IPv6 ТОЛЬКО для процессов, совпавших с правилом
+    /// активного IPv4-only канала (DPI/прокси), чтобы Happy Eyeballs ушёл в IPv4.
+    SuppressForMatchedApps,
+}
+
+impl Default for Ipv6Policy {
+    fn default() -> Self { Self::Passthrough }
+}
+
+impl Ipv6Policy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::SuppressForMatchedApps => "suppress_for_matched_apps",
+        }
+    }
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Passthrough => 0,
+            Self::SuppressForMatchedApps => 1,
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SuppressForMatchedApps,
+            _ => Self::Passthrough,
+        }
+    }
+    /// Разбор значения config.json: неизвестное/отсутствующее — безопасный
+    /// дефолт Passthrough (никогда не включаем drop из-за опечатки).
+    pub fn from_config_value(value: Option<&serde_json::Value>) -> Self {
+        match value.and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref s)
+                if s == "suppress_for_matched_apps" || s == "suppressformatchedapps" =>
+            {
+                Self::SuppressForMatchedApps
+            }
+            _ => Self::Passthrough,
+        }
+    }
+}
+
+pub const CFG_IPV6_POLICY: &str = "ipv6_policy";
+
+static IPV6_POLICY_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Текущая политика IPv6 (кэш в памяти — без чтения файла на каждом пакете).
+pub fn current_ipv6_policy() -> Ipv6Policy {
+    Ipv6Policy::from_u8(IPV6_POLICY_CACHE.load(Ordering::Relaxed))
+}
+
+pub fn set_ipv6_policy_all(policy: Ipv6Policy) {
+    IPV6_POLICY_CACHE.store(policy.as_u8(), Ordering::Relaxed);
+    for (_, st) in active_states() {
+        st.set_ipv6_policy(policy);
+    }
+}
+
+pub fn refresh_ipv6_policy_from_config() {
+    let policy = match crate::config::read_config() {
+        Ok(cfg) => {
+            let raw = cfg.get(CFG_IPV6_POLICY).and_then(|v| v.as_str());
+            let parsed = Ipv6Policy::from_config_value(cfg.get(CFG_IPV6_POLICY));
+            if let Some(raw) = raw {
+                let lowered = raw.trim().to_ascii_lowercase();
+                if !lowered.is_empty()
+                    && lowered != "passthrough"
+                    && lowered != "suppress_for_matched_apps"
+                    && lowered != "suppressformatchedapps"
+                {
+                    log::warn!(
+                        "[AppRouting] неизвестный ipv6_policy={:?} — используется безопасный passthrough",
+                        raw
+                    );
+                }
+            }
+            parsed
+        }
+        Err(_) => Ipv6Policy::Passthrough,
+    };
+    let changed = current_ipv6_policy() != policy;
+    set_ipv6_policy_all(policy);
+    if changed {
+        log::info!("[AppRouting] ipv6_policy={}", policy.as_str());
+    }
+}
+
+/// Владелец IPv6-пакета, атрибутированный по AF_INET6 (без повторного lookup).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv6Owner {
+    pub pid: u32,
+    /// Полный путь exe (нужен `app_routing::match_route`); None если путь недоступен.
+    pub exe: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct CaptureState {
     pub running: AtomicBool,
@@ -145,7 +247,13 @@ pub struct CaptureState {
     ipv6_unresolved: Mutex<std::collections::HashSet<String>>,
     /// Короткий кэш атрибуции AF_INET6 по (proto,sport): полные таблицы TCP6/UDP6
     /// не опрашиваем на каждый IPv6-пакет одного потока (TTL 1с).
-    ipv6_owner_cache: Mutex<HashMap<(u8, u16), (Instant, Option<u32>)>>,
+    /// Значение: (время, pid, полный путь exe).
+    ipv6_owner_cache: Mutex<HashMap<(u8, u16), (Instant, Option<u32>, Option<String>)>>,
+    /// Полные пути IPv6-владельцев (bounded 16) для честного `ipv6_split_risk`
+    /// (сверка с активными правилами маршрутизации, включая Dir-правила).
+    ipv6_exe_paths: Mutex<std::collections::HashSet<String>>,
+    /// Кэш политики IPv6 (AtomicU8, без чтения config.json на пакет).
+    ipv6_policy: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,6 +274,7 @@ pub struct CaptureStats {
     pub matched_route_tcp: u64,
     pub matched_route_udp: u64,
     pub ipv6_passthrough: u64,
+    pub ipv6_suppressed: u64,
     pub parse_failure: u64,
     /// Тихие ветки (09-Q4): пакеты, отсечённые фильтром до разбора.
     pub pre_filter_impostor: u64,
@@ -203,7 +312,17 @@ impl CaptureState {
             unmatched_ipv6_exes: Mutex::new(std::collections::HashSet::new()),
             ipv6_unresolved: Mutex::new(std::collections::HashSet::new()),
             ipv6_owner_cache: Mutex::new(HashMap::new()),
+            ipv6_exe_paths: Mutex::new(std::collections::HashSet::new()),
+            ipv6_policy: std::sync::atomic::AtomicU8::new(Ipv6Policy::Passthrough.as_u8()),
         }
+    }
+
+    pub fn ipv6_policy(&self) -> Ipv6Policy {
+        Ipv6Policy::from_u8(self.ipv6_policy.load(Ordering::Relaxed))
+    }
+
+    pub fn set_ipv6_policy(&self, policy: Ipv6Policy) {
+        self.ipv6_policy.store(policy.as_u8(), Ordering::Relaxed);
     }
 
     pub fn refresh_mihomo_pid(&self) {
@@ -331,25 +450,29 @@ impl CaptureState {
 
     /// Атрибуция IPv6-владельца по AF_INET6 (11-ответ Q3 шаг 1): полные таблицы
     /// опрашиваются не чаще TTL=1с на (proto,sport); exe (basename) попадает в
-    /// bounded-набор и flow-summary, чтобы решить нужен ли шаг 2 (suppress).
-    pub fn note_ipv6_packet(&self, proto: u8, sport: u16, src: [u8; 16], dport: u16, dst: [u8; 16]) {
+    /// bounded-набор и flow-summary, а найденный владелец возвращается для
+    /// решения suppress без повторного lookup.
+    pub fn note_ipv6_packet(
+        &self, proto: u8, sport: u16, src: [u8; 16], dport: u16, dst: [u8; 16],
+    ) -> Option<Ipv6Owner> {
         let key = (proto, sport);
         let cached = self.ipv6_owner_cache.lock().ok()
-            .and_then(|c| c.get(&key).copied());
-        let pid = match cached {
-            Some((at, pid)) if at.elapsed() < Duration::from_secs(1) => pid,
+            .and_then(|c| c.get(&key).cloned());
+        let (pid, full_exe) = match cached {
+            Some((at, pid, exe)) if at.elapsed() < Duration::from_secs(1) => (pid, exe),
             _ => {
                 let pid = match proto {
                     6 => crate::process_owner::find_ipv6_pid(sport, src, dst, dport),
                     17 => crate::process_owner::find_udp_ipv6_pid(sport),
                     _ => None,
                 };
+                let exe = pid.and_then(crate::process_owner::exe_path_by_pid);
                 if let Ok(mut c) = self.ipv6_owner_cache.lock() {
-                    c.insert(key, (Instant::now(), pid));
+                    c.insert(key, (Instant::now(), pid, exe.clone()));
                     // Bounded кэш: у Vesktop десятки портов, не растим бесконечно.
                     if c.len() > 128 { c.clear(); }
                 }
-                pid
+                (pid, exe)
             }
         };
         // H (22-ответ): метка протокола — tcp/udp, а не номер (раньше `pid={:?}`
@@ -358,20 +481,41 @@ impl CaptureState {
         let p = if proto == 6 { "tcp" } else if proto == 17 { "udp" } else { "?" };
         match pid {
             Some(pid) => {
-                let exe = crate::process_owner::exe_path_by_pid(pid)
+                let exe_display = full_exe.as_deref()
                     .map(|exe| exe.replace('/', "\\").rsplit('\\').next().unwrap_or("?").to_string())
                     .unwrap_or_else(|| format!("pid={}(no_path):{}:{}:{}", pid, p, sport, dport));
                 if let Ok(mut set) = self.unmatched_ipv6_exes.lock() {
-                    if set.len() < 16 || set.contains(&exe) { set.insert(exe); }
+                    if set.len() < 16 || set.contains(&exe_display) { set.insert(exe_display); }
                 }
+                if let Some(full) = full_exe.as_ref() {
+                    if let Ok(mut set) = self.ipv6_exe_paths.lock() {
+                        if set.len() < 16 || set.contains(full) { set.insert(full.clone()); }
+                    }
+                }
+                Some(Ipv6Owner { pid, exe: full_exe })
             }
             None => {
                 let key = format!("no_pid:{}:{}:{}", p, sport, dport);
                 if let Ok(mut set) = self.ipv6_unresolved.lock() {
                     if set.len() < 16 || set.contains(&key) { set.insert(key); }
                 }
+                None
             }
         }
+    }
+
+    /// Риск split-brain IPv4/IPv6: политика Passthrough, но среди реально
+    /// замеченных IPv6-процессов есть тот, чей маршрут ведёт в активный
+    /// не-Direct канал (его IPv6 уходит мимо DPI/прокси).
+    pub fn ipv6_split_risk(&self) -> bool {
+        if current_ipv6_policy() != Ipv6Policy::Passthrough { return false; }
+        let paths: Vec<String> = self.ipv6_exe_paths.lock()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        paths.iter().any(|exe| {
+            crate::app_routing::match_route(exe)
+                .is_some_and(|(_, route)| route.target != crate::app_routing::RouteTarget::Direct)
+        })
     }
 
     pub fn unmatched_ipv6_exes(&self) -> Vec<String> {
@@ -453,13 +597,14 @@ impl CaptureState {
             }
         }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
+            "[AppRouting] flow-summary(flush) new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} ipv6_suppressed={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
-            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
-            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
-            s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
-            s.inbound_passthrough, s.tcp_midstream_passthrough, s.upstream_errors,
-            self.owner_missing_suffix(), self.ipv6_suffix(), example, unmatched,
+            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.ipv6_suppressed,
+            s.parse_failure, s.relay_unknown, s.redirected_tcp, s.redirected_udp,
+            s.relay_reply_tcp, s.relay_reply_udp, s.pre_filter_impostor,
+            s.pre_filter_loopback, s.inbound_passthrough, s.tcp_midstream_passthrough,
+            s.upstream_errors, self.owner_missing_suffix(), self.ipv6_suffix(), example,
+            unmatched,
         );
     }
 
@@ -519,13 +664,14 @@ impl CaptureState {
             }
         }).unwrap_or_default();
         log::info!(
-            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
+            "[AppRouting] flow-summary new_events={} owner_pid_missing={} process_path_unavailable={} no_matching_route={} matched_route_tcp={} matched_route_udp={} ipv6_passthrough={} ipv6_suppressed={} parse_failure={} relay_unknown={} redirected_tcp={} redirected_udp={} relay_reply_tcp={} relay_reply_udp={} pre_filter_impostor={} pre_filter_loopback={} inbound_passthrough={} tcp_midstream={} upstream_errors={}{}{}{}{}",
             remaining, s.owner_pid_missing, s.process_path_unavailable, s.no_matching_route,
-            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.parse_failure,
-            s.relay_unknown, s.redirected_tcp, s.redirected_udp, s.relay_reply_tcp,
-            s.relay_reply_udp, s.pre_filter_impostor, s.pre_filter_loopback,
-            s.inbound_passthrough, s.tcp_midstream_passthrough, s.upstream_errors,
-            self.owner_missing_suffix(), self.ipv6_suffix(), example, unmatched,
+            s.matched_route_tcp, s.matched_route_udp, s.ipv6_passthrough, s.ipv6_suppressed,
+            s.parse_failure, s.relay_unknown, s.redirected_tcp, s.redirected_udp,
+            s.relay_reply_tcp, s.relay_reply_udp, s.pre_filter_impostor,
+            s.pre_filter_loopback, s.inbound_passthrough, s.tcp_midstream_passthrough,
+            s.upstream_errors, self.owner_missing_suffix(), self.ipv6_suffix(), example,
+            unmatched,
         );
     }
 
@@ -545,6 +691,7 @@ impl CaptureState {
             "process_path_unavailable": s.process_path_unavailable,
             "no_matching_route": s.no_matching_route, "matched_route_tcp": s.matched_route_tcp,
             "matched_route_udp": s.matched_route_udp, "ipv6_passthrough": s.ipv6_passthrough,
+            "ipv6_suppressed": s.ipv6_suppressed,
             "parse_failure": s.parse_failure,
             "pre_filter_impostor": s.pre_filter_impostor,
             "pre_filter_loopback": s.pre_filter_loopback,
@@ -976,6 +1123,7 @@ fn start_channel_inner(channel: &str) -> Result<bool, String> {
     let state = Arc::new(CaptureState::new_with_port(relay_port_for(channel)));
     state.running.store(true, Ordering::Relaxed);
     state.stop.store(false, Ordering::Relaxed);
+    state.set_ipv6_policy(current_ipv6_policy());
     state.refresh_mihomo_pid();
 
     if let Err(error) = ensure_relay_firewall_rule(state.relay_port) {
@@ -1247,12 +1395,59 @@ pub fn start() -> Result<bool, String> {
     }
 }
 
+/// Чистое решение suppress для одного IPv6-пакета (инъекция зависимостей —
+/// тестируется без глобального config.json и живых сокетов).
+fn suppress_decision(
+    policy: Ipv6Policy,
+    owner: &Ipv6Owner,
+    is_own_pid: impl Fn(u32) -> bool,
+    route_of: impl Fn(&str) -> Option<(crate::app_routing::RouteTarget, String)>,
+    channel_running: impl Fn(&str) -> bool,
+) -> bool {
+    if policy != Ipv6Policy::SuppressForMatchedApps { return false; }
+    if is_own_pid(owner.pid) { return false; }
+    let Some(exe) = owner.exe.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some((target, channel)) = route_of(exe) else { return false; };
+    if target == crate::app_routing::RouteTarget::Direct { return false; }
+    if channel.is_empty() { return false; }
+    channel_running(&channel)
+}
+
+/// Подавлять ли исходящий IPv6 данного владельца (условия 11-ответ Q3:
+/// политика SuppressForMatchedApps; не own/mihomo; маршрут не Direct; канал
+/// активен и running). Все остальные случаи — passthrough без изменений.
+pub fn should_suppress_ipv6_with(
+    policy: Ipv6Policy,
+    active: &[(String, Arc<CaptureState>)],
+    owner: &Ipv6Owner,
+) -> bool {
+    suppress_decision(
+        policy,
+        owner,
+        |pid| active.iter().any(|(_, st)| st.is_own_process(pid)),
+        |exe| crate::app_routing::match_route(exe)
+            .map(|(_, route)| (route.target, route.channel)),
+        |channel| state_for(channel).is_some_and(|s| s.running.load(Ordering::Relaxed)),
+    )
+}
+
+pub fn should_suppress_ipv6(
+    active: &[(String, Arc<CaptureState>)],
+    owner: &Ipv6Owner,
+) -> bool {
+    should_suppress_ipv6_with(current_ipv6_policy(), active, owner)
+}
+
 /// Статус для UI: per-channel массив + суммарные поля (compat со старым фронтом:
 /// running = хоть один канал активен, счётчики = сумма по каналам).
 pub fn status_json() -> serde_json::Value {
     let states = active_states();
     let mut channels = Vec::new();
     let (mut tot_redir, mut tot_err, mut tot_reinj, mut tot_flow) = (0u64, 0u64, 0u64, 0usize);
+    let mut tot_ipv6_suppressed = 0u64;
+    let mut split_risk = false;
     for (id, st) in &states {
         let mut v = st.stats_json();
         let rules = crate::app_routing::rules_for_channel_count(id);
@@ -1264,6 +1459,8 @@ pub fn status_json() -> serde_json::Value {
         tot_err += st.stats.lock().map(|g| g.errors).unwrap_or(0);
         tot_reinj += st.stats.lock().map(|g| g.reinjected).unwrap_or(0);
         tot_flow += st.flows.lock().map(|g| g.len()).unwrap_or(0);
+        tot_ipv6_suppressed += st.stats.lock().map(|g| g.ipv6_suppressed).unwrap_or(0);
+        if st.ipv6_split_risk() { split_risk = true; }
         channels.push(v);
     }
     let running = channels.iter().any(|v| v.get("running").and_then(|r| r.as_bool()).unwrap_or(false));
@@ -1293,6 +1490,9 @@ pub fn status_json() -> serde_json::Value {
         "mihomo_pid": states.first().map(|(_, s)| s.mihomo_pid.load(Ordering::Relaxed)).unwrap_or(0),
         "rules": crate::app_routing::rules_total_count(),
         "channels": channels,
+        "ipv6_policy": current_ipv6_policy().as_str(),
+        "ipv6_suppressed": tot_ipv6_suppressed,
+        "ipv6_split_risk": split_risk,
         "dispatcher_alive": dispatcher_alive,
         "dispatcher_generation": dispatcher_generation,
         "packets_seen": packets_seen,
@@ -1449,5 +1649,71 @@ mod tests {
         let (found_key, flow) = (key, s.find_exact_flow(6, key.1, key.2, key.3).unwrap());
         assert_eq!(found_key, key);
         assert_eq!(flow.remote_port, 443);
+    }
+
+    fn ipv6_owner(pid: u32, exe: Option<&str>) -> Ipv6Owner {
+        Ipv6Owner { pid, exe: exe.map(String::from) }
+    }
+
+    #[test]
+    fn ipv6_policy_default_is_passthrough_never_suppresses() {
+        assert_eq!(Ipv6Policy::default(), Ipv6Policy::Passthrough);
+        assert!(!suppress_decision(
+            Ipv6Policy::Passthrough,
+            &ipv6_owner(4242, Some("C:/Apps/vesktop.exe")),
+            |_| false,
+            |_| Some((crate::app_routing::RouteTarget::ActiveChannel, "paid-1".to_string())),
+            |_| true,
+        ));
+        // Любое незнакомое/пустое значение конфига деградирует в passthrough.
+        assert_eq!(Ipv6Policy::from_config_value(None), Ipv6Policy::Passthrough);
+        assert_eq!(
+            Ipv6Policy::from_config_value(Some(&serde_json::json!("bogus"))),
+            Ipv6Policy::Passthrough
+        );
+    }
+
+    #[test]
+    fn suppress_only_matched_running_non_direct_non_own_process() {
+        let policy = Ipv6Policy::SuppressForMatchedApps;
+        let owner = ipv6_owner(4242, Some("C:/Apps/vesktop.exe"));
+        let matched = |_: &str| Some((
+            crate::app_routing::RouteTarget::ActiveChannel,
+            "paid-1".to_string(),
+        ));
+        let running = |ch: &str| ch == "paid-1";
+        assert!(suppress_decision(policy, &owner, |_| false, matched, running));
+        // Direct-маршрут не подавляется.
+        assert!(!suppress_decision(
+            policy,
+            &owner,
+            |_| false,
+            |_| Some((crate::app_routing::RouteTarget::Direct, String::new())),
+            running,
+        ));
+        // Неизвестный процесс без правила не подавляется.
+        assert!(!suppress_decision(policy, &owner, |_| false, |_| None, running));
+        // Владелец без exe не подавляется.
+        assert!(!suppress_decision(
+            policy,
+            &ipv6_owner(4242, None),
+            |_| false,
+            matched,
+            running,
+        ));
+    }
+
+    #[test]
+    fn suppress_never_touches_own_pid_or_direct_or_stopped_channel() {
+        let policy = Ipv6Policy::SuppressForMatchedApps;
+        let owner = ipv6_owner(4242, Some("C:/Apps/vesktop.exe"));
+        let matched = |_: &str| Some((
+            crate::app_routing::RouteTarget::ActiveChannel,
+            "paid-1".to_string(),
+        ));
+        // own_pid (наш процесс или mihomo) защищён всегда.
+        assert!(!suppress_decision(policy, &owner, |pid| pid == 4242, matched, |_| true));
+        // Остановленный канал — IPv6 не трогаем.
+        assert!(!suppress_decision(policy, &owner, |_| false, matched, |_| false));
     }
 }

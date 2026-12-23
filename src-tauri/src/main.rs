@@ -59,6 +59,7 @@ mod reanim;
 mod channel_test;
 mod fake_payloads;
 mod tls_sni;
+mod tls_meta;
 mod quic_sniff;
 mod list_index;
 mod dns_pick;
@@ -118,6 +119,7 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // Чужого/остаточного WinDivert не трогаем, пока жив усыновлённый winws;
     // иначе индикатор врал бы «ПРОЦЕСС АКТИВЕН» на мёртвом обходе.
     config::ensure_directories_and_files().map_err(|e| e.to_string())?;
+    app_capture::refresh_ipv6_policy_from_config();
     // Мульти-ячейки (21.12.26): v1→v2 на диске с бэкапом (wg_creds.v1.bak.json
     // и channels.v1.bak.json). Порядок важен: сначала реестр WG-кредов (его
     // creds_ids читает миграция channels), потом channels; оба ДО
@@ -196,6 +198,9 @@ fn save_config(config: serde_json::Value) -> Result<(), String> {
         .and_then(|c| c.get("dpiProfile").and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_default();
     config::write_config(&config).map_err(|e| e.to_string())?;
+    app_capture::set_ipv6_policy_all(app_capture::Ipv6Policy::from_config_value(
+        config.get(app_capture::CFG_IPV6_POLICY),
+    ));
     let after = config
         .get("dpiProfile")
         .and_then(|v| v.as_str())
@@ -205,6 +210,94 @@ fn save_config(config: serde_json::Value) -> Result<(), String> {
         stability::reset_on_config_change(channels::DPI);
     }
     Ok(())
+}
+
+/// Pre-flight профиля DPI-канала по ответу спеца 05 (этап 4.2):
+/// `candidate=false` — быстрый скан УЖЕ перезапущенного живого DPI-пула
+/// (SyntheticLarge1800); `candidate=true` — проверка кандидата ДО перезапуска
+/// через тест-стенд, только если `test_stand_parallel: true` (после smoke).
+/// При `overall == "failed"` пишет WARN и возвращает готовое предупреждение
+/// для UI; молчать о сломанном профиле запрещено.
+#[tauri::command]
+async fn dpi_profile_preflight(
+    app: AppHandle,
+    profile_name: String,
+    previous_profile: Option<String>,
+    candidate: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_candidate = candidate.unwrap_or(false);
+        let (report, warning) = if is_candidate {
+            if !process::parallel_stand_confirmed() {
+                return Ok(serde_json::json!({
+                    "skipped": true,
+                    "reason": "test_stand_parallel_disabled",
+                    "note": "Проверка кандидата до перезапуска доступна только при test_stand_parallel: true",
+                }));
+            }
+            let stand = match process::start_test_stand(&app, &profile_name, false) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    log::warn!("[Голос] preflight кандидата «{}» не запущен: {}", profile_name, e);
+                    return Ok(serde_json::json!({
+                        "skipped": true,
+                        "reason": "test_stand_unavailable",
+                        "error": e,
+                    }));
+                }
+            };
+            let report = voice_probe::quick_scan(voice_probe::ProbePath::TestStand);
+            if let Err(e) = process::stop_test_stand() {
+                log::warn!("[Голос] preflight кандидата stop_test_stand: {}", e);
+            }
+            let summary = voice_probe::summarize_quick_for_log(&profile_name, &report);
+            let warning = preflight_warning(&profile_name, previous_profile.as_deref(), &report);
+            if report.get("overall").and_then(|v| v.as_str()) == Some("failed") {
+                log::warn!("[Голос] preflight кандидата НЕ ПРОШЁЛ: {}", summary);
+            } else {
+                log::info!("[Голос] preflight кандидата: {}", summary);
+            }
+            let mut report = report;
+            report["stand_pid"] = serde_json::json!(stand);
+            (report, warning)
+        } else {
+            let report = voice_probe::quick_scan(voice_probe::ProbePath::LiveDpi);
+            let summary = voice_probe::summarize_quick_for_log(&profile_name, &report);
+            let warning = preflight_warning(&profile_name, previous_profile.as_deref(), &report);
+            if report.get("overall").and_then(|v| v.as_str()) == Some("failed") {
+                log::warn!("[Голос] preflight DPI-профиля НЕ ПРОШЁЛ: {}", summary);
+            } else {
+                log::info!("[Голос] preflight DPI-профиля: {}", summary);
+            }
+            (report, warning)
+        };
+        Ok(serde_json::json!({
+            "skipped": false,
+            "candidate": is_candidate,
+            "profile": profile_name,
+            "warning": warning,
+            "report": report,
+        }))
+    })
+    .await
+    .map_err(|e| format!("preflight профиля: {}", e))?
+}
+
+fn preflight_warning(profile: &str, previous: Option<&str>, report: &serde_json::Value) -> Option<String> {
+    if report.get("overall").and_then(|v| v.as_str()) != Some("failed") {
+        return None;
+    }
+    let prev = previous.map(str::trim).filter(|p| !p.is_empty() && *p != profile);
+    Some(match prev {
+        Some(p) => format!(
+            "Выбранный профиль {} не пропускает TLS до Discord (возможен сбой чата/голоса) — верните предыдущий профиль {}",
+            profile, p
+        ),
+        None => format!(
+            "Выбранный профиль {} не пропускает TLS до Discord (возможен сбой чата/голоса)",
+            profile
+        ),
+    })
 }
 
 #[tauri::command]
@@ -428,7 +521,103 @@ fn voice_probe_profile(
     if let Some(pid) = stand_pid {
         v["stand_pid"] = serde_json::json!(pid);
     }
+    let summary = voice_probe::summarize_quick_for_log(profile_name, &v);
+    if v.get("overall").and_then(|x| x.as_str()) == Some("failed") {
+        log::warn!("[Голос] {}", summary);
+    } else {
+        log::info!("[Голос] {}", summary);
+    }
     Ok(v)
+}
+
+/// Явный экспорт голосовой диагностики для клиентов (этап 5 ответа спеца 05):
+/// только безопасные поля — без URL подписок, токенов и приватных ключей.
+#[tauri::command]
+async fn export_voice_diag() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::read_config().unwrap_or_else(|_| serde_json::json!({}));
+        let profile = cfg.get("dpiProfile").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let engine = config::read_profiles()
+            .ok()
+            .and_then(|profiles| {
+                profiles
+                    .iter()
+                    .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(profile.as_str()))
+                    .and_then(|p| winws_engine::WinwsEngine::from_profile(p).ok())
+                    .map(|e| e.as_str().to_string())
+            })
+            .unwrap_or_else(|| {
+                if dpi_scoped_live() {
+                    process::owned_winws_engine().as_str().to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            });
+        let game_filter = cfg.get("game_filter").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ipv6_policy = app_capture::current_ipv6_policy().as_str();
+        let status = app_capture::status_json();
+        let mut ipv6_exes = std::collections::BTreeSet::new();
+        let mut ipv6_unresolved = std::collections::BTreeSet::new();
+        let mut upstream_errors = 0u64;
+        let mut udp_associate_errors = 0u64;
+        if let Some(channels) = status.get("channels").and_then(|v| v.as_array()) {
+            for ch in channels {
+                if let Some(arr) = ch.get("unmatched_ipv6_exes").and_then(|v| v.as_array()) {
+                    for exe in arr.iter().filter_map(|v| v.as_str()) {
+                        ipv6_exes.insert(exe.to_string());
+                    }
+                }
+                if let Some(arr) = ch.get("ipv6_unresolved").and_then(|v| v.as_array()) {
+                    for item in arr.iter().filter_map(|v| v.as_str()) {
+                        ipv6_unresolved.insert(item.to_string());
+                    }
+                }
+                upstream_errors += ch.get("upstream_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+                udp_associate_errors +=
+                    ch.get("udp_associate_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+            }
+        }
+        let status_slice = serde_json::json!({
+            "ipv6_policy": status.get("ipv6_policy").cloned().unwrap_or(serde_json::json!(ipv6_policy)),
+            "ipv6_exes": ipv6_exes.into_iter().collect::<Vec<_>>(),
+            "ipv6_unresolved": ipv6_unresolved.into_iter().collect::<Vec<_>>(),
+            "ipv6_suppressed": status.get("ipv6_suppressed").cloned().unwrap_or(serde_json::json!(0)),
+            "ipv6_split_risk": status.get("ipv6_split_risk").cloned().unwrap_or(serde_json::json!(false)),
+            "upstream_errors": upstream_errors,
+            "udp_associate_errors": udp_associate_errors,
+        });
+        let quick = voice_probe::quick_scan(voice_probe::ProbePath::LiveDpi);
+        let summary = voice_probe::summarize_quick_for_log(&profile, &quick);
+        if quick.get("overall").and_then(|v| v.as_str()) == Some("failed") {
+            log::warn!("[Голос] экспорт диагностики: {}", summary);
+        } else {
+            log::info!("[Голос] экспорт диагностики: {}", summary);
+        }
+        Ok(serde_json::json!({
+            "generated_at_unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            "app": {
+                "name": branding::APP_NAME,
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            },
+            "dpi": {
+                "profile": profile,
+                "engine": engine,
+                "game_filter": game_filter,
+                "ipv6_policy": ipv6_policy,
+                "live": dpi_scoped_live(),
+            },
+            "status": status_slice,
+            "voice_quick": quick,
+            "voice_summary": summary,
+            "relay_close_last30": app_tcp_relay::recent_relay_close_errors(30),
+        }))
+    })
+    .await
+    .map_err(|e| format!("экспорт голосовой диагностики: {}", e))?
 }
 
 #[tauri::command]
@@ -1033,6 +1222,8 @@ fn main() {
             profile_voice_quick,
             profile_voice_soak,
             channel_voice_probe,
+            dpi_profile_preflight,
+            export_voice_diag,
             job_registry::job_start,
             job_registry::job_cancel,
             job_registry::job_get_state,

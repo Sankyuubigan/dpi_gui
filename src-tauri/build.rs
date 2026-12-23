@@ -109,6 +109,8 @@ fn main() {
                 "profile_voice_quick",
                 "profile_voice_soak",
                 "channel_voice_probe",
+                "dpi_profile_preflight",
+                "export_voice_diag",
                 // Единый реестр долгих заданий (спец 22.12.26, Этап 3).
                 "job_start",
                 "job_cancel",

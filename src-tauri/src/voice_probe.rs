@@ -3,9 +3,11 @@
 //! Что здесь есть и чего НЕТ — честно:
 //! - ЕСТЬ строгие пробы транспорта: STUN Binding Request (RFC 5389, сверка
 //!   96-битного Transaction ID), Discord IP Discovery (74 байта, сверка SSRC),
-//!   TCP+TLS `gateway.discord.gg` (через пул тест-стенда, ловит большой
-//!   PQ/ML-KEM ClientHello как у Vesktop) и STUN через SOCKS5 UDP ASSOCIATE
-//!   прокси-ячейки (доказывает, что цепочка реально пропускает UDP).
+//!   TCP+TLS до `gateway.discord.gg` и конкретного голосового WS-хоста с
+//!   синтетическим TLS 1.3 ClientHello ~1800 байт (моделирует PQ/ML-KEM размер
+//!   Electron/Vesktop; native_tls/Schannel на Windows 10 шлёт короткий hello и
+//!   годится только как вторичный режим), а также STUN через SOCKS5 UDP
+//!   ASSOCIATE прокси-ячейки (доказывает, что цепочка реально пропускает UDP).
 //! - НЕТ реального аудиопотока SRTP/Opus и нет синтетического «RTP»: фильтр
 //!   `filter-l7=discord,stun` медиа-SRTP не матчит, поэтому обещать «голос
 //!   проверен» нельзя. UI обязан писать это словами.
@@ -14,7 +16,7 @@
 //! ID/SSRC — валидация их отбрасывает, RTT/потери считаются только по
 //! настоящему ответу сервера.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,8 +25,16 @@ use serde_json::{json, Value};
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Шаг проб в «долгом замере» (deep soak) — 10с, как в ТЗ спеца.
 pub const SOAK_STEP_SECS: u64 = 10;
+/// Размер синтетического TLS 1.3 ClientHello (наблюдаемый диапазон Vesktop 1736..2032).
+pub const SYNTHETIC_HELLO_LEN: usize = 1800;
+
+/// Ключи config.json для конкретных Discord voice endpoint (из Discord Debug).
+pub const CFG_VOICE_IPD_ENDPOINT: &str = "voice_ipd_endpoint";
+pub const CFG_VOICE_WS_ENDPOINT: &str = "voice_ws_endpoint";
+pub const CFG_VOICE_HIGH_PORT_ENDPOINT: &str = "voice_high_port_endpoint";
 
 /// Куда идут пробы: тест-стенд (пул 38400..=38415 + свой winws), живой DPI-пул
 /// или SOCKS5 UDP ASSOCIATE прокси-ячейки.
@@ -229,7 +239,7 @@ pub fn deep_verdict(m: &VoiceMetrics) -> &'static str {
 }
 
 /// Обязательная честная оговорка для UI и API (не «голос проверен»!).
-pub const HONEST_NOTE: &str = "Проверен транспорт голоса (STUN / IP Discovery / TCP gateway), \
+pub const HONEST_NOTE: &str = "Проверен транспорт голоса (STUN / IP Discovery / TLS до gateway/voice WS), \
 но не реальный аудиопоток SRTP и кодек Opus. Финальная проверка — короткий голосовой вызов.";
 
 // ===================== Случайность (txid/ssrc) =====================
@@ -375,16 +385,128 @@ pub const DEFAULT_STUN_TARGETS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l
 /// Discord-шлюз (TLS/HTTPS-проба большого ClientHello).
 pub const DISCORD_GATEWAY: &str = "gateway.discord.gg:443";
 
-/// Опциональные цели из config.json: `voice_ipd_endpoint` (IP:port голосового
-/// сервера из Discord Debug) и `voice_high_port_endpoint` (эхо/сервер на порту
-/// >50100). Без них проба честно помечается skipped, результат не выдумывается.
-pub fn optional_endpoint(key: &str) -> Option<SocketAddr> {
-    let cfg = crate::config::read_config().ok()?;
-    let raw = cfg.get(key)?.as_str()?.trim();
-    if raw.is_empty() {
-        return None;
+/// Результат чтения опционального endpoint из config.json. Ошибка конфига
+/// никогда не маскируется под `Unset` ("нет endpoint").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointLookup<T> {
+    Unset,
+    Ready(T),
+    Invalid { raw: String, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostPortTarget {
+    pub host: String,
+    pub port: u16,
+    pub addr: SocketAddr,
+}
+
+fn config_raw_value(key: &str) -> Result<Option<Value>, String> {
+    let cfg = crate::config::read_config().map_err(|e| format!("config.json: {}", e))?;
+    Ok(match cfg.get(key) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.clone()),
+    })
+}
+
+/// Парсит `ip:port` (только IPv4 — dpi_direct обслуживает только IPv4).
+pub fn parse_ip_endpoint(raw: &str) -> EndpointLookup<SocketAddr> {
+    let raw = raw.trim();
+    if raw.is_empty() { return EndpointLookup::Unset; }
+    match raw.parse::<SocketAddr>() {
+        Ok(addr) if addr.is_ipv4() && addr.port() != 0 => EndpointLookup::Ready(addr),
+        Ok(addr) if !addr.is_ipv4() => EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: "нужен IPv4-адрес (dpi_direct IPv4-only)".to_string(),
+        },
+        Ok(_) => EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: "порт не может быть 0".to_string(),
+        },
+        Err(e) => EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: format!("ожидался формат ip:port ({})", e),
+        },
     }
-    resolve_v4(raw).ok()
+}
+
+/// Чистый парсер `host` / `host:port` (по умолчанию порт 443) с инъекцией
+/// резолвера — чтобы тесты не ходили в DNS.
+fn parse_host_endpoint_with<F>(raw: &str, resolve: F) -> EndpointLookup<HostPortTarget>
+where
+    F: Fn(&str) -> Result<SocketAddr, String>,
+{
+    let raw = raw.trim();
+    if raw.is_empty() { return EndpointLookup::Unset; }
+    if raw.starts_with('[') || raw.matches(':').count() > 1 {
+        return EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: "ожидался host или host:port (IPv6 не поддерживается)".to_string(),
+        };
+    }
+    let (host, port) = match raw.rsplit_once(':') {
+        Some((host, port_str)) => {
+            let port = match port_str.parse::<u16>() {
+                Ok(p) if p != 0 => p,
+                Ok(_) => return EndpointLookup::Invalid {
+                    raw: raw.to_string(),
+                    error: "порт не может быть 0".to_string(),
+                },
+                Err(e) => return EndpointLookup::Invalid {
+                    raw: raw.to_string(),
+                    error: format!("некорректный порт {:?}: {}", port_str, e),
+                },
+            };
+            (host.trim(), port)
+        }
+        None => (raw, 443u16),
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: "пустой или некорректный host".to_string(),
+        };
+    }
+    match resolve(&format!("{}:{}", host, port)) {
+        Ok(addr) if addr.is_ipv4() => EndpointLookup::Ready(HostPortTarget {
+            host: host.to_string(),
+            port,
+            addr,
+        }),
+        Ok(_) => EndpointLookup::Invalid {
+            raw: raw.to_string(),
+            error: "DNS вернул не IPv4-адрес".to_string(),
+        },
+        Err(e) => EndpointLookup::Invalid { raw: raw.to_string(), error: e },
+    }
+}
+
+pub fn parse_host_endpoint(raw: &str) -> EndpointLookup<HostPortTarget> {
+    parse_host_endpoint_with(raw, resolve_v4)
+}
+
+pub fn lookup_ip_endpoint(key: &str) -> EndpointLookup<SocketAddr> {
+    match config_raw_value(key) {
+        Err(error) => EndpointLookup::Invalid { raw: String::new(), error },
+        Ok(None) => EndpointLookup::Unset,
+        Ok(Some(Value::String(s))) => parse_ip_endpoint(&s),
+        Ok(Some(other)) => EndpointLookup::Invalid {
+            raw: other.to_string(),
+            error: format!("ожидалась строка, получено {}", other),
+        },
+    }
+}
+
+pub fn lookup_host_endpoint(key: &str) -> EndpointLookup<HostPortTarget> {
+    match config_raw_value(key) {
+        Err(error) => EndpointLookup::Invalid { raw: String::new(), error },
+        Ok(None) => EndpointLookup::Unset,
+        Ok(Some(Value::String(s))) => parse_host_endpoint(&s),
+        Ok(Some(other)) => EndpointLookup::Invalid {
+            raw: other.to_string(),
+            error: format!("ожидалась строка, получено {}", other),
+        },
+    }
 }
 
 // ===================== Пробы =====================
@@ -414,29 +536,132 @@ pub fn probe_ip_discovery(path: ProbePath, endpoint: SocketAddr) -> Result<u64, 
     udp_roundtrip(path, endpoint, &payload, |buf| parse_ip_discovery_response(buf, ssrc))
 }
 
-/// TCP+TLS `gateway.discord.gg` через тест-пул (или живой DPI-пул).
-/// SOCKS-путь для TCP здесь не реализуем: цель — проверить, что scoped winws
-/// пропускает настоящий ClientHello, а не работу mihomo.
-pub fn probe_tcp_gateway(path: ProbePath) -> Result<u64, String> {
-    if matches!(path, ProbePath::Socks(_)) {
-        return Err("TCP-проба gateway идёт только через DPI-пул".to_string());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsProbeMode {
+    /// Синтетический TLS 1.3 ClientHello с padding-расширением до ~1800 байт
+    /// (моделирует размер PQ/ML-KEM ClientHello Electron/Vesktop).
+    SyntheticLarge1800,
+    /// Штатный handshake через native_tls (на Windows 10 — Schannel, короткий hello).
+    NativeTls,
+}
+
+impl TlsProbeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TlsProbeMode::SyntheticLarge1800 => "synthetic_large_1800",
+            TlsProbeMode::NativeTls => "native_tls",
+        }
     }
-    let target = resolve_v4(DISCORD_GATEWAY)?;
+}
+
+pub use crate::tls_meta::{build_large_tls13_client_hello, parse_client_hello_sni};
+
+fn gateway_target() -> Result<HostPortTarget, String> {
+    let addr = resolve_v4(DISCORD_GATEWAY)?;
+    Ok(HostPortTarget { host: "gateway.discord.gg".to_string(), port: 443, addr })
+}
+
+/// Универсальная TCP+TLS проба для любого хоста (gateway или voice WS).
+/// Проверяет, что сервер вернул TLS ServerHello (0x16 0x03) — не EOF, не RST,
+/// не таймаут. Для SOCKS-пути TCP-проба не поддерживается (проверяем winws).
+pub fn probe_tls_endpoint(
+    path: ProbePath,
+    target: &HostPortTarget,
+    mode: TlsProbeMode,
+) -> Result<u64, String> {
+    if matches!(path, ProbePath::Socks(_)) {
+        return Err("TCP-проба TLS идёт только через DPI-пул".to_string());
+    }
     let start = Instant::now();
-    let stream = match path {
-        ProbePath::TestStand => crate::dpi_direct::connect_tcp_test(target)?,
-        ProbePath::LiveDpi => crate::dpi_direct::connect_tcp(target)?,
+    let mut stream = match path {
+        ProbePath::TestStand => crate::dpi_direct::connect_tcp_test(target.addr)?,
+        ProbePath::LiveDpi => crate::dpi_direct::connect_tcp(target.addr)?,
         ProbePath::Socks(_) => unreachable!(),
     };
-    let connector = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|e| format!("TLS: {}", e))?;
-    let mut tls = connector
-        .connect("gateway.discord.gg", stream)
-        .map_err(|e| format!("TLS-рукопожатие gateway.discord.gg: {}", e))?;
-    // Ответ шлюза не нужен: рукопожатие уже доказывает проходимость ClientHello.
-    let _ = tls.write(&[]);
-    Ok(start.elapsed().as_millis() as u64)
+    stream
+        .set_read_timeout(Some(TLS_PROBE_TIMEOUT))
+        .map_err(|e| format!("TLS timeout: {}", e))?;
+    stream
+        .set_write_timeout(Some(TLS_PROBE_TIMEOUT))
+        .map_err(|e| format!("TLS write timeout: {}", e))?;
+    match mode {
+        TlsProbeMode::SyntheticLarge1800 => {
+            let hello = build_large_tls13_client_hello(&target.host, SYNTHETIC_HELLO_LEN)?;
+            stream.write_all(&hello).map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::ConnectionReset {
+                    "ConnectionReset до ServerHello (TCP RST)".to_string()
+                } else if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    "таймаут отправки ClientHello".to_string()
+                } else {
+                    format!("TLS write: {}", e)
+                };
+                msg
+            })?;
+            stream.flush().map_err(|e| format!("TLS flush: {}", e))?;
+            let mut buf = [0u8; 64];
+            let mut got = 0usize;
+            loop {
+                match stream.read(&mut buf[got..]) {
+                    Ok(0) => return Err("EOF до ServerHello (возможно DPI/RST)".to_string()),
+                    Ok(n) => {
+                        got += n;
+                        if got >= 2 {
+                            if buf[0] == 0x16 && buf[1] == 0x03 {
+                                return Ok(start.elapsed().as_millis() as u64);
+                            }
+                            if buf[0] == 0x15 {
+                                if got < 7 {
+                                    // Дочтём короткий TLS Alert (7 байт) для level/desc.
+                                    if got >= buf.len() {
+                                        return Err("TLS Alert (слишком длинный заголовок)".to_string());
+                                    }
+                                    continue;
+                                }
+                                return Err(format!(
+                                    "TLS Alert level={} desc={}", buf[5], buf[6]
+                                ));
+                            }
+                            return Err(format!(
+                                "неожиданный ответ TLS: 0x{:02X} 0x{:02X}", buf[0], buf[1]
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(match e.kind() {
+                            std::io::ErrorKind::ConnectionReset => {
+                                "ConnectionReset до ServerHello (TCP RST)".to_string()
+                            }
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                                "таймаут ожидания ServerHello".to_string()
+                            }
+                            _ => format!("TLS read: {}", e),
+                        });
+                    }
+                }
+            }
+        }
+        TlsProbeMode::NativeTls => {
+            let connector = native_tls::TlsConnector::builder()
+                .build()
+                .map_err(|e| format!("TLS: {}", e))?;
+            let _tls = connector
+                .connect(&target.host, stream)
+                .map_err(|e| format!("TLS-рукопожатие {}: {}", target.host, e))?;
+            Ok(start.elapsed().as_millis() as u64)
+        }
+    }
+}
+
+/// TCP+TLS `gateway.discord.gg` через DPI-пул (тест-стенд или живой).
+/// Primary-режим — синтетический крупный TLS 1.3 ClientHello (Schannel на
+/// Windows 10 шлёт короткий hello и может давать ложнозелёный OK).
+pub fn probe_tcp_gateway(path: ProbePath) -> Result<u64, String> {
+    let target = gateway_target()?;
+    probe_tls_endpoint(path, &target, TlsProbeMode::SyntheticLarge1800)
 }
 
 // ===================== Сценарии =====================
@@ -476,8 +701,7 @@ fn run_stun_series(path: ProbePath, count: u64, metrics: &mut VoiceMetrics) {
     }
 }
 
-fn run_ipd_series(path: ProbePath, endpoint: Option<SocketAddr>, count: u64, metrics: &mut VoiceMetrics) {
-    let Some(endpoint) = endpoint else { return };
+fn run_ipd_series(path: ProbePath, endpoint: SocketAddr, count: u64, metrics: &mut VoiceMetrics) {
     for i in 0..count {
         if crate::cancel::is_cancelled(cancel_key()) {
             metrics.push_loss("отменено");
@@ -497,38 +721,152 @@ fn cancel_key() -> &'static str {
     crate::cancel::PROFILE_TEST
 }
 
-/// Быстрый скан: TCP gateway + 5×STUN + 5×IP Discovery (если задан endpoint).
+/// ССОТ-правило общего вердикта быстрого скана (разделение плоскостей:
+/// зелёный STUN никогда не маскирует упавший gateway/voice WS).
+pub fn compute_overall(
+    gateway_ok: bool,
+    ws_status: &str,
+    ws_ok: bool,
+    ipd_status: &str,
+    ipd_verdict: &str,
+    stun_verdict: &str,
+) -> &'static str {
+    let ws_failed = ws_status == "probed" && !ws_ok;
+    let ipd_probed = ipd_status == "probed";
+    let ipd_failed = ipd_probed && ipd_verdict == "Не проходит";
+    if !gateway_ok || ws_failed || ipd_failed || stun_verdict == "Не проходит" {
+        return "failed";
+    }
+    if stun_verdict == "Нестабильно" || (ipd_probed && ipd_verdict == "Нестабильно") {
+        return "degraded";
+    }
+    if gateway_ok
+        && stun_verdict == "OK"
+        && ws_status == "probed"
+        && ws_ok
+        && ipd_probed
+        && ipd_verdict == "OK"
+    {
+        return "ok";
+    }
+    "partial"
+}
+
+fn tls_result_json(target: &str, mode: TlsProbeMode, result: Result<u64, String>) -> Value {
+    match result {
+        Ok(rtt) => json!({
+            "status": "probed",
+            "target": target,
+            "ok": true,
+            "rtt_ms": rtt,
+            "tls_mode": mode.as_str(),
+            "client_hello_len": SYNTHETIC_HELLO_LEN,
+        }),
+        Err(error) => json!({
+            "status": "probed",
+            "target": target,
+            "ok": false,
+            "error": error,
+            "tls_mode": mode.as_str(),
+            "client_hello_len": SYNTHETIC_HELLO_LEN,
+        }),
+    }
+}
+
+/// Быстрый скан: gateway TLS + voice WS TLS + 5×STUN + 5×IP Discovery.
+/// Каждая плоскость честно помечается skipped/invalid_config/probed.
 pub fn quick_scan(path: ProbePath) -> Value {
-    let tcp = match probe_tcp_gateway(path) {
-        Ok(rtt) => json!({ "ok": true, "rtt_ms": rtt }),
-        Err(e) => json!({ "ok": false, "error": e }),
+    let gateway_tcp = match probe_tcp_gateway(path) {
+        Ok(rtt) => json!({
+            "ok": true,
+            "rtt_ms": rtt,
+            "target": DISCORD_GATEWAY,
+            "tls_mode": TlsProbeMode::SyntheticLarge1800.as_str(),
+            "client_hello_len": SYNTHETIC_HELLO_LEN,
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "error": e,
+            "target": DISCORD_GATEWAY,
+            "tls_mode": TlsProbeMode::SyntheticLarge1800.as_str(),
+            "client_hello_len": SYNTHETIC_HELLO_LEN,
+        }),
+    };
+
+    let voice_ws_tcp = match lookup_host_endpoint(CFG_VOICE_WS_ENDPOINT) {
+        EndpointLookup::Unset => json!({
+            "status": "skipped",
+            "reason": "no_discord_voice_ws_endpoint",
+            "hint": "Укажите host или host:port голосового WebSocket Discord (Discord → Настройки → Голос и видео → Отладка) в config.json: voice_ws_endpoint",
+        }),
+        EndpointLookup::Invalid { raw, error } => json!({
+            "status": "invalid_config",
+            "raw": raw,
+            "error": error,
+            "hint": "config.json: voice_ws_endpoint — ожидался host или host:port (порт по умолчанию 443)",
+        }),
+        EndpointLookup::Ready(target) => {
+            let display = format!("{}:{}", target.host, target.port);
+            let mut value = tls_result_json(
+                &display,
+                TlsProbeMode::SyntheticLarge1800,
+                probe_tls_endpoint(path, &target, TlsProbeMode::SyntheticLarge1800),
+            );
+            value["addr"] = json!(target.addr.to_string());
+            value
+        }
     };
 
     let mut stun = VoiceMetrics::default();
     run_stun_series(path, 5, &mut stun);
+    let stun_verdict = quick_verdict(stun.received, stun.sent);
+    let stun_json = json!({
+        "received": stun.received,
+        "sent": stun.sent,
+        "verdict": stun_verdict,
+        "metrics": stun.to_json(),
+        "scope": "neutral_cloudflare_google",
+    });
 
-    let ipd_endpoint = optional_endpoint("voice_ipd_endpoint");
-    let mut ipd = VoiceMetrics::default();
-    run_ipd_series(path, ipd_endpoint, 5, &mut ipd);
-    let ipd_json = if ipd_endpoint.is_some() {
-        json!({
-            "status": "probed",
-            "endpoint": ipd_endpoint.map(|a| a.to_string()),
-            "received": ipd.received,
-            "sent": ipd.sent,
-            "verdict": quick_verdict(ipd.received, ipd.sent),
-            "metrics": ipd.to_json(),
-        })
-    } else {
-        json!({
+    let ipd_json = match lookup_ip_endpoint(CFG_VOICE_IPD_ENDPOINT) {
+        EndpointLookup::Unset => json!({
             "status": "skipped",
             "reason": "no_discord_voice_endpoint",
             "hint": "Укажите IP:port голосового сервера Discord (Discord → Настройки → Голос и видео → Отладка) в config.json: voice_ipd_endpoint",
-        })
+        }),
+        EndpointLookup::Invalid { raw, error } => json!({
+            "status": "invalid_config",
+            "raw": raw,
+            "error": error,
+            "hint": "config.json: voice_ipd_endpoint — ожидался IPv4:port (например 66.22.244.10:50123)",
+        }),
+        EndpointLookup::Ready(addr) => {
+            let mut ipd = VoiceMetrics::default();
+            run_ipd_series(path, addr, 5, &mut ipd);
+            json!({
+                "status": "probed",
+                "endpoint": addr.to_string(),
+                "received": ipd.received,
+                "sent": ipd.sent,
+                "verdict": quick_verdict(ipd.received, ipd.sent),
+                "metrics": ipd.to_json(),
+            })
+        }
     };
 
-    let high_port = match optional_endpoint("voice_high_port_endpoint") {
-        Some(addr) => {
+    let high_port = match lookup_ip_endpoint(CFG_VOICE_HIGH_PORT_ENDPOINT) {
+        EndpointLookup::Unset => json!({
+            "status": "skipped",
+            "reason": "port_range_50101_untested",
+            "hint": "Нет эхо-сервера на порту >50100 (config.json: voice_high_port_endpoint). Результат не выдумывается.",
+        }),
+        EndpointLookup::Invalid { raw, error } => json!({
+            "status": "invalid_config",
+            "raw": raw,
+            "error": error,
+            "hint": "config.json: voice_high_port_endpoint — ожидался IPv4:port",
+        }),
+        EndpointLookup::Ready(addr) => {
             let ok = probe_stun(path, addr);
             json!({
                 "status": "probed",
@@ -538,27 +876,129 @@ pub fn quick_scan(path: ProbePath) -> Value {
                 "error": ok.err(),
             })
         }
-        None => json!({
-            "status": "skipped",
-            "reason": "port_range_50101_untested",
-            "hint": "Нет эхо-сервера на порту >50100 (config.json: voice_high_port_endpoint). Результат не выдумывается.",
-        }),
+    };
+
+    let gateway_ok = gateway_tcp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ws_status = voice_ws_tcp.get("status").and_then(Value::as_str).unwrap_or("skipped");
+    let ws_ok = voice_ws_tcp.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ipd_status = ipd_json.get("status").and_then(Value::as_str).unwrap_or("skipped");
+    let ipd_verdict = ipd_json.get("verdict").and_then(Value::as_str).unwrap_or("");
+    let overall = compute_overall(
+        gateway_ok,
+        ws_status,
+        ws_ok,
+        ipd_status,
+        ipd_verdict,
+        stun_verdict,
+    );
+    let invalid_endpoint = ws_status == "invalid_config" || ipd_status == "invalid_config";
+    let note = if overall == "partial" {
+        if invalid_endpoint {
+            "Проверены gateway и нейтральный STUN; конфигурация голосового endpoint невалидна — проходимость реального голосового сервера не подтверждена"
+        } else {
+            "Проверены gateway и нейтральный STUN; конкретный голосовой сервер Discord (voice WS / IP Discovery) не задан — его проходимость не подтверждена"
+        }
+    } else {
+        HONEST_NOTE
     };
 
     json!({
         "mode": "quick",
         "path": path.label(),
-        "tcp": tcp,
-        "stun": {
-            "received": stun.received,
-            "sent": stun.sent,
-            "verdict": quick_verdict(stun.received, stun.sent),
-            "metrics": stun.to_json(),
-        },
-        "ipd": ipd_json,
+        "overall": overall,
+        "gateway_tcp": gateway_tcp,
+        "voice_ws_tcp": voice_ws_tcp,
+        "voice_udp_ipd": ipd_json,
+        "neutral_stun": stun_json,
         "high_port": high_port,
-        "note": HONEST_NOTE,
+        // Legacy-алиасы для старых потребителей (фронт/задания): те же данные.
+        "tcp": gateway_tcp.clone(),
+        "stun": stun_json.clone(),
+        "ipd": ipd_json.clone(),
+        "note": note,
     })
+}
+
+/// Единая ССОТ-строка для лога `[Голос] ...`: раздельно overall/gateway/
+/// voice_ws/ipd/stun, gateway FAIL никогда не маскируется зелёным STUN.
+pub fn summarize_quick_for_log(profile_name: &str, report: &Value) -> String {
+    let overall = report.get("overall").and_then(Value::as_str).unwrap_or("unknown");
+    let path = report.get("path").and_then(Value::as_str).unwrap_or("—");
+    let gateway = report.get("gateway_tcp").or_else(|| report.get("tcp"));
+    let gateway_str = match gateway {
+        Some(g) if g.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
+            format!("gateway OK ({} мс)", g.get("rtt_ms").and_then(Value::as_u64).unwrap_or(0))
+        }
+        Some(g) => format!(
+            "gateway FAIL ({})",
+            g.get("error").and_then(Value::as_str).unwrap_or("нет ответа")
+        ),
+        None => "gateway —".to_string(),
+    };
+    let ws_str = match report.get("voice_ws_tcp") {
+        None => "voice_ws —".to_string(),
+        Some(w) => match w.get("status").and_then(Value::as_str).unwrap_or("skipped") {
+            "probed" if w.get("ok").and_then(Value::as_bool).unwrap_or(false) => format!(
+                "voice_ws OK ({} мс)",
+                w.get("rtt_ms").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            "probed" => format!(
+                "voice_ws FAIL ({})",
+                w.get("error").and_then(Value::as_str).unwrap_or("нет ответа")
+            ),
+            "invalid_config" => format!(
+                "voice_ws invalid_config ({})",
+                w.get("error").and_then(Value::as_str).unwrap_or("ошибка конфига")
+            ),
+            "skipped" => "voice_ws skipped".to_string(),
+            other => format!("voice_ws {}", other),
+        },
+    };
+    let ipd = report.get("voice_udp_ipd").or_else(|| report.get("ipd"));
+    let ipd_str = match ipd {
+        Some(i) if i.get("status").and_then(Value::as_str) == Some("probed") => format!(
+            "ipd {}/{} ({})",
+            i.get("received").and_then(Value::as_u64).unwrap_or(0),
+            i.get("sent").and_then(Value::as_u64).unwrap_or(0),
+            i.get("verdict").and_then(Value::as_str).unwrap_or("—")
+        ),
+        Some(i) if i.get("status").and_then(Value::as_str) == Some("invalid_config") => format!(
+            "ipd invalid_config ({})",
+            i.get("error").and_then(Value::as_str).unwrap_or("ошибка конфига")
+        ),
+        Some(_) => "ipd skipped".to_string(),
+        None => "ipd —".to_string(),
+    };
+    let stun = report.get("neutral_stun").or_else(|| report.get("stun"));
+    let stun_str = match stun {
+        Some(s) => format!(
+            "stun {}/{} ({})",
+            s.get("received").and_then(Value::as_u64).unwrap_or(0),
+            s.get("sent").and_then(Value::as_u64).unwrap_or(0),
+            s.get("verdict").and_then(Value::as_str).unwrap_or("—")
+        ),
+        None => "stun —".to_string(),
+    };
+    format!(
+        "[Голос] {}: overall={}; {}; {}; {}; {}; путь: {}",
+        profile_name, overall, gateway_str, ws_str, ipd_str, stun_str, path
+    )
+}
+
+/// Абсолютный дедлайн шага deep_soak (вынесено для тестируемости).
+pub fn soak_deadline(now: Instant, step_secs: u64) -> Instant {
+    now + Duration::from_secs(step_secs)
+}
+
+/// Спит кусками по 250 мс до дедлайна, прерываясь по отмене.
+fn sleep_soak_until(deadline: Instant, cancelled: impl Fn() -> bool) {
+    while Instant::now() < deadline {
+        if cancelled() {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
 }
 
 /// Долгий замер (deep soak): `probes` проб STUN с шагом `step_secs` секунд.
@@ -604,15 +1044,10 @@ pub fn deep_soak(
         }
         progress(m.sent, m.received);
         if i + 1 < probes {
-            // Сон кусками: «Стоп» не должен ждать полный шаг.
-            let mut left = step;
-            while left > 0 {
-                if crate::cancel::is_cancelled(cancel_key()) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(250));
-                left = left.saturating_sub(1);
-            }
+            // Сон кусками до абсолютного дедлайна: «Стоп» не ждёт полный шаг,
+            // а фактическая пауза равна step, а не step/4.
+            let deadline = soak_deadline(Instant::now(), step);
+            sleep_soak_until(deadline, || crate::cancel::is_cancelled(cancel_key()));
         }
     }
     let verdict = deep_verdict(&m);
@@ -781,5 +1216,115 @@ mod tests {
         let b = random_txid();
         assert_ne!(a, b);
         assert_ne!(random_ssrc(), 0);
+    }
+
+    #[test]
+    fn synthetic_tls13_hello_builds_and_parses_as_large_sni() {
+        let hello = build_large_tls13_client_hello("gateway.discord.gg", SYNTHETIC_HELLO_LEN).unwrap();
+        assert_eq!(hello.len(), SYNTHETIC_HELLO_LEN);
+        assert_eq!(&hello[..3], &[0x16, 0x03, 0x01]);
+        assert_eq!(get_u16(&hello, 3) as usize, SYNTHETIC_HELLO_LEN - 5);
+        let meta = parse_client_hello_sni(&hello).expect("cross-parse valid hello");
+        assert_eq!(meta.sni.as_deref(), Some("gateway.discord.gg"));
+        assert!(meta.is_large_hello);
+    }
+
+    #[test]
+    fn overall_failed_when_gateway_false_even_if_stun_green() {
+        assert_eq!(compute_overall(false, "skipped", false, "skipped", "", "OK"), "failed");
+        assert_eq!(
+            compute_overall(false, "probed", true, "probed", "OK", "OK"),
+            "failed"
+        );
+        assert_eq!(
+            compute_overall(true, "probed", false, "probed", "OK", "OK"),
+            "failed"
+        );
+    }
+
+    #[test]
+    fn overall_partial_when_voice_endpoints_unset() {
+        assert_eq!(compute_overall(true, "skipped", false, "skipped", "", "OK"), "partial");
+        assert_eq!(
+            compute_overall(true, "skipped", false, "skipped", "", "OK"),
+            "partial"
+        );
+        assert_eq!(
+            compute_overall(true, "probed", true, "probed", "OK", "OK"),
+            "ok"
+        );
+        assert_eq!(
+            compute_overall(true, "probed", true, "probed", "Нестабильно", "OK"),
+            "degraded"
+        );
+    }
+
+    #[test]
+    fn lookup_ip_and_host_endpoint_invalid_returns_invalid_not_unset() {
+        match parse_ip_endpoint("not-an-ip") {
+            EndpointLookup::Invalid { raw, error } => {
+                assert_eq!(raw, "not-an-ip");
+                assert!(!error.is_empty());
+            }
+            other => panic!("ожидался Invalid, получено {:?}", other),
+        }
+        match parse_ip_endpoint("127.0.0.1:50123") {
+            EndpointLookup::Ready(addr) => assert_eq!(addr.port(), 50123),
+            other => panic!("ожидался Ready, получено {:?}", other),
+        }
+        match parse_host_endpoint_with("example.com:notaport", |_| {
+            Err("резолвер не должен вызываться".into())
+        }) {
+            EndpointLookup::Invalid { raw, error } => {
+                assert_eq!(raw, "example.com:notaport");
+                assert!(error.contains("порт"));
+            }
+            other => panic!("ожидался Invalid, получено {:?}", other),
+        }
+        match parse_host_endpoint_with("voice.example", |hp| {
+            assert_eq!(hp, "voice.example:443");
+            Ok("162.159.0.1:443".parse().unwrap())
+        }) {
+            EndpointLookup::Ready(target) => {
+                assert_eq!(target.host, "voice.example");
+                assert_eq!(target.port, 443);
+            }
+            other => panic!("ожидался Ready, получено {:?}", other),
+        }
+    }
+
+    #[test]
+    fn deep_soak_deadline_and_wait_hold_full_step() {
+        let now = Instant::now();
+        assert_eq!(
+            soak_deadline(now, 10).duration_since(now),
+            Duration::from_secs(10)
+        );
+        // Короткий реальный прогон: ожидание должно доходить до дедлайна,
+        // а не заканчиваться в 4 раза раньше (старый баг left -= 1 / 250ms).
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(600);
+        sleep_soak_until(deadline, || false);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(590), "elapsed={:?}", elapsed);
+        assert!(elapsed < Duration::from_millis(1200), "elapsed={:?}", elapsed);
+    }
+
+    #[test]
+    fn summarize_quick_separates_planes_and_never_masks_gateway_fail() {
+        let report = json!({
+            "overall": "failed",
+            "path": "DPI-пул",
+            "gateway_tcp": { "ok": false, "error": "ConnectionReset" },
+            "voice_ws_tcp": { "status": "skipped" },
+            "voice_udp_ipd": { "status": "skipped" },
+            "neutral_stun": { "received": 5, "sent": 5, "verdict": "OK" },
+        });
+        let line = summarize_quick_for_log("ALT14", &report);
+        assert!(line.contains("overall=failed"));
+        assert!(line.contains("gateway FAIL (ConnectionReset)"));
+        assert!(line.contains("stun 5/5 (OK)"));
+        assert!(line.contains("voice_ws skipped"));
+        assert!(line.contains("ipd skipped"));
     }
 }

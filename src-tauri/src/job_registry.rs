@@ -727,37 +727,71 @@ fn run_voice_all(app: &AppHandle, id: u64, plan: &JobPlan, cancel: &Arc<AtomicBo
     for (name, res) in &outcome.results {
         match res {
             Ok(r) => {
-                let tcp_ok = r.pointer("/tcp/ok").and_then(Value::as_bool).unwrap_or(false);
-                let stun_recv = r.pointer("/stun/received").and_then(Value::as_u64).unwrap_or(0);
-                let stun_sent = r.pointer("/stun/sent").and_then(Value::as_u64).unwrap_or(0);
-                let verdict = r.pointer("/stun/verdict").and_then(Value::as_str).unwrap_or("");
-                if tcp_ok && stun_recv > 0 {
-                    let rtt = r
-                        .pointer("/tcp/rtt_ms")
+                let summary_line = crate::voice_probe::summarize_quick_for_log(name, r);
+                log_line(app, format!("   {}", summary_line));
+                let overall = r.get("overall").and_then(Value::as_str).unwrap_or("");
+                let gateway = r.get("gateway_tcp").or_else(|| r.get("tcp"));
+                let gateway_ok = gateway
+                    .and_then(|g| g.get("ok"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ws = r.get("voice_ws_tcp");
+                let ws_failed = ws
+                    .and_then(|w| w.get("status"))
+                    .and_then(Value::as_str) == Some("probed")
+                    && !ws.and_then(|w| w.get("ok")).and_then(Value::as_bool).unwrap_or(false);
+                let stun = r.get("neutral_stun").or_else(|| r.get("stun"));
+                let stun_recv = stun
+                    .and_then(|s| s.get("received"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let stun_sent = stun
+                    .and_then(|s| s.get("sent"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let verdict = stun
+                    .and_then(|s| s.get("verdict"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if overall != "failed" && gateway_ok && stun_recv > 0 {
+                    let rtt = gateway
+                        .and_then(|g| g.get("rtt_ms"))
                         .and_then(Value::as_u64)
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "—".to_string());
                     log_line(
                         app,
                         format!(
-                            "   Результат: ГОЛОС OK (TCP {} мс, STUN {}/{})",
+                            "   Результат: ГОЛОС OK (overall={}, TCP {} мс, STUN {}/{})",
+                            if overall.is_empty() { "—" } else { overall },
                             rtt, stun_recv, stun_sent
                         ),
                     );
-                    ok.push(json!({ "name": name, "stun_recv": stun_recv, "stun_sent": stun_sent }));
+                    ok.push(json!({
+                        "name": name, "overall": overall,
+                        "stun_recv": stun_recv, "stun_sent": stun_sent
+                    }));
                 } else {
-                    let reason = if !tcp_ok {
-                        match r.pointer("/tcp/error").and_then(Value::as_str) {
+                    let reason = if overall == "failed" && (gateway_ok || !ws_failed) {
+                        summary_line.trim_start_matches("[Голос] ").to_string()
+                    } else if !gateway_ok {
+                        match gateway.and_then(|g| g.get("error")).and_then(Value::as_str) {
                             Some(e) if !e.is_empty() => format!("TCP gateway FAIL ({})", e),
                             _ => "TCP gateway FAIL".to_string(),
                         }
+                    } else if ws_failed {
+                        let err = ws
+                            .and_then(|w| w.get("error"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("нет ответа");
+                        format!("voice_ws FAIL ({})", err)
                     } else if verdict.is_empty() {
                         format!("STUN {}/{} (нет ответа)", stun_recv, stun_sent)
                     } else {
                         format!("STUN {}/{} ({})", stun_recv, stun_sent, verdict)
                     };
                     log_line(app, format!("   Результат: ГОЛОС FAIL — {}", reason));
-                    failed.push(json!({ "name": name, "reason": reason }));
+                    failed.push(json!({ "name": name, "reason": reason, "overall": overall }));
                 }
             }
             Err(e) => {
