@@ -1,6 +1,6 @@
 [package]
 name = "dpi_gui"
-version = "26.12.9"
+version = "26.12.10"
 description = "ProxyHydra — DPI bypass & proxy channels GUI"
 authors = ["Sankyuubigan"]
 edition = "2021"
@@ -39,7 +39,7 @@ url = "2.5"
 trust-dns-resolver = { version = "0.23", features = ["dns-over-https-rustls"] }
 # Прямая зависимость DPI DoH worker: один current-thread runtime с bounded timeout.
 tokio = { version = "1.52.3", features = ["rt", "net", "time"] }
-windows-sys = { version = "0.52", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_IO", "Win32_System_JobObjects", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinInet"] }
+windows-sys = { version = "0.52", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_JobObjects", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinInet"] }
 # PAC-подхват браузеров (Этап A 19.11.26): AutoConfigURL в HKCU Internet Settings.
 winreg = "0.55"
 # QUIC-детектор (PRP 23.10.26): HKDF-SHA256 + AES-128-GCM/ECB для Initial (RFC 9001).
