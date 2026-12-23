@@ -2,7 +2,7 @@
 //! вычитается из production payload: upstream работает только с IPv4 datagram.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 pub const NO_AUTH: u8 = 0;
 pub const NO_ACCEPTABLE_METHOD: u8 = 0xFF;
@@ -40,8 +40,8 @@ pub enum ParseError {
 pub struct ReplyCodec;
 
 impl ReplyCodec {
-    pub fn write(
-        stream: &mut TcpStream,
+    pub fn write<S: Write>(
+        stream: &mut S,
         rep: u8,
         bnd: SocketAddr,
     ) -> io::Result<()> {
@@ -61,7 +61,7 @@ impl ReplyCodec {
     }
 }
 
-pub fn negotiate(stream: &mut TcpStream) -> io::Result<bool> {
+pub fn negotiate<S: Read + Write>(stream: &mut S) -> io::Result<bool> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head)?;
     if head[0] != 5 || head[1] == 0 { return Ok(false); }
@@ -74,7 +74,7 @@ pub fn negotiate(stream: &mut TcpStream) -> io::Result<bool> {
 }
 
 /// Consumer читает ровно один TCP request; domain length ограничен байтом RFC.
-pub fn read_request(stream: &mut TcpStream) -> io::Result<(u8, Target)> {
+pub fn read_request<S: Read>(stream: &mut S) -> io::Result<(u8, Target)> {
     let mut version = [0u8; 1];
     stream.read_exact(&mut version)?;
     read_request_after_version(stream, version[0])
@@ -82,7 +82,7 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<(u8, Target)> {
 
 /// После NO_AUTH caller сначала дожидается первого байта команды: idle timeout
 /// не должен уничтожать живую control session и не должен перескакивать частичный header.
-pub fn read_request_after_version(stream: &mut TcpStream, version: u8) -> io::Result<(u8, Target)> {
+pub fn read_request_after_version<S: Read>(stream: &mut S, version: u8) -> io::Result<(u8, Target)> {
     let mut head = [0u8; 3];
     stream.read_exact(&mut head)?;
     if version != 5 || head[1] != 0 { return Err(invalid("SOCKS5 request version/reserved byte")); }
@@ -92,7 +92,7 @@ pub fn read_request_after_version(stream: &mut TcpStream, version: u8) -> io::Re
     Ok((head[0], with_port(target, u16::from_be_bytes(port))))
 }
 
-fn read_target(stream: &mut TcpStream, atyp: u8) -> io::Result<Target> {
+fn read_target<S: Read>(stream: &mut S, atyp: u8) -> io::Result<Target> {
     match atyp {
         1 => {
             let mut ip = [0u8; 4];
@@ -117,7 +117,7 @@ fn read_target(stream: &mut TcpStream, atyp: u8) -> io::Result<Target> {
     }
 }
 
-fn read_byte(stream: &mut TcpStream) -> io::Result<u8> {
+fn read_byte<S: Read>(stream: &mut S) -> io::Result<u8> {
     let mut byte = [0u8; 1];
     stream.read_exact(&mut byte)?;
     Ok(byte[0])
@@ -192,8 +192,9 @@ fn with_port(target: Target, port: u16) -> Target {
     }
 }
 
-fn write_all_deadline(stream: &mut TcpStream, response: &[u8]) -> io::Result<()> {
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+fn write_all_deadline<S: Write>(stream: &mut S, response: &[u8]) -> io::Result<()> {
+    // Вызывающий (dpi_socks_session::run) заранее ставит write-timeout 2с на
+    // общий control-сокет: Socket timeouts общие для SharedTcp-владельцев.
     stream.write_all(response)?;
     stream.flush()
 }

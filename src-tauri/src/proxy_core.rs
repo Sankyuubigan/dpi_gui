@@ -2569,23 +2569,31 @@ fn start_mihomo(
     std::fs::write(&inst_config, patch_instance_ports(&text, port, api_port))
         .map_err(|e| format!("не записать {}: {}", inst_config.display(), e))?;
 
-    let mut child = Command::new(&mihomo_path)
-        .arg("-d")
-        .arg(&work_dir)
-        .arg("-f")
-        .arg(&inst_config)
-        .current_dir(&work_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска {}: {}", MIHOMO_EXE, e))?;
+    // Изолированный спавн (23.12.26): mihomo переживает GUI по контракту,
+    // поэтому не должен наследовать inheritable-хэндлы релея (stale UDP 58001).
+    let mihomo_args: Vec<std::ffi::OsString> = vec![
+        std::ffi::OsString::from("-d"),
+        work_dir.clone().into_os_string(),
+        std::ffi::OsString::from("-f"),
+        inst_config.clone().into_os_string(),
+    ];
+    let mut child = crate::win_spawn::spawn_isolated(
+        &mihomo_path,
+        &mihomo_args,
+        Some(&work_dir),
+        CREATE_NO_WINDOW,
+        crate::win_spawn::StdioPolicy::Piped {
+            capture_stdout: true,
+            capture_stderr: true,
+        },
+    )
+    .map_err(|e| format!("Ошибка запуска {}: {}", MIHOMO_EXE, e))?;
 
     emit_log(app, format!("mihomo запущен (PID {}, конфиг {})", child.id(), config_path.display()));
 
     // stdout/stderr ядра → вкладка «Логи» (§2.5), как у winws.
     let app_out = app.clone();
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = child.take_stdout() {
         thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             for line in BufReader::new(out).lines().flatten() {
@@ -2594,7 +2602,7 @@ fn start_mihomo(
         });
     }
     let app_err = app.clone();
-    if let Some(err) = child.stderr.take() {
+    if let Some(err) = child.take_stderr() {
         thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             for line in BufReader::new(err).lines().flatten() {

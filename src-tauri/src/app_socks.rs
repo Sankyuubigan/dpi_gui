@@ -153,10 +153,50 @@ pub fn connect_with_port_cancellable(
     Ok(stream)
 }
 
-/// Общий для SOCKS и bound-direct поток: специальный try_clone нужен потому,
-/// что DPI-source-port возвращается в пул только после закрытия обеих половин.
+/// Общий владелец TCP-сокета без дублирования OS-хэндла.
+/// `std::net::TcpStream::try_clone` на Windows создаёт НАСЛЕДУЕМЫЙ хэндл
+/// (rust-lang/rust#70719), который пережившие GUI mihomo/winws2 уносили с собой
+/// и держали relay-порт (инцидент 23.12.26, PID 12488 / UDP 58001).
+/// `Arc` делит один дескриптор; Read/Write идут через `&TcpStream`, отдельные
+/// reader/writer-потоки работают одновременно на одном overlapped-сокете.
+#[derive(Clone, Debug)]
+pub struct SharedTcp(Arc<TcpStream>);
+
+impl SharedTcp {
+    pub fn new(stream: TcpStream) -> Self { Self(Arc::new(stream)) }
+    pub fn from_arc(stream: Arc<TcpStream>) -> Self { Self(stream) }
+    pub fn arc(&self) -> Arc<TcpStream> { Arc::clone(&self.0) }
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.set_read_timeout(timeout)
+    }
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.set_write_timeout(timeout)
+    }
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.0.shutdown(how)
+    }
+}
+
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// Общий для SOCKS и bound-direct поток: `clone_shared` НЕ дублирует OS-хэндл
+/// (Arc-клоны для TCP и shared lease для DPI). DPI-source-port возвращается в
+/// пул только после закрытия последнего владельца.
 pub trait RelayStream: Read + Write + Send + Sized + 'static {
-    fn try_clone_stream(&self) -> io::Result<Self>;
+    fn clone_shared(&self) -> io::Result<Self>;
     fn shutdown_write(&self) -> io::Result<()>;
     fn shutdown_both(&self) -> io::Result<()>;
     /// Короткие таймауты для polling-pump (12-ответ Q1): blocked read/write
@@ -165,22 +205,22 @@ pub trait RelayStream: Read + Write + Send + Sized + 'static {
     fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()>;
 }
 
-impl RelayStream for TcpStream {
-    fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone() }
-    fn shutdown_write(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Write) }
-    fn shutdown_both(&self) -> io::Result<()> { self.shutdown(std::net::Shutdown::Both) }
+impl RelayStream for SharedTcp {
+    fn clone_shared(&self) -> io::Result<Self> { Ok(self.clone()) }
+    fn shutdown_write(&self) -> io::Result<()> { self.0.shutdown(std::net::Shutdown::Write) }
+    fn shutdown_both(&self) -> io::Result<()> { self.0.shutdown(std::net::Shutdown::Both) }
     fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
-        self.set_read_timeout(read)?;
-        self.set_write_timeout(write)
+        self.0.set_read_timeout(read)?;
+        self.0.set_write_timeout(write)
     }
 }
 
 impl RelayStream for crate::dpi_direct::DpiTcpStream {
-    fn try_clone_stream(&self) -> io::Result<Self> { self.try_clone_stream() }
+    fn clone_shared(&self) -> io::Result<Self> { self.try_clone_stream() }
     fn shutdown_write(&self) -> io::Result<()> { self.shutdown_write() }
     fn shutdown_both(&self) -> io::Result<()> { self.shutdown_both() }
     fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
-        // Deref<TcpStream>: таймауты живут на общем OS-сокете, клоны их видят.
+        // Deref<TcpStream>: таймауты живут на общем OS-сокете, shared-клоны их видят.
         self.set_read_timeout(read)?;
         self.set_write_timeout(write)
     }
@@ -327,17 +367,17 @@ where
         }
     }
     let cancelled = Arc::new(cancelled);
-    let mut local_r = match local.try_clone_stream() {
+    let mut local_r = match local.clone_shared() {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("[AppRouting] relay: try_clone local: {}", e);
+            log::warn!("[AppRouting] relay: shared clone local: {}", e);
             return PumpStats::clone_failure("local_clone");
         }
     };
-    let mut up_r = match upstream.try_clone_stream() {
+    let mut up_r = match upstream.clone_shared() {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("[AppRouting] relay: try_clone upstream: {}", e);
+            log::warn!("[AppRouting] relay: shared clone upstream: {}", e);
             return PumpStats::clone_failure("upstream_clone");
         }
     };
@@ -433,9 +473,19 @@ fn write_all_retry<S: RelayStream, F: Fn() -> bool>(
 /// Устоявшаяся UDP ASSOCIATE: локальный сокет, для пересылки датаграмм через
 /// SOCKS5-сервер. `relay` — адрес UDP-релея сервера.
 pub struct UdpAssociate {
-    pub socket: UdpSocket,
+    pub socket: Arc<UdpSocket>,
     pub relay: SocketAddr,
-    _control: TcpStream,
+    _control: Arc<TcpStream>,
+}
+
+impl Clone for UdpAssociate {
+    fn clone(&self) -> Self {
+        Self {
+            socket: Arc::clone(&self.socket),
+            relay: self.relay,
+            _control: Arc::clone(&self._control),
+        }
+    }
 }
 
 impl UdpAssociate {
@@ -505,15 +555,12 @@ impl UdpAssociate {
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
         let socket = UdpSocket::bind(bind).map_err(|e| format!("UDP bind: {}", e))?;
         socket.set_read_timeout(Some(Duration::from_millis(500))).ok();
-        Ok(Self { socket, relay, _control: control })
+        Ok(Self { socket: Arc::new(socket), relay, _control: Arc::new(control) })
     }
 
+    /// Совместное владение тем же сокетом/control без OS-дублирования хэндла.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self {
-            socket: self.socket.try_clone()?,
-            relay: self.relay,
-            _control: self._control.try_clone()?,
-        })
+        Ok(self.clone())
     }
 
     pub fn send_payload(&self, payload: &[u8], target: SocketAddr) -> Result<(), String> {
@@ -617,6 +664,53 @@ mod tests {
         assert_eq!(src, target);
     }
 
+    /// P0-1 (инцидент 23.12.26): std-клоны сокетов на Windows делают хэндл
+    /// inheritable, а SharedTcp/UdpAssociate обязаны делить ОДИН дескриптор
+    /// через Arc — без флага HANDLE_FLAG_INHERIT.
+    #[cfg(windows)]
+    fn assert_not_inheritable<T: std::os::windows::io::AsRawSocket>(socket: &T, who: &str) {
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let mut flags = 0u32;
+        let ok = unsafe {
+            GetHandleInformation(socket.as_raw_socket() as isize, &mut flags)
+        };
+        assert_ne!(ok, 0, "{}: GetHandleInformation failed", who);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "{}: handle inheritable!", who);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_tcp_clone_shares_one_non_inheritable_handle() {
+        use std::os::windows::io::AsRawSocket;
+        let (_server, local) = loopback_pair();
+        let shared = SharedTcp::new(local);
+        let clone = shared.clone();
+        assert_eq!(shared.0.as_raw_socket(), clone.0.as_raw_socket(),
+            "SharedTcp обязан делить один OS-хэндл, без try_clone");
+        assert_not_inheritable(&*shared.0, "SharedTcp original");
+        assert_not_inheritable(&*clone.0, "SharedTcp clone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn udp_associate_clone_shares_one_non_inheritable_handle() {
+        use std::os::windows::io::AsRawSocket;
+        let (_server, control) = loopback_pair();
+        let udp = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("udp bind");
+        let assoc = UdpAssociate {
+            socket: Arc::new(udp),
+            relay: SocketAddr::from(([127, 0, 0, 1], 0)),
+            _control: Arc::new(control),
+        };
+        let clone = assoc.try_clone().expect("UdpAssociate shared clone");
+        assert_eq!(assoc.socket.as_raw_socket(), clone.socket.as_raw_socket(),
+            "UdpAssociate обязан делить один UDP-хэндл");
+        assert_eq!(assoc._control.as_raw_socket(), clone._control.as_raw_socket(),
+            "UdpAssociate обязан делить control-хэндл");
+        assert_not_inheritable(&*assoc.socket, "UdpAssociate socket");
+        assert_not_inheritable(&*assoc._control, "UdpAssociate control");
+    }
+
     /// Loopback-пара сокетов через временный listener: (peer, accepted).
     fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -638,7 +732,9 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
         let pump = std::thread::spawn(move || {
-            pump_with_cancel(local, upstream, move || flag.load(AtomicOrdering::SeqCst))
+            pump_with_cancel(SharedTcp::new(local), SharedTcp::new(upstream), move || {
+                flag.load(AtomicOrdering::SeqCst)
+            })
         });
         std::thread::sleep(Duration::from_millis(150));
         let started = std::time::Instant::now();
@@ -673,7 +769,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             server.write_all(b"pong-late").expect("server late reply");
         });
-        let pump = std::thread::spawn(move || pump(local, upstream));
+        let pump = std::thread::spawn(move || {
+            pump(SharedTcp::new(local), SharedTcp::new(upstream))
+        });
         client.write_all(b"ping").expect("client write");
         client.shutdown(std::net::Shutdown::Write).expect("client half-close");
         let mut reply = Vec::new();
@@ -706,8 +804,10 @@ mod tests {
         let (client, local) = loopback_pair();
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
-        let local_clone = local.try_clone().expect("local clone");
-        let upstream_clone = upstream.try_clone().expect("upstream clone");
+        let local = SharedTcp::new(local);
+        let upstream = SharedTcp::new(upstream);
+        let local_clone = local.clone();
+        let upstream_clone = upstream.clone();
         let pump = std::thread::spawn(move || {
             pump_with_cancel(local, upstream, move || flag.load(AtomicOrdering::SeqCst))
         });
@@ -724,8 +824,8 @@ mod tests {
         let started = std::time::Instant::now();
         cancelled.store(true, AtomicOrdering::SeqCst);
         // Production stop делает ещё и shutdown обеих сторон (registry).
-        let _ = local_clone.shutdown(std::net::Shutdown::Both);
-        let _ = upstream_clone.shutdown(std::net::Shutdown::Both);
+        let _ = crate::app_socks::RelayStream::shutdown_both(&local_clone);
+        let _ = crate::app_socks::RelayStream::shutdown_both(&upstream_clone);
         let stats = pump.join().expect("pump thread");
         assert!(
             started.elapsed() < RELAY_WRITE_TIMEOUT + Duration::from_millis(500),

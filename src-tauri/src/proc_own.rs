@@ -23,7 +23,6 @@
 //! оставлен ОСОЗНАННО, усыновление aether не делаем (см. psiphon.rs).
 
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -181,7 +180,7 @@ pub fn terminate_by_pid(_pid: u32, _expected_ct: u64) {}
 
 /// Владение процессом канала (см. шапку модуля).
 pub enum OwnedProcess {
-    Spawned(Child),
+    Spawned(crate::win_spawn::SpawnedProcess),
     Adopted { pid: u32, creation_time: u64 },
 }
 

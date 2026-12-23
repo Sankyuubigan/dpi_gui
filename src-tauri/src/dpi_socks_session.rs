@@ -1,4 +1,5 @@
 use super::{DomainResolver, Registration};
+use crate::app_socks::SharedTcp;
 use crate::dpi_direct::{self, DpiTcpStream, DpiUdpSocket};
 use crate::dpi_socks_framing as wire;
 use wire::Target;
@@ -91,9 +92,11 @@ pub(super) fn run(
     resolver: Arc<dyn DomainResolver>,
     registration: &Registration,
 ) -> Result<(), String> {
-    let mut control = session.control.try_clone()
-        .map_err(|e| format!("control stream clone: {}", e))?;
+    // SharedTcp — Arc на тот же control-сокет без второго OS-хэндла.
+    let mut control = SharedTcp::from_arc(Arc::clone(&session.control));
     if session.is_stopping() { return Ok(()); }
+    // Ответы framing обязаны иметь дедлайн 2с (раньше ставился в write_all_deadline).
+    let _ = control.set_write_timeout(Some(Duration::from_secs(2)));
     match wire::negotiate(&mut control) {
         Ok(true) => {}
         Ok(false) => return Ok(()),
@@ -126,7 +129,7 @@ pub(super) fn run(
 }
 
 fn tcp(
-    session: &Arc<Session>, control: &mut TcpStream,
+    session: &Arc<Session>, control: &mut SharedTcp,
     resolver: &Arc<dyn DomainResolver>, target: Target, registration: &Registration,
 ) -> Result<(), String> {
     registration.set_kind(SessionKind::Tcp);
@@ -163,7 +166,7 @@ fn tcp(
     control.set_read_timeout(Some(IO_POLL)).map_err(|e| e.to_string())?;
     let mut reader_upstream = upstream.try_clone_stream().map_err(|e| e.to_string())?;
     configure_tcp(&reader_upstream)?;
-    let mut reader_control = control.try_clone().map_err(|e| e.to_string())?;
+    let mut reader_control = control.clone();
     reader_control.set_read_timeout(Some(IO_POLL)).map_err(|e| e.to_string())?;
     reader_control.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     let worker_session = session.clone();
@@ -179,7 +182,7 @@ fn tcp(
 }
 
 fn udp(
-    session: &Arc<Session>, control: &mut TcpStream,
+    session: &Arc<Session>, control: &mut SharedTcp,
     resolver: &Arc<dyn DomainResolver>, target: Target, registration: &Registration,
 ) -> Result<(), String> {
     let (expected_client, expected_port) = match requested_udp_client(resolver, target) {

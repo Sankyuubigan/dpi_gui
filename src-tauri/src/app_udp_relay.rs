@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -192,6 +193,7 @@ mod reflected {
     }
 }
 
+#[derive(Clone)]
 enum Outbound {
     Direct(crate::dpi_direct::DpiUdpSocket),
     Socks(UdpAssociate),
@@ -224,12 +226,9 @@ impl Outbound {
         Ok(())
     }
 
-    fn try_clone(&self) -> io::Result<Self> {
-        match self {
-            Self::Direct(socket) => Ok(Self::Direct(socket.try_clone()?)),
-            Self::Socks(associate) => Ok(Self::Socks(associate.try_clone()?)),
-        }
-    }
+    /// Совместное владение без OS-клона: DpiUdpSocket — Arc-lease,
+    /// UdpAssociate — Arc на сокет/control.
+    fn shared_clone(&self) -> Self { self.clone() }
 
     fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
         match self {
@@ -243,7 +242,7 @@ impl Outbound {
 struct UdpSession {
     client: ClientKey,
     channel: String,
-    outbound: Option<Outbound>,
+    outbound: Option<Arc<Outbound>>,
     stop: Arc<AtomicBool>,
     /// Reader-поток жив. false = сессия мертва и подлежит вытеснению.
     alive: Arc<AtomicBool>,
@@ -254,13 +253,13 @@ struct UdpSession {
 impl UdpSession {
     fn open(
         client: ClientKey, flow: &crate::app_capture::RelayFlow,
-        listener: &UdpSocket, state: Arc<CaptureState>,
+        listener: &Arc<UdpSocket>, state: Arc<CaptureState>,
     ) -> Result<Self, String> {
         let channel = flow.channel.clone();
         // Последующий target НЕ выбирает канал — сессия привязана к первому flow.
-        let outbound = Outbound::open(&channel)?;
-        let reader_socket = outbound.try_clone().map_err(|e| format!("UDP clone: {}", e))?;
-        let sender = listener.try_clone().map_err(|e| format!("UDP relay clone: {}", e))?;
+        let outbound = Arc::new(Outbound::open(&channel)?);
+        let reader_socket = outbound.shared_clone();
+        let sender = Arc::clone(listener);
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let last_seen = Arc::new(Mutex::new(Instant::now()));
@@ -351,7 +350,7 @@ impl UdpSession {
 }
 
 /// Единственный владелец relay-порта (07-Q6): reuse выключен перед bind.
-fn bind_exclusive_udp(port: u16) -> Result<UdpSocket, String> {
+fn bind_exclusive_udp(port: u16) -> Result<Arc<UdpSocket>, String> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP),
     ).map_err(|e| format!("UDP-релей {} socket: {}", port, e))?;
@@ -359,15 +358,60 @@ fn bind_exclusive_udp(port: u16) -> Result<UdpSocket, String> {
         .map_err(|e| format!("UDP-релей {} reuse off: {}", port, e))?;
     socket.bind(&std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
         .map_err(|e| format!("UDP-релей {} bind: {}", port, e))?;
-    Ok(socket.into())
+    Ok(Arc::new(socket.into()))
 }
 
-pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
+fn report_udp_start_failure(
+    state: &CaptureState,
+    msg: String,
+    owner: Option<crate::port_owner::PortOwner>,
+    ready: &Option<SyncSender<Result<(), String>>>,
+) -> String {
+    state.udp_running.store(false, Ordering::Relaxed);
+    if let Ok(mut slot) = state.udp_error.lock() {
+        *slot = Some(msg.clone());
+    }
+    if let Ok(mut slot) = state.udp_owner.lock() {
+        *slot = owner;
+    }
+    log::error!("[AppRouting] UDP-релей не запущен: {}", msg);
+    if let Some(tx) = ready.as_ref() {
+        let _ = tx.try_send(Err(msg.clone()));
+    }
+    msg
+}
+
+pub fn serve(
+    state: Arc<CaptureState>,
+    ready: Option<SyncSender<Result<(), String>>>,
+) -> Result<(), String> {
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
-    let listener = bind_exclusive_udp(state.relay_port)?;
-    reflected::prepare(&listener).map_err(|e| format!("UDP IP_PKTINFO/CONNRESET: {}", e))?;
-    listener.set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|e| format!("UDP-релей timeout: {}", e))?;
+    let listener = match bind_exclusive_udp(state.relay_port) {
+        Ok(listener) => listener,
+        Err(raw) => {
+            let (msg, owner) =
+                crate::port_owner::describe_bind_conflict("UDP", state.relay_port, &raw);
+            return Err(report_udp_start_failure(&state, msg, owner, &ready));
+        }
+    };
+    if let Err(e) = reflected::prepare(&listener) {
+        let msg = format!("UDP IP_PKTINFO/CONNRESET: {}", e);
+        return Err(report_udp_start_failure(&state, msg, None, &ready));
+    }
+    if let Err(e) = listener.set_read_timeout(Some(Duration::from_millis(100))) {
+        let msg = format!("UDP-релей timeout: {}", e);
+        return Err(report_udp_start_failure(&state, msg, None, &ready));
+    }
+    state.udp_running.store(true, Ordering::Relaxed);
+    if let Ok(mut slot) = state.udp_error.lock() {
+        *slot = None;
+    }
+    if let Ok(mut slot) = state.udp_owner.lock() {
+        *slot = None;
+    }
+    if let Some(tx) = ready.as_ref() {
+        let _ = tx.try_send(Ok(()));
+    }
     log::info!("[AppRouting] UDP streamdump-релей слушает {}", bind);
     let mut sessions: HashMap<ClientKey, UdpSession> = HashMap::new();
     let mut buf = vec![0u8; 65535];
@@ -452,6 +496,7 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
         }
     }
     for (_, mut session) in sessions { session.stop(); }
+    state.udp_running.store(false, Ordering::Relaxed);
     Ok(())
 }
 
@@ -527,6 +572,25 @@ mod tests {
             assert_eq!(peer.port, client.local_addr().expect("client addr").port());
             assert_eq!(peer.ip, Ipv4Addr::LOCALHOST);
         }
+    }
+
+    #[test]
+    fn udp_bind_conflict_records_error_owner_and_ready_failure() {
+        let occupied = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupied UDP");
+        let port = occupied.local_addr().expect("addr").port();
+        let state = Arc::new(CaptureState::new_with_port(port));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let err = serve(Arc::clone(&state), Some(tx)).expect_err("порт занят — честная ошибка");
+        assert!(err.contains("10048"), "ошибка должна нести исходный код: {}", err);
+        assert!(!state.udp_running.load(Ordering::Relaxed));
+        let recorded = state.udp_error.lock().unwrap().clone().expect("udp_error записан");
+        assert_eq!(recorded, err);
+        let owner = state.udp_owner.lock().unwrap().clone().expect("владелец порта найден");
+        assert_eq!(owner.proto, "UDP");
+        assert!(owner.is_self);
+        let ready = rx.recv_timeout(Duration::from_secs(1)).expect("ready получен");
+        assert_eq!(ready.expect_err("ready должен быть Err"), err);
+        drop(occupied);
     }
 
     #[test]

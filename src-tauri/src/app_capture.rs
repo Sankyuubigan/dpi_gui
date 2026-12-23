@@ -29,7 +29,7 @@ impl std::fmt::Debug for RelayWorker {
 
 pub struct RelayWorker {
     pub cancel: Arc<AtomicBool>,
-    pub local: TcpStream,
+    pub local: Arc<TcpStream>,
     pub upstream_shutdown: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub job: Option<std::thread::JoinHandle<()>>,
 }
@@ -37,7 +37,7 @@ pub struct RelayWorker {
 impl RelayWorker {
     /// Worker без ещё-не-рождённого JoinHandle: публикуется в реестр ДО
     /// spawn, настоящий job подставляется после (см. serve).
-    pub fn pending(local: TcpStream, cancel: Arc<AtomicBool>) -> Self {
+    pub fn pending(local: Arc<TcpStream>, cancel: Arc<AtomicBool>) -> Self {
         Self {
             cancel,
             local,
@@ -46,7 +46,7 @@ impl RelayWorker {
         }
     }
 
-    pub fn new(local: TcpStream, job: std::thread::JoinHandle<()>) -> Self {
+    pub fn new(local: Arc<TcpStream>, job: std::thread::JoinHandle<()>) -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             local,
@@ -221,6 +221,14 @@ pub struct CaptureState {
     pub mihomo_pid: AtomicU32,
     pub mihomo_pids: Mutex<Vec<u32>>,
     pub relay_port: u16,
+    /// Подтверждён ли фактический bind TCP-релея (ready-handshake, 23.12.26).
+    pub tcp_running: AtomicBool,
+    /// Подтверждён ли фактический bind/prepare UDP-релея.
+    pub udp_running: AtomicBool,
+    /// Причина, по которой UDP-релей не поднялся (bind 10048 и т.п.).
+    pub udp_error: Mutex<Option<String>>,
+    /// Владелец UDP relay-порта из IP Helper (для диагноза мёртвого PID).
+    pub udp_owner: Mutex<Option<crate::port_owner::PortOwner>>,
     pub flows: Mutex<HashMap<FlowKey, RelayFlow>>,
     pub stats: Mutex<CaptureStats>,
     pub relay_connections: Mutex<HashMap<u64, RelayWorker>>,
@@ -301,6 +309,10 @@ impl CaptureState {
             running: AtomicBool::new(false), stop: AtomicBool::new(false),
             own_pid: std::process::id(), mihomo_pid: AtomicU32::new(0),
             mihomo_pids: Mutex::new(Vec::new()), relay_port,
+            tcp_running: AtomicBool::new(false),
+            udp_running: AtomicBool::new(false),
+            udp_error: Mutex::new(None),
+            udp_owner: Mutex::new(None),
             flows: Mutex::new(HashMap::new()), stats: Mutex::new(CaptureStats::default()),
             relay_connections: Mutex::new(HashMap::new()), next_relay_id: AtomicU64::new(1),
             pending_flow_events: AtomicU32::new(0), summary_started: Mutex::new(Instant::now()),
@@ -681,8 +693,18 @@ impl CaptureState {
         let mut unmatched_exes = self.unmatched_exes.lock()
             .map(|set| set.iter().cloned().collect::<Vec<String>>()).unwrap_or_default();
         unmatched_exes.sort_unstable();
+        let udp_error = self.udp_error.lock().ok().and_then(|g| g.clone());
+        let udp_owner = self.udp_owner.lock().ok().and_then(|g| g.clone());
+        let udp_owner_json = udp_owner
+            .as_ref()
+            .map(|o| serde_json::to_value(o).unwrap_or(serde_json::Value::Null))
+            .unwrap_or(serde_json::Value::Null);
         serde_json::json!({
             "running": self.running.load(Ordering::Relaxed), "relay_port": self.relay_port,
+            "tcp_running": self.tcp_running.load(Ordering::Relaxed),
+            "udp_running": self.udp_running.load(Ordering::Relaxed),
+            "udp_error": udp_error,
+            "udp_owner": udp_owner_json,
             "flows": flows, "passthrough": s.passthrough, "redirected": s.redirected,
             "reinjected": s.reinjected, "direct": s.direct, "errors": s.errors,
             "redirected_tcp": s.redirected_tcp, "redirected_udp": s.redirected_udp,
@@ -800,11 +822,11 @@ impl CaptureState {
 /// Одно отражённое TCP-соединение. Stop закрывает реальный socket, а не просто
 /// ждёт idle timeout. Handle никогда не join-ится из своего рабочего потока.
 pub struct RelayConnectionGuard {
-    state: Weak<CaptureState>, control: TcpStream,
+    state: Weak<CaptureState>, control: Arc<TcpStream>,
 }
 
 impl RelayConnectionGuard {
-    pub fn new(state: Arc<CaptureState>, control: TcpStream) -> Self {
+    pub fn new(state: Arc<CaptureState>, control: Arc<TcpStream>) -> Self {
         Self { state: Arc::downgrade(&state), control }
     }
     pub fn state_for_worker(&self) -> Option<Arc<CaptureState>> {
@@ -1130,16 +1152,41 @@ fn start_channel_inner(channel: &str) -> Result<bool, String> {
         log::warn!("[AppRouting] firewall правило relay {} не установлено: {}", state.relay_port, error);
     }
 
-    // Релей канала ДО диспетчера: иначе SYN придёт в никуда.
+    // Релей канала ДО диспетчера: иначе SYN придёт в никуда. ready-канал
+    // подтверждает фактический bind: при 10048 старт канала — честная ошибка
+    // с диагнозом владельца, а не «зелёный» перехват в пустоту (23.12.26).
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let relay_state = Arc::clone(&state);
     let relay = std::thread::Builder::new()
         .name(format!("dpi-app-relay-{}", channel))
         .spawn(move || {
-            if let Err(e) = crate::app_tcp_relay::serve(relay_state) {
+            if let Err(e) = crate::app_tcp_relay::serve(relay_state, Some(ready_tx)) {
                 log::warn!("[AppRouting] релей остановлен: {}", e);
             }
         })
         .map_err(|e| format!("релей-тред канала «{}» не стартовал: {}", channel, e))?;
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            state.stop.store(true, Ordering::Relaxed);
+            state.running.store(false, Ordering::Relaxed);
+            state.tcp_running.store(false, Ordering::Relaxed);
+            state.udp_running.store(false, Ordering::Relaxed);
+            let _ = relay.join();
+            return Err(format!("релей канала «{}» не запущен: {}", channel, e));
+        }
+        Err(_) => {
+            state.stop.store(true, Ordering::Relaxed);
+            state.running.store(false, Ordering::Relaxed);
+            state.tcp_running.store(false, Ordering::Relaxed);
+            state.udp_running.store(false, Ordering::Relaxed);
+            let _ = relay.join();
+            return Err(format!(
+                "релей канала «{}» не подтвердил запуск за 5 с",
+                channel
+            ));
+        }
+    }
 
     if let Ok(mut m) = CAPTURES.lock() {
         m.insert(channel.to_string(), Arc::clone(&state));
@@ -1273,6 +1320,8 @@ fn stop_channel_inner(channel: &str) -> Result<(), String> {
     let Some(st) = state else { return Ok(()); };
     st.stop.store(true, Ordering::Relaxed);
     st.running.store(false, Ordering::Relaxed);
+    st.tcp_running.store(false, Ordering::Relaxed);
+    st.udp_running.store(false, Ordering::Relaxed);
     let mut errors: Vec<String> = Vec::new();
 
     // Сначала join accept-потока: новые записи в registry после этого
@@ -1464,6 +1513,12 @@ pub fn status_json() -> serde_json::Value {
         channels.push(v);
     }
     let running = channels.iter().any(|v| v.get("running").and_then(|r| r.as_bool()).unwrap_or(false));
+    let any_tcp_running = channels.iter().any(|v| v.get("tcp_running").and_then(|r| r.as_bool()).unwrap_or(false));
+    let all_udp_running = !channels.is_empty() && channels.iter().all(|v| v.get("udp_running").and_then(|r| r.as_bool()).unwrap_or(false));
+    let first_udp_error = channels.iter().find_map(|v| v.get("udp_error").and_then(|e| e.as_str()).map(str::to_string));
+    let first_udp_owner = channels.iter().find_map(|v| {
+        v.get("udp_owner").filter(|o| !o.is_null()).cloned()
+    });
     // Здоровье диспетчера (10-ответ Q8): живой поток ≠ флаг канала. Снимок из
     // DISPATCH_THREAD; без потока — alive=false, generation=0.
     let (dispatcher_alive, dispatcher_generation, packets_seen, last_error) = {
@@ -1483,6 +1538,10 @@ pub fn status_json() -> serde_json::Value {
     };
     serde_json::json!({
         "running": running,
+        "tcp_running": any_tcp_running,
+        "udp_running": all_udp_running,
+        "udp_error": first_udp_error,
+        "udp_owner": first_udp_owner,
         "relay_port": RELAY_PORT,
         "flows": tot_flow,
         "passthrough": 0, "redirected": tot_redir,

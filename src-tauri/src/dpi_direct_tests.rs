@@ -91,6 +91,44 @@ fn production_range_is_bounded_and_outside_windows_ephemeral() {
 }
 
 #[test]
+fn dpi_shared_clones_do_not_create_inheritable_handles() {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    fn assert_not_inheritable<T: AsRawSocket>(socket: &T, who: &str) {
+        let mut flags = 0u32;
+        let ok = unsafe { GetHandleInformation(socket.as_raw_socket() as isize, &mut flags) };
+        assert_ne!(ok, 0, "{}: GetHandleInformation failed", who);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "{}: handle inheritable!", who);
+    }
+
+    reset_pool();
+    ensure_source_port_pool().expect("prepare pool");
+
+    let udp = bind_udp().expect("reserved UDP socket");
+    let udp_clone = udp.try_clone().expect("shared UDP clone");
+    assert_eq!(udp.as_raw_socket(), udp_clone.as_raw_socket(),
+        "DpiUdpSocket обязан делить один OS-хэндл");
+    assert_not_inheritable(&*udp, "DpiUdpSocket original");
+    assert_not_inheritable(&*udp_clone, "DpiUdpSocket clone");
+    drop(udp);
+    drop(udp_clone);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("temporary listener");
+    let target = listener.local_addr().expect("target");
+    let tcp = connect_tcp(target).expect("пул TCP");
+    let _accepted = listener.accept().expect("accept pool tcp");
+    let tcp_clone = tcp.try_clone_stream().expect("shared TCP clone");
+    assert_eq!(tcp.as_raw_socket(), tcp_clone.as_raw_socket(),
+        "DpiTcpStream обязан делить один OS-хэндл");
+    assert_not_inheritable(&*tcp, "DpiTcpStream original");
+    assert_not_inheritable(&*tcp_clone, "DpiTcpStream clone");
+    drop(tcp);
+    drop(tcp_clone);
+    reset_pool();
+}
+
+#[test]
 fn exhausted_udp_pool_never_uses_os_port_zero() {
     let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("test port allocator")
         .local_addr().expect("test port").port();

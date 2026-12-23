@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 
 use crate::app_capture::CaptureState;
@@ -54,18 +55,68 @@ fn bind_exclusive_tcp(port: u16) -> Result<TcpListener, String> {
 
 /// Поднять слушатель релея и блокирующе принимать соединения, пока
 /// `state.stop` не выставлен. Каждое соединение обрабатывается в своём треде.
-pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
+pub fn serve(
+    state: Arc<CaptureState>,
+    ready: Option<SyncSender<Result<(), String>>>,
+) -> Result<(), String> {
     let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, state.relay_port));
-    let listener = bind_exclusive_tcp(state.relay_port)?;
+    let listener = match bind_exclusive_tcp(state.relay_port) {
+        Ok(listener) => listener,
+        Err(raw) => {
+            let (msg, _owner) =
+                crate::port_owner::describe_bind_conflict("TCP", state.relay_port, &raw);
+            state.tcp_running.store(false, Ordering::Relaxed);
+            log::error!("[AppRouting] TCP-релей не запущен: {}", msg);
+            if let Some(tx) = ready.as_ref() {
+                let _ = tx.try_send(Err(msg.clone()));
+            }
+            return Err(msg);
+        }
+    };
+    state.tcp_running.store(true, Ordering::Relaxed);
+
+    // UDP-релей стартует отдельным тредом; ready-канал подтверждает, что bind
+    // и prepare прошли (а не остались «зелёными» после ошибки 10048).
+    let (udp_ready_tx, udp_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let udp_state = Arc::clone(&state);
-    let udp = std::thread::Builder::new()
+    let mut udp_handle: Option<std::thread::JoinHandle<()>> = None;
+    match std::thread::Builder::new()
         .name("dpi-app-udp-relay".into())
         .spawn(move || {
-            if let Err(e) = crate::app_udp_relay::serve(udp_state) {
+            if let Err(e) = crate::app_udp_relay::serve(udp_state, Some(udp_ready_tx)) {
                 log::warn!("[AppRouting] UDP-релей остановлен: {}", e);
             }
-        })
-        .map_err(|e| format!("UDP-релей тред: {}", e))?;
+        }) {
+        Ok(handle) => {
+            match udp_ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    // Причина и ERROR-лог уже записаны в app_udp_relay::serve
+                    // (udp_error/udp_owner/udp_running=false); TCP продолжает работать.
+                }
+                Err(_) => {
+                    let msg = "UDP-релей не подтвердил запуск за 2 с".to_string();
+                    state.udp_running.store(false, Ordering::Relaxed);
+                    if let Ok(mut slot) = state.udp_error.lock() {
+                        *slot = Some(msg.clone());
+                    }
+                    log::error!("[AppRouting] UDP-релей не запущен: {}", msg);
+                }
+            }
+            udp_handle = Some(handle);
+        }
+        Err(e) => {
+            let msg = format!("UDP-релей тред: {}", e);
+            state.udp_running.store(false, Ordering::Relaxed);
+            if let Ok(mut slot) = state.udp_error.lock() {
+                *slot = Some(msg.clone());
+            }
+            log::error!("[AppRouting] UDP-релей не запущен: {}", msg);
+        }
+    }
+    if let Some(tx) = ready.as_ref() {
+        let _ = tx.try_send(Ok(()));
+    }
     log::info!("[AppRouting] TCP-релей слушает {}", bind);
 
     while !state.stop.load(Ordering::Relaxed) {
@@ -88,27 +139,22 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                 let SocketAddr::V4(local_addr) = local_addr else { continue; };
                 if local_addr.port() != state.relay_port { continue; }
                 let id = state.allocate_relay_id();
-                let Ok(control) = stream.try_clone() else { continue; };
-                let Ok(entry_control) = stream.try_clone() else { continue; };
+                // Один OS-хэндл на соединение: Arc вместо трёх stream.try_clone()
+                // (наследуемые хэндлы переживали GUI внутри mihomo/winws2).
+                let stream = app_socks::SharedTcp::new(stream);
+                let control = stream.arc();
+                let entry_control = stream.arc();
                 // Cancel создаётся ДО spawn (12-ответ окно spawn↔insert):
                 // stop ставит флаг, даже если worker ещё не зашёл в connect.
                 let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 // Предварительная публикация записи БЕЗ job: stop уже видит
                 // cancel+local до spawn; настоящий JoinHandle подставляется
                 // под тем же id ниже (своего потока worker не join'ит).
-                // try_clone, не expect (P0, 02-ответ спеца): исчерпание хендлов
-                // не должно паниковать поток accept. Без клона pending-запись
-                // просто не публикуется — worker зарегистрируется после spawn.
-                match entry_control.try_clone() {
-                    Ok(pending_control) => {
-                        if let Ok(mut jobs) = state.relay_connections.lock() {
-                            jobs.insert(id, crate::app_capture::RelayWorker::pending(
-                                pending_control,
-                                Arc::clone(&cancel),
-                            ));
-                        }
-                    }
-                    Err(e) => log::debug!("[AppRouting] pending relay clone: {}", e),
+                if let Ok(mut jobs) = state.relay_connections.lock() {
+                    jobs.insert(id, crate::app_capture::RelayWorker::pending(
+                        Arc::clone(&entry_control),
+                        Arc::clone(&cancel),
+                    ));
                 }
                 let handle_state = Arc::clone(&state);
                 let worker_cancel = Arc::clone(&cancel);
@@ -127,6 +173,9 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
                             match jobs.get_mut(&id) {
                                 Some(worker) => { worker.job = Some(job); }
                                 None => {
+                                    // Запись не успели опубликовать? entry_control
+                                    // уже перемещён в pending выше; сюда попадаем
+                                    // только если pending-insert не выполнился.
                                     let mut worker = crate::app_capture::RelayWorker::new(entry_control, job);
                                     worker.cancel = cancel;
                                     jobs.insert(id, worker);
@@ -151,14 +200,18 @@ pub fn serve(state: Arc<CaptureState>) -> Result<(), String> {
             }
         }
     }
-    if udp.join().is_err() {
-        return Err("UDP-релей завершился с паникой".into());
+    state.tcp_running.store(false, Ordering::Relaxed);
+    state.udp_running.store(false, Ordering::Relaxed);
+    if let Some(udp) = udp_handle {
+        if udp.join().is_err() {
+            return Err("UDP-релей завершился с паникой".into());
+        }
     }
     Ok(())
 }
 
 enum RelayUpstream {
-    Socks(TcpStream),
+    Socks(app_socks::SharedTcp),
     Dpi(crate::dpi_direct::DpiTcpStream),
 }
 
@@ -184,9 +237,9 @@ impl Write for ObservingUpstream {
 }
 
 impl crate::app_socks::RelayStream for ObservingUpstream {
-    fn try_clone_stream(&self) -> io::Result<Self> {
+    fn clone_shared(&self) -> io::Result<Self> {
         Ok(Self {
-            inner: self.inner.try_clone_stream()?,
+            inner: self.inner.clone_shared()?,
             sniffer: Arc::clone(&self.sniffer),
         })
     }
@@ -262,27 +315,27 @@ impl Write for RelayUpstream {
 }
 
 impl crate::app_socks::RelayStream for RelayUpstream {
-    fn try_clone_stream(&self) -> io::Result<Self> {
+    fn clone_shared(&self) -> io::Result<Self> {
         match self {
-            Self::Socks(s) => Ok(Self::Socks(s.try_clone()?)),
+            Self::Socks(s) => Ok(Self::Socks(s.clone_shared()?)),
             Self::Dpi(s) => Ok(Self::Dpi(s.try_clone_stream()?)),
         }
     }
     fn shutdown_write(&self) -> io::Result<()> {
         match self {
-            Self::Socks(s) => s.shutdown(std::net::Shutdown::Write),
+            Self::Socks(s) => crate::app_socks::RelayStream::shutdown_write(s),
             Self::Dpi(s) => s.shutdown_write(),
         }
     }
     fn shutdown_both(&self) -> io::Result<()> {
         match self {
-            Self::Socks(s) => s.shutdown(std::net::Shutdown::Both),
+            Self::Socks(s) => crate::app_socks::RelayStream::shutdown_both(s),
             Self::Dpi(s) => s.shutdown_both(),
         }
     }
     fn set_io_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Socks(s) => s.set_read_timeout(read).and_then(|()| s.set_write_timeout(write)),
+            Self::Socks(s) => crate::app_socks::RelayStream::set_io_timeouts(s, read, write),
             Self::Dpi(s) => crate::app_socks::RelayStream::set_io_timeouts(s, read, write),
         }
     }
@@ -303,14 +356,14 @@ fn find_exact_stream_flow(
 /// поэтому stop прерывает и окно connect, а не только pump.
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    local: TcpStream, peer: SocketAddr, state: Arc<CaptureState>,
+    local: app_socks::SharedTcp, peer: SocketAddr, state: Arc<CaptureState>,
     guard: crate::app_capture::RelayConnectionGuard,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     worker_id: u64,
 ) {
     let is_cancelled = || cancel.load(Ordering::Relaxed) || state.stop.load(Ordering::Relaxed);
     if is_cancelled() { guard.close_stream(); return; }
-    let local_addr = match local.local_addr() {
+    let local_addr = match local.arc().local_addr() {
         Ok(v) => v,
         Err(_) => { guard.close_stream(); return; }
     };
@@ -342,7 +395,7 @@ fn handle_connection(
     } else {
         let upstream_port = crate::proxy_core::port_for_channel_id(&flow.channel);
         match app_socks::connect_with_port_cancellable(target, upstream_port, &cancel) {
-            Ok(s) => RelayUpstream::Socks(s),
+            Ok(s) => RelayUpstream::Socks(app_socks::SharedTcp::new(s)),
             Err(e) => {
                 if is_cancelled() {
                     guard.close_stream();
@@ -361,7 +414,7 @@ fn handle_connection(
     // Upstream публикуется в worker-слот СРАЗУ после connect (12-ответ):
     // stop теперь может закрыть обе стороны. Если отменили во время
     // connect — register вернёт false: pump не стартуем, upstream дропаем.
-    let shutdown_target = match crate::app_socks::RelayStream::try_clone_stream(&upstream) {
+    let shutdown_target = match crate::app_socks::RelayStream::clone_shared(&upstream) {
         Ok(clone) => {
             let callback: Arc<dyn Fn() + Send + Sync> =
                 Arc::new(move || { let _ = crate::app_socks::RelayStream::shutdown_both(&clone); });
@@ -430,6 +483,20 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_bind_conflict_returns_honest_error_and_ready_failure() {
+        let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("occupied TCP");
+        let port = occupied.local_addr().expect("addr").port();
+        let state = Arc::new(CaptureState::new_with_port(port));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let err = serve(Arc::clone(&state), Some(tx)).expect_err("порт занят — честная ошибка");
+        assert!(err.contains("10048"), "ошибка должна нести исходный код: {}", err);
+        assert!(!state.tcp_running.load(Ordering::Relaxed));
+        let ready = rx.recv_timeout(Duration::from_secs(1)).expect("ready получен");
+        assert_eq!(ready.expect_err("ready должен быть Err"), err);
+        drop(occupied);
+    }
 
     #[test]
     fn relay_ports_do_not_overlap_direct_pool() {
@@ -513,7 +580,10 @@ mod tests {
 
         let pump_job = std::thread::spawn(move || {
             let upstream = TcpStream::connect(server_addr).expect("upstream connect");
-            app_socks::pump(stream, upstream)
+            app_socks::pump(
+                app_socks::SharedTcp::new(stream),
+                app_socks::SharedTcp::new(upstream),
+            )
         });
 
         // Два обмена на blocking-сокете: паузы сервера не должны рвать поток.
@@ -578,11 +648,15 @@ mod tests {
         let pump_cancel = Arc::clone(&cancel);
         let job = std::thread::spawn(move || {
             let stopped = Arc::clone(&worker_state);
-            let _ = app_socks::pump_with_cancel(local, upstream, move || {
-                pump_cancel.load(Ordering::Relaxed) || stopped.stop.load(Ordering::Relaxed)
-            });
+            let _ = app_socks::pump_with_cancel(
+                app_socks::SharedTcp::new(local),
+                upstream,
+                move || {
+                    pump_cancel.load(Ordering::Relaxed) || stopped.stop.load(Ordering::Relaxed)
+                },
+            );
         });
-        let mut worker = crate::app_capture::RelayWorker::new(local_control, job);
+        let mut worker = crate::app_capture::RelayWorker::new(Arc::new(local_control), job);
         worker.cancel = cancel;
         state.relay_connections.lock().expect("relay registry").insert(id, worker);
 
@@ -629,7 +703,7 @@ mod tests {
         let serve_state = Arc::clone(&state);
         let serve_job = std::thread::Builder::new()
             .name("test-relay-serve".into())
-            .spawn(move || serve(serve_state))
+            .spawn(move || serve(serve_state, None))
             .expect("serve thread");
         // Регистрация в CAPTURES — иначе stop_channel не найдёт state.
         crate::app_capture::CAPTURES.lock().expect("CAPTURES")

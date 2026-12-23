@@ -297,6 +297,12 @@ fn process_packet(
         reinj!();
     }
     if let Some(st) = active.iter().find_map(|(_, st)| st.touch_flow(&key).map(|_| st)) {
+        // UDP-релей не поднялся (bind 10048): не заворачиваем датаграммы в
+        // мёртвый порт — честный passthrough с учётом (23.12.26).
+        if info.protocol == 17 && !st.udp_running.load(std::sync::atomic::Ordering::Relaxed) {
+            st.note_flow("udp_relay_not_running");
+            reinj!();
+        }
         if let Some((packet, rewritten)) = redirect_relay_tuple(pkt, addr, info.dst, st.relay_port) {
             send_redirect(health, st, handle, &packet, &rewritten, info.protocol);
         } else {
@@ -348,6 +354,13 @@ fn process_packet(
     };
     if !ready {
         chan_state.note_flow("channel_not_ready");
+        reinject(health, &chan_state, handle, pkt, addr);
+        return;
+    }
+    if info.protocol == 17 && !chan_state.udp_running.load(std::sync::atomic::Ordering::Relaxed) {
+        // UDP-релей канала не запущен: не создаём flow и не редиректим,
+        // пакет уходит напрямую (UI показывает причину из udp_error).
+        chan_state.note_flow("udp_relay_not_running");
         reinject(health, &chan_state, handle, pkt, addr);
         return;
     }

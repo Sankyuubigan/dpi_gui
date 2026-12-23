@@ -695,14 +695,24 @@ fn spawn_winws(
     // runtime/zapret2, чтобы blobs.lua нашёл блобы через "bin/" и "$EXEDIR/bin/".
     let winws_path = engine.ensure_runtime()?;
 
-    let mut child = Command::new(&winws_path)
-        .args(&final_args)
-        .current_dir(engine.runtime_dir())
-        .creation_flags(CREATE_NO_WINDOW) // Не показывать консоль!
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска: {}", e))?;
+    // Изолированный спавн (23.12.26): CreateProcessW + STARTUPINFOEXW +
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST — ребёнок наследует ТОЛЬКО свои
+    // stdio-пайпы, а не inheritable-хэндлы релея/сокетов GUI. Без этого
+    // переживший GUI winws2 держал relay-сокет 0.0.0.0:58001 (bind 10048).
+    let winws_args: Vec<std::ffi::OsString> =
+        final_args.iter().map(std::ffi::OsString::from).collect();
+    let runtime_dir = engine.runtime_dir();
+    let mut child = crate::win_spawn::spawn_isolated(
+        &winws_path,
+        &winws_args,
+        Some(runtime_dir.as_path()),
+        CREATE_NO_WINDOW,
+        crate::win_spawn::StdioPolicy::Piped {
+            capture_stdout: true,
+            capture_stderr: true,
+        },
+    )
+    .map_err(|e| format!("Ошибка запуска: {}", e))?;
 
     // Проверка живучести (core §2.2 — честность): winws мог мгновенно умереть
     // (0xC0000135 STATUS_DLL_NOT_FOUND, блок антивируса, кривой профиль).
@@ -769,8 +779,8 @@ fn spawn_winws(
 
     // Перехват stdout. В тихом режиме кухню процесса в лог не льём —
     // winws выводит десятки служебных строк, бесполезных пользователю.
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
 
     let app_clone = app.clone();
     if let Some(out) = stdout {

@@ -66,11 +66,17 @@ mod dns_pick;
 mod browser_cookies;
 mod cert_info;
 mod process_owner;
+// Владелец relay-порта при bind 10048 (23.12.26): отличает живой процесс от
+// унаследованного хэндла мёртвого PID пережившего GUI mihomo/winws2.
+mod port_owner;
 mod analysis_queue;
 mod mass_analysis;
 mod probe_budget;
 mod proxy_core;
 mod proc_own;
+// Изолированный спавн долгоживущих процессов (CreateProcessW + явный
+// список наследуемых stdio-хэндлов) — без утечки relay-сокетов в mihomo/winws.
+mod win_spawn;
 // Выбор страны выхода платного канала (08.12.26): группы-страны и задержки
 // из живого REST mihomo, yaml — только имя MATCH-группы.
 mod generation;
@@ -560,6 +566,7 @@ async fn export_voice_diag() -> Result<serde_json::Value, String> {
         let mut ipv6_unresolved = std::collections::BTreeSet::new();
         let mut upstream_errors = 0u64;
         let mut udp_associate_errors = 0u64;
+        let mut udp_channels: Vec<serde_json::Value> = Vec::new();
         if let Some(channels) = status.get("channels").and_then(|v| v.as_array()) {
             for ch in channels {
                 if let Some(arr) = ch.get("unmatched_ipv6_exes").and_then(|v| v.as_array()) {
@@ -575,8 +582,26 @@ async fn export_voice_diag() -> Result<serde_json::Value, String> {
                 upstream_errors += ch.get("upstream_errors").and_then(|v| v.as_u64()).unwrap_or(0);
                 udp_associate_errors +=
                     ch.get("udp_associate_errors").and_then(|v| v.as_u64()).unwrap_or(0);
+                udp_channels.push(serde_json::json!({
+                    "id": ch.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                    "relay_port": ch.get("relay_port").cloned().unwrap_or(serde_json::Value::Null),
+                    "tcp_running": ch.get("tcp_running").cloned().unwrap_or(serde_json::json!(false)),
+                    "udp_running": ch.get("udp_running").cloned().unwrap_or(serde_json::json!(false)),
+                    "udp_error": ch.get("udp_error").cloned().unwrap_or(serde_json::Value::Null),
+                    "udp_owner": ch.get("udp_owner").cloned().unwrap_or(serde_json::Value::Null),
+                }));
             }
         }
+        let udp_running = !udp_channels.is_empty()
+            && udp_channels.iter().all(|ch| {
+                ch.get("udp_running").and_then(|v| v.as_bool()).unwrap_or(false)
+            });
+        let udp_error = udp_channels.iter().find_map(|ch| {
+            ch.get("udp_error").and_then(|v| v.as_str()).map(str::to_string)
+        });
+        let udp_owner = udp_channels
+            .iter()
+            .find_map(|ch| ch.get("udp_owner").filter(|v| !v.is_null()).cloned());
         let status_slice = serde_json::json!({
             "ipv6_policy": status.get("ipv6_policy").cloned().unwrap_or(serde_json::json!(ipv6_policy)),
             "ipv6_exes": ipv6_exes.into_iter().collect::<Vec<_>>(),
@@ -585,6 +610,10 @@ async fn export_voice_diag() -> Result<serde_json::Value, String> {
             "ipv6_split_risk": status.get("ipv6_split_risk").cloned().unwrap_or(serde_json::json!(false)),
             "upstream_errors": upstream_errors,
             "udp_associate_errors": udp_associate_errors,
+            "udp_running": udp_running,
+            "udp_error": udp_error,
+            "udp_owner": udp_owner,
+            "udp_relay_channels": udp_channels,
         });
         let quick = voice_probe::quick_scan(voice_probe::ProbePath::LiveDpi);
         let summary = voice_probe::summarize_quick_for_log(&profile, &quick);
@@ -672,7 +701,34 @@ async fn channel_voice_probe(id: String) -> Result<serde_json::Value, String> {
                 .ok_or_else(|| "канал не запущен: порт ячейки не поднят".to_string())?;
             voice_probe::ProbePath::Socks(port)
         };
-        Ok(voice_probe::quick_scan(path))
+        let mut report = voice_probe::quick_scan(path);
+        // Явная причина, если relay-порт канала не поднялся: пробы канала
+        // могут быть зелёными (прямой порт), но перехват программ UDP не работает.
+        if let Some(st) = app_capture::state_for(&id) {
+            let stats = st.stats_json();
+            let udp_running = stats
+                .get("udp_running")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let udp_error = stats.get("udp_error").cloned().unwrap_or(serde_json::Value::Null);
+            let cause = if udp_running {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(stats
+                    .get("udp_error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("UDP-релей не запущен"))
+            };
+            report["udp_relay"] = serde_json::json!({
+                "tcp_running": stats.get("tcp_running").cloned().unwrap_or(serde_json::json!(false)),
+                "udp_running": udp_running,
+                "udp_error": udp_error,
+                "udp_owner": stats.get("udp_owner").cloned().unwrap_or(serde_json::Value::Null),
+                "cause": cause,
+            });
+        }
+        Ok(report)
     })
     .await
     .unwrap_or_else(|e| Err(format!("Ошибка потока: {}", e)))
@@ -1188,7 +1244,12 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(plugin_about_updates::init())
+        // Плагин обновлений/откатов хранит отчёт и бэкап в каталоге данных
+        // DPI_GUI (LocalAppData\DPI_GUI), а не в Roaming app_data_dir, который
+        // у нас никогда не создаётся (откат 23.12.26 падал os error 3).
+        .plugin(plugin_about_updates::init_with_data_dir(
+            config::get_app_dir(),
+        ))
         // Лог уровня INFO — ПОСЛЕ инициализации плагинов: tauri-plugin-logs при
         // init() сам ставит глобальный уровень DEBUG, и ранний
         // set_max_level(Info) в main() перекрывался — вкладка «Логи» тонула в
