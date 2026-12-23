@@ -488,6 +488,9 @@ export function InterceptBlock({ p }: { p: any }) {
   // а не зелёный «релей активен» (инцидент 14.12: UI врал при мёртвом пути).
   const captureDead = Boolean(interceptOn && captureHealth && !captureHealth.alive);
   const capErr = captureDead ? (captureHealth.lastError as string | null) : null;
+  // UDP-релей мог не забиндиться (10048/унаследованный хэндл): не показываем
+  // зелёный «релей активен», честно говорим, что голос/QUIC не перехватываются.
+  const udpDown = Boolean(captureStats?.running && captureStats?.udp_running === false);
   return (
     <div className="mt-3 border border-gray-200 rounded-lg p-3">
       <div className="flex items-center gap-2 flex-wrap">
@@ -508,6 +511,13 @@ export function InterceptBlock({ p }: { p: any }) {
           <span className="text-xs font-semibold text-red-700" title={capErr || undefined}>
             ● перехват недоступен — диспетчер не работает
           </span>
+        ) : udpDown ? (
+          <span
+            className="text-xs font-semibold text-amber-800"
+            title={(captureStats?.udp_error as string | null) || undefined}
+          >
+            ● UDP-релей не запущен — голос/QUIC не перехватываются
+          </span>
         ) : interceptRunning ? (
           <span className="text-xs font-semibold text-green-700">● релей активен</span>
         ) : isLive ? (
@@ -524,6 +534,12 @@ export function InterceptBlock({ p }: { p: any }) {
         <p className="mt-1 text-xs text-red-700">
           Перехват программ не работает: общий диспетчер пакетов остановлен
           {capErr ? ` (${capErr})` : ""}. Программы идут напрямую, минуя этот канал.
+        </p>
+      )}
+      {udpDown && (
+        <p className="mt-1 text-xs text-red-700">
+          UDP-релей не запущен — голос Discord / QUIC не перехватываются (TCP-перехват работает).
+          {captureStats?.udp_error ? ` Причина: ${captureStats.udp_error}` : ""}
         </p>
       )}
       {interceptRunning && captureStats && (

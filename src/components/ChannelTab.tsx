@@ -954,18 +954,38 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const stopRelay = async () => {
-    if (relayBusy) return;
-    setRelayBusy(true);
-    try {
-      const r: any = await invoke("app_routing_stop", { channel: "" });
-      setRelay(r ?? null);
-      logMsg("Перехват: все релеи остановлены.");
-    } catch (e: any) {
-      logMsg(`Перехват: не остановить релеи — ${e}`);
-    } finally {
-      setRelayBusy(false);
+  // Выключить все включённые каналы: каждый channel_enable(off) гасит свой
+  // процесс/транспорт и его перехват. Ошибки по одному каналу не прерывают
+  // остальные — в лог уходит список невыключенных.
+  const disableAllChannels = async () => {
+    if (channelBusy) return;
+    const targets = cards.filter((c) => c.enabled || c.running);
+    if (targets.length === 0) {
+      logMsg("Канал: включённых каналов нет.");
+      return;
     }
+    setChannelBusy(true);
+    logMsg(`Канал: выключаю все каналы (${targets.map((c) => c.title).join(", ")})…`);
+    const failed: string[] = [];
+    for (const c of targets) {
+      try {
+        const st: any = await invoke("channel_enable", { id: c.id, on: false });
+        if (st?.error) throw st.error;
+        setChState(st);
+      } catch (e: any) {
+        failed.push(`«${c.title}»: ${String(e)}`);
+      }
+    }
+    try {
+      const st: any = await invoke("channels_state");
+      if (!st?.error) setChState(st);
+      const live: any = await invoke("channel_status");
+      setCh(live);
+    } catch { /* штатный опрос через 3с */ }
+    logMsg(failed.length === 0
+      ? "Канал: все каналы выключены."
+      : `Канал: не все каналы выключены — ${failed.join("; ")}`);
+    setChannelBusy(false);
   };
 
   // ==== Мульти-ячейки: мастер, переименование, удаление ====
@@ -1157,6 +1177,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   };
 
   const liveCards = cards.filter((c) => c.running);
+  const enabledOrRunningCards = cards.filter((c) => c.enabled || c.running);
   const pacCard = cards.find((c) => c.id === pacInstance);
   const relayActiveCh = (relay?.channels ?? []).filter((x: any) => x.running);
 
@@ -1211,15 +1232,15 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
           )}
         </div>
 
-        {/* Перехват per-channel: чекбокс у карточки канала; здесь только кнопка остановки релеев. */}
-        {relay?.running && (
+        {/* Глобальное выключение каналов: гасит все включённые каналы и их перехват. */}
+        {enabledOrRunningCards.length > 0 && (
           <div className="mt-2 text-sm flex items-center gap-2 flex-wrap">
             <button
-              onClick={stopRelay}
-              disabled={relayBusy}
-              className="px-3 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 text-xs font-semibold"
+              onClick={disableAllChannels}
+              disabled={channelBusy}
+              className="px-3 py-1 rounded border border-gray-300 text-gray-600 hover:bg-gray-50 text-xs font-semibold disabled:opacity-50"
             >
-              Выключить все релеи
+              {channelBusy ? "Выключаю каналы…" : "Выключить все каналы"}
             </button>
           </div>
         )}

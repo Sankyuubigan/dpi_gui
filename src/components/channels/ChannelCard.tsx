@@ -510,6 +510,12 @@ export default function ChannelCard({ p }: { p: any }) {
                 </>
                 );
               })()}
+              {voice.udp_relay && voice.udp_relay.udp_running === false && (
+                <p className="text-red-700">
+                  UDP-релей перехвата не запущен — голос/QUIC не перехватываются
+                  {voice.udp_relay.cause ? `: ${String(voice.udp_relay.cause)}` : ""}
+                </p>
+              )}
               {voice.note && <p className="text-amber-700">{String(voice.note)}</p>}
             </div>
           )}
