@@ -576,10 +576,33 @@ pub fn validate_subscription_url(raw: &str) -> Result<url::Url, String> {
     Ok(u)
 }
 
-/// Текст ошибки скачивания подписки: URL из ошибки reqwest вырезается
-/// (`without_url`) — иначе токен подписки утекает в лог/отчёт (инцидент 22.12.26).
-fn fetch_error_text(masked: &str, e: reqwest::Error) -> String {
-    format!("не скачать подписку {}: {}", masked, e.without_url())
+/// Текст ошибки скачивания подписки: полная цепочка source (reqwest Display
+/// показывает только «error sending request»), а сырой URL вырезается
+/// (`replace(raw_url, masked)`) — иначе токен подписки утекает в лог/отчёт
+/// (инцидент 22.12.26).
+fn fetch_error_text(raw_url: &str, masked: &str, e: reqwest::Error) -> String {
+    let base = e.without_url();
+    let mut parts: Vec<String> = vec![base.to_string()];
+    let mut src = std::error::Error::source(&base);
+    while let Some(s) = src {
+        let t = s.to_string();
+        if !t.is_empty() && !parts.iter().any(|p| p == &t) {
+            parts.push(t);
+        }
+        src = s.source();
+    }
+    let mut detail = parts.join(": ");
+    if !raw_url.is_empty() {
+        detail = detail.replace(raw_url, masked);
+    }
+    // Подстраховка: query-часть токена не должна утечь даже в составе
+    // сообщения, если кто-то из слоёв вставил URL в ином виде.
+    if let Some(q) = raw_url.split_once('?').map(|(_, q)| q) {
+        if q.len() >= 6 {
+            detail = detail.replace(q, "…");
+        }
+    }
+    format!("не скачать подписку {}: {}", masked, detail)
 }
 
 /// Транспорт скачивания подписки (22-ответ, B2): сначала напрямую, затем —
@@ -749,7 +772,7 @@ fn fetch_subscription_once(
     let resp = client
         .get(u.clone())
         .send()
-        .map_err(|e| FetchFailure::Transport(fetch_error_text(&masked, e)))?;
+        .map_err(|e| FetchFailure::Transport(fetch_error_text(raw_url, &masked, e)))?;
     let status = resp.status();
     if !status.is_success() {
         let text = format!("подписка {} ответила HTTP {}", masked, status.as_u16());
@@ -807,8 +830,19 @@ fn fetch_subscription(raw_url: &str, exclude_profile_file: Option<&str>) -> Resu
     let u = validate_subscription_url(raw_url)?;
     let masked = mask_subscription_url(raw_url);
     let candidates = subscription_proxy_candidates(&u, exclude_profile_file);
-    let mut last = String::from("нет доступных транспортов");
-    for transport in &candidates {
+    if candidates.len() > 1 {
+        log::info!(
+            "Подписка {}: порядок транспортов: {}",
+            masked,
+            candidates
+                .iter()
+                .map(|t| t.label())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        );
+    }
+    let mut last: Option<String> = None;
+    for (idx, transport) in candidates.iter().enumerate() {
         match fetch_subscription_once(raw_url, &u, transport) {
             Ok(body) => {
                 if *transport != FetchTransport::Direct {
@@ -818,17 +852,41 @@ fn fetch_subscription(raw_url: &str, exclude_profile_file: Option<&str>) -> Resu
             }
             Err(FetchFailure::Fatal(e)) => return Err(e),
             Err(FetchFailure::Transport(e)) => {
-                log::info!(
-                    "Подписка {}: {} не удалось ({}), пробую следующий транспорт",
-                    masked,
-                    transport.label(),
-                    e
-                );
-                last = e;
+                let has_next = idx + 1 < candidates.len();
+                if has_next {
+                    log::info!(
+                        "Подписка {}: {} не удалось ({}) — пробую следующий транспорт",
+                        masked,
+                        transport.label(),
+                        e
+                    );
+                } else {
+                    log::info!(
+                        "Подписка {}: {} не удалось ({}); других транспортов нет",
+                        masked,
+                        transport.label(),
+                        e
+                    );
+                }
+                last = Some(e);
             }
         }
     }
-    Err(format!("не скачать подписку {}: {}", masked, last))
+    match last {
+        Some(e) => {
+            // Единственный транспорт Direct (живых каналов нет) — честная
+            // подсказка, что делать: подписка обычно блокируется без обхода.
+            if candidates.len() == 1 && candidates[0] == FetchTransport::Direct {
+                Err(format!(
+                    "{} (напрямую недоступно — включи канал и повтори, тогда подписка скачается через него)",
+                    e
+                ))
+            } else {
+                Err(e)
+            }
+        }
+        None => Err(format!("не скачать подписку {}: нет доступных транспортов", masked)),
+    }
 }
 
 /// Валидация профиля реальным ядром `mihomo -t -f <tmp>` до записи в реестр.
@@ -2170,6 +2228,17 @@ pub(crate) fn patch_paid_yaml_tree(text: &str) -> Result<String, String> {
     serde_yaml::to_string(&root).map_err(|e| format!("профиль не сериализуется обратно: {}", e))
 }
 
+/// Записать сгенерированный paid.yaml, создав каталог инстанса при
+/// необходимости (ячейку могли только что создать — instances/<id> ещё нет).
+fn write_paid_config_file(out_path: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = out_path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    }
+    std::fs::write(out_path, text)
+        .map_err(|e| format!("не записать {}: {}", out_path.display(), e))
+}
+
 /// Патч yaml-канала юзера: структурная переработка patch_paid_yaml_tree
 /// (юнит-тесты patcher_tests). Источник — id канала из реестра (имя файла
 /// без пути): патч-защита от path traversal (mode со «/», «\», «..» не дойдёт
@@ -2202,8 +2271,10 @@ fn generate_paid_config_for(instance_id: &str, src_file: &str) -> Result<PathBuf
     // парсер, инцидент 19.11.26 показал цену наивной обработки yaml.
     let patched = patch_paid_yaml_tree(&text)?;
 
-    std::fs::write(&out_path, patched)
-        .map_err(|e| format!("не записать {}: {}", out_path.display(), e))?;
+    // Каталог инстанса мог ещё не существовать: ячейку только что создали,
+    // а start_mihomo (который его создаёт) вызовется позже — без create_dir_all
+    // запись падала с os error 3 (лог юзера 22.12.26).
+    write_paid_config_file(&out_path, &patched)?;
     Ok(out_path)
 }
 
@@ -3277,6 +3348,26 @@ mod multi_cell_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Запись paid.yaml создаёт каталог инстанса, даже если его ещё нет
+    /// (баг юзера 22.12.26: os error 3 на свежей ячейке).
+    #[test]
+    fn write_paid_config_file_creates_missing_instance_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "dpi_gui_paid_write_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let out = root.join("instances").join("paid").join("paid.yaml");
+        assert!(!root.exists());
+        super::write_paid_config_file(&out, "mixed-port: 7897\n").expect("запись с созданием каталога");
+        assert!(out.exists(), "файл должен быть создан");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mixed-port: 7897\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Патч платного профиля: path traversal/неизвестный профиль — ошибка
     /// до любых записей в instance-каталог.
     #[test]
@@ -3445,9 +3536,152 @@ mod subscription_fetch_tests {
             .get(url)
             .send()
             .expect_err("порт 1 обязан отказать");
-        let text = fetch_error_text("http://127.0.0.1:1/…", err);
+        let text = fetch_error_text(url, "http://127.0.0.1:1/…", err);
         assert!(!text.contains("secret-token"), "утечка пути: {}", text);
         assert!(!text.contains("key01"), "утечка ключа: {}", text);
+        // Цепочка причины обязана попасть в текст (reqwest Display даёт
+        // только «error sending request» — без причины баг не отладить).
+        assert!(text.len() > "не скачать подписку http://127.0.0.1:1/…: error sending request".len(),
+            "нет причины ошибки: {}", text);
+    }
+
+    /// Поднять mihomo с готовым yaml на свободных тестовых портах (temp -d),
+    /// убедиться, что порт открылся, и погасить. Ничего в AppData/каналах не трогает.
+    fn boot_mihomo_smoke(yaml: &str, label: &str) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let free_port = || -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .ok()
+                .and_then(|l| l.local_addr().ok())
+                .map(|a| a.port())
+                .unwrap_or(0)
+        };
+        let mut port = free_port();
+        let mut api = free_port();
+        while api == port || api == 0 {
+            api = free_port();
+        }
+        let exe = crate::process::runtime_file(super::MIHOMO_EXE)?;
+        let dir = std::env::temp_dir().join(format!(
+            "proxyhydra_sub_boot_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {}", e))?;
+        let cfg = super::patch_instance_ports(&super::patch_paid_yaml_tree(yaml)?, port, api);
+        let path = dir.join("instance.yaml");
+        std::fs::write(&path, cfg).map_err(|e| format!("запись конфига: {}", e))?;
+        let mut child = Command::new(&exe)
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&path)
+            .current_dir(&dir)
+            .creation_flags(0x08000000)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("не запустить mihomo: {}", e))?;
+        let mut up = false;
+        for _ in 0..24 {
+            if super::port_alive(port) {
+                up = true;
+                break;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let result = if up {
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(())
+        } else {
+            let _ = child.kill();
+            let out = child.wait_with_output().ok();
+            let detail = out
+                .map(|o| {
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
+                .unwrap_or_default();
+            Err(format!("mihomo не поднял порт {}: {}", port, detail.trim()))
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    /// Ручной live-smoke импорта ссылок: `PROXYHYDRA_SUB_SMOKE_FILE` — файл со
+    /// ссылками (по одной на строку). Секреты в репо не попадают; печатается
+    /// только маскированный URL и итог. Запуск:
+    /// `cargo test manual_live_subscription_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn manual_live_subscription_smoke() {
+        let path = std::env::var("PROXYHYDRA_SUB_SMOKE_FILE")
+            .expect("задай PROXYHYDRA_SUB_SMOKE_FILE");
+        let text = std::fs::read_to_string(&path).expect("файл ссылок");
+        let mut failed = 0usize;
+        for (i, raw) in text.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+            let n = i + 1;
+            let norm = crate::happ_crypt::normalize_subscription_input(raw);
+            match norm {
+                Err(e) => {
+                    failed += 1;
+                    println!("#{} normalize ERR: {}", n, e);
+                }
+                Ok(u) => {
+                    if let Some(scheme) = looks_like_uri_input(&u) {
+                        let r = (|| -> Result<String, String> {
+                            let decoded = crate::subscription::decode_body(&u)?;
+                            let build = crate::subscription::build_profile(&decoded)?;
+                            super::mihomo_validate_profile(&build.yaml)?;
+                            super::patch_paid_yaml_tree(&build.yaml)?;
+                            if std::env::var("PROXYHYDRA_SUB_SMOKE_BOOT").as_deref() == Ok("1") {
+                                boot_mihomo_smoke(&build.yaml, "uri")?;
+                            }
+                            Ok(format!(
+                                "URI scheme={} nodes={} warnings={}",
+                                scheme,
+                                build.nodes,
+                                build.warnings.len()
+                            ))
+                        })();
+                        match &r {
+                            Ok(s) => println!("#{} OK {}", n, s),
+                            Err(e) => {
+                                failed += 1;
+                                println!("#{} ERR {}", n, e);
+                            }
+                        }
+                    } else {
+                        let masked = super::mask_subscription_url(&u);
+                        let r = (|| -> Result<String, String> {
+                            let (build, m) = super::build_subscription_profile(&u, None)?;
+                            super::patch_paid_yaml_tree(&build.yaml)?;
+                            if std::env::var("PROXYHYDRA_SUB_SMOKE_BOOT").as_deref() == Ok("1") {
+                                boot_mihomo_smoke(&build.yaml, "sub")?;
+                            }
+                            Ok(format!("{} nodes={} warnings={}", m, build.nodes, build.warnings.len()))
+                        })();
+                        match &r {
+                            Ok(s) => println!("#{} OK {}", n, s),
+                            Err(e) => {
+                                failed += 1;
+                                println!("#{} ERR ({}): {}", n, masked, e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(failed, 0, "не все ссылки импортировались");
     }
 
     fn live(id: &str, kind: &str, paid: &str, port: u16) -> (String, String, String, u16) {

@@ -110,6 +110,10 @@ fn main() {
                 "profile_voice_quick",
                 "profile_voice_soak",
                 "channel_voice_probe",
+                // Единый реестр долгих заданий (спец 22.12.26, Этап 3).
+                "job_start",
+                "job_cancel",
+                "job_get_state",
                 "channel_add",
                 "channel_rename",
                 "channel_delete",

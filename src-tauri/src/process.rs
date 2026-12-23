@@ -141,60 +141,93 @@ pub enum WinwsScope {
     BoundedDirectPorts,
 }
 
-static WINWS_SCOPE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(WinwsScope::Off as u8);
-static WINWS_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// FILETIME создания текущего владельца (09): усыновлённый чужой прошлой
-/// GUI winws гасится только по совпадению (pid, creation_time) — защита от
-/// переиспользования PID. 0 = не установлен (Spawned эпохи до 09 / тесты).
-static WINWS_CHILD_CT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Движок текущего владельца (0 = zapret1, 1 = zapret2) и имя профиля.
-/// Нужны dpi_channel: переиспользовать живой scoped-процесс можно только при
-/// совпадении (engine, profile) целиком.
-static WINWS_ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static WINWS_PROFILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Роль владельца winws-слота приложения (ответ спеца 22.12.26, Этап 2).
+/// Классификация — по реальному cmdline-фильтру пулов портов (ССОТ —
+/// dpi_direct), никаких посторонних CLI-флагов winws не добавляется.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinwsRole {
+    /// Scoped winws DPI-канала (пул 38100..=38355).
+    DpiChannel,
+    /// Параллельный тест-стенд голосовых проб (пул 38400..=38415). НИКОГДА
+    /// не занимает primary-слот (инвариант WinwsOwnershipState).
+    TestStand,
+    /// Winws диагностики (Hostlist-спавн из диагностики).
+    Diagnostics,
+    /// Legacy-обход списка / всего трафика (Hostlist/AllTraffic).
+    LegacyHostlist,
+    /// Временный winws (TempWinws в warp_ops).
+    TempProbe,
+}
 
-/// Текущий владелец winws как (pid, creation_time); pid=0 — владельца нет.
+/// Одна запись владения winws-процессом.
+#[derive(Debug, Clone)]
+pub struct OwnedWinws {
+    pub role: WinwsRole,
+    pub pid: u32,
+    /// FILETIME создания процесса (09): гасим только по совпадению
+    /// (pid, creation_time) — защита от переиспользования PID. 0 = не установлен.
+    pub ct: u64,
+    pub engine: WinwsEngine,
+    pub profile: String,
+    pub scope: WinwsScope,
+}
+
+/// ЕДИНЫЙ владелец winws-слотов приложения (SSOT). Инварианты (спец, Этап 2):
+/// - `primary` никогда не содержит TestStand;
+/// - `test_stand` никогда не содержит DpiChannel;
+/// - усыновление/спавн идут только под этим локом, поэтому свой тест-стенд
+///   физически невозможно принять за транспорт DPI-канала (баг 22.12.26).
+#[derive(Default)]
+struct WinwsOwnershipState {
+    primary: Option<OwnedWinws>,
+    test_stand: Option<OwnedWinws>,
+}
+
+static WINWS_OWNERSHIP: std::sync::Mutex<WinwsOwnershipState> =
+    std::sync::Mutex::new(WinwsOwnershipState {
+        primary: None,
+        test_stand: None,
+    });
+
+/// Лок без отравления: состояние обязано читаться даже после паники в мьютексе.
+fn ownership_lock() -> std::sync::MutexGuard<'static, WinwsOwnershipState> {
+    WINWS_OWNERSHIP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Текущий владелец primary-слота как (pid, creation_time); pid=0 — владельца нет.
 pub fn owned_winws() -> (u32, u64) {
-    (
-        WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst),
-        WINWS_CHILD_CT.load(std::sync::atomic::Ordering::SeqCst),
-    )
+    ownership_lock()
+        .primary
+        .as_ref()
+        .map(|o| (o.pid, o.ct))
+        .unwrap_or((0, 0))
 }
 
 pub fn owned_winws_engine() -> WinwsEngine {
-    match WINWS_ENGINE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => WinwsEngine::Zapret2,
-        _ => WinwsEngine::Zapret1,
-    }
+    ownership_lock()
+        .primary
+        .as_ref()
+        .map(|o| o.engine)
+        .unwrap_or(WinwsEngine::Zapret1)
 }
 
 pub fn owned_winws_profile() -> String {
-    WINWS_PROFILE.lock().map(|p| p.clone()).unwrap_or_default()
+    ownership_lock()
+        .primary
+        .as_ref()
+        .map(|o| o.profile.clone())
+        .unwrap_or_default()
 }
 
-fn set_owned_winws_meta(engine: WinwsEngine, profile: &str) {
-    WINWS_ENGINE.store(
-        if engine == WinwsEngine::Zapret2 { 1 } else { 0 },
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    if let Ok(mut slot) = WINWS_PROFILE.lock() {
-        *slot = profile.to_string();
-    }
+fn set_primary(entry: OwnedWinws) {
+    ownership_lock().primary = Some(entry);
 }
 
-fn set_owned_winws(pid: u32, ct: u64) {
-    WINWS_CHILD_CT.store(ct, std::sync::atomic::Ordering::SeqCst);
-    WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn clear_owned_winws() {
-    WINWS_CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-    WINWS_CHILD_CT.store(0, std::sync::atomic::Ordering::SeqCst);
-    WINWS_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut slot) = WINWS_PROFILE.lock() {
-        slot.clear();
-    }
+fn clear_primary() {
+    ownership_lock().primary = None;
 }
 
 /// Serde-имя scope для live_state.json (совпадает с rename_all у enum выше:
@@ -220,25 +253,40 @@ pub fn winws_scope_from_name(name: &str) -> Option<WinwsScope> {
 }
 
 pub fn winws_scope() -> WinwsScope {
-    match WINWS_SCOPE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => WinwsScope::Hostlist,
-        2 => WinwsScope::AllTraffic,
-        3 => WinwsScope::BoundedDirectPorts,
-        _ => WinwsScope::Off,
-    }
+    ownership_lock()
+        .primary
+        .as_ref()
+        .map(|o| o.scope)
+        .unwrap_or(WinwsScope::Off)
 }
 
 /// Тестовые хуки состояния владельца (этап 3.2): юнит-тест предгейта D1
-/// выставляет scope/pid и обязан вернуть их назад — иначе соседние тесты
-/// увидят «чужой» scoped winws.
-#[cfg(test)]
-pub fn set_winws_scope_for_test(scope: WinwsScope) {
-    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
-}
-
+/// выставляет живого scoped-владельца и обязан вернуть прежний primary —
+/// иначе соседние тесты увидят «чужой» scoped winws.
 #[cfg(test)]
 pub fn winws_child_pid_for_test() -> u32 {
-    WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst)
+    owned_winws().0
+}
+
+/// Тест-хук (спец 22.12.26): «живой» scoped-владелец с явным pid/ct. Блокер
+/// honest-liveness — одного флага scope мало, preflight-тесты обязаны ставить
+/// настоящего живого владельца (например, pid самого тест-процесса).
+/// Возвращает прежний primary для восстановления через restore ниже.
+pub fn set_live_scoped_owner_for_test(pid: u32, ct: u64) -> Option<OwnedWinws> {
+    ownership_lock().primary.replace(OwnedWinws {
+        role: WinwsRole::DpiChannel,
+        pid,
+        ct,
+        engine: WinwsEngine::Zapret1,
+        profile: String::new(),
+        scope: WinwsScope::BoundedDirectPorts,
+    })
+}
+
+/// Тест-хук: вернуть сохранённый primary после set_live_scoped_owner_for_test
+/// (None = слот был пуст — обязана остаться пустым).
+pub fn restore_winws_owner_for_test(previous: Option<OwnedWinws>) {
+    ownership_lock().primary = previous;
 }
 
 /// Почему глобальный winws сейчас не может принадлежать тесту профилей /
@@ -246,6 +294,10 @@ pub fn winws_child_pid_for_test() -> u32 {
 /// отказ по префиксу, а не по формулировке.
 pub const DPI_CHANNEL_ACTIVE: &str = "DPI_CHANNEL_ACTIVE";
 pub const APP_CAPTURE_ACTIVE: &str = "APP_CAPTURE_ACTIVE";
+/// Слот winws занят другой ролью приложения (тест-стенд и т.п.).
+pub const WINWS_BUSY: &str = "WINWS_BUSY";
+/// Жив посторонний/неопознанный winws — приложение не будет его останавливать.
+pub const FOREIGN_WINWS: &str = "FOREIGN_WINWS";
 
 /// Единый ССОТ-предикат «глобальный winws занят»: тест/диагностика обязаны
 /// отказаться ДО запуска, иначе `spawn_winws` ронял бы каждый профиль, а
@@ -259,9 +311,23 @@ pub enum GlobalWinwsBlocker {
 }
 
 pub fn global_winws_blocker() -> Option<GlobalWinwsBlocker> {
-    if winws_scope() == WinwsScope::BoundedDirectPorts
-        || crate::dpi_channel::owns_transport()
-        || crate::channels::enabled(crate::channels::DPI)
+    // Scoped winws реально ЖИВ и принадлежит DPI-каналу. Проверка «scope
+    // выставлен» без живости лгала блоком после сбойной остановки.
+    if winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws_is_running() {
+        return Some(GlobalWinwsBlocker::DpiChannelActive);
+    }
+    // Канал реально владеет транспортом (фаза Running + живой server/winws).
+    // Фазы Error/StopFailed владением НЕ считаются (спец 22.12.26): сломанный
+    // старт оставлял вечный DPI_CHANNEL_ACTIVE — тесты/диагностика не могли
+    // запуститься, пока юзер не «выключит» канал, который и так мёртв.
+    if crate::dpi_channel::owns_transport() {
+        return Some(GlobalWinwsBlocker::DpiChannelActive);
+    }
+    // Включённый в реестре канал блокирует только если у него реально
+    // остались ресурсы (Starting/Stopping/StopFailed, server, pending-cleanup):
+    // «enabled=true после провалившегося старта» само по себе — не блок.
+    if crate::channels::enabled(crate::channels::DPI)
+        && crate::dpi_channel::has_pending_resources()
     {
         return Some(GlobalWinwsBlocker::DpiChannelActive);
     }
@@ -558,6 +624,7 @@ fn spawn_winws(
     scope: WinwsScope,
     engine: WinwsEngine,
     profile_name: &str,
+    role: WinwsRole,
 ) -> Result<String, String> {
     let _guard = WINWS_LIFECYCLE.lock()
         .map_err(|_| "состояние процессов winws повреждено".to_string())?;
@@ -566,37 +633,40 @@ fn spawn_winws(
         // Пул нужен до остановки прежнего владельца: ошибка после spawn
         // оставила бы неучтённый процесс и открытый WinDivert.
         crate::dpi_direct::ensure_source_port_pool()?;
-        // Самоисцеление (баг 22.12.26): если прошлый init_app оборвался ДО
-        // усыновления, живой runtime-winws остался неучтённым и выглядел
-        // «другим». Пробуем усыновить свой runtime-процесс на месте — чужой
-        // winws из другой папки adoption не возьмёт (сверка точного пути).
-        if owned_winws().0 == 0 && is_winws_running() {
-            let _ = adopt_live_winws(app);
+        // Переиспользуем живой scoped winws ТОЛЬКО при совпадении движка и
+        // профиля (иначе смена профиля на живом DPI-канале молча оставляла бы
+        // старый процесс). Self-heal-усыновление убрано (спец 22.12.26): оно
+        // брало в primary ЛЮБОЙ runtime-winws, включая тест-стенд.
+        if winws_scope() == WinwsScope::BoundedDirectPorts
+            && owned_winws_is_running()
+            && owned_winws_engine() == engine
+            && owned_winws_profile() == profile_name
+        {
+            let (owner_pid, _) = owned_winws();
+            log::info!(
+                "[winws] scoped spawn: жив {} PID {} (профиль «{}») — переиспользую, не пересоздаю",
+                engine.exe_name(), owner_pid, profile_name
+            );
+            return Ok(format!("Переиспользован существующий scoped winws. PID: {}", owner_pid));
         }
+        // Наш прежний scoped-процесс с ДРУГИМ профилем/движком — гасим и
+        // спавним новый (смену профиля юзер просил явно). Чужие не трогаем.
         if winws_scope() == WinwsScope::BoundedDirectPorts {
             stop_winws_for_apps_locked()?;
         }
-        if is_winws_running() {
-            // Своё усыновлённое — НЕ чужое (09): живой runtime-winws,
-            // уже записанный владельцем, усыновлён при init_app — переиспользуем
-            // ТОЛЬКО при совпадении движка и профиля (иначе смена профиля на
-            // живом DPI-канале молча оставляла бы старый процесс).
-            let (owner_pid, _) = owned_winws();
-            if owner_pid != 0
-                && owned_winws_is_running()
-                && winws_scope() == WinwsScope::BoundedDirectPorts
-                && owned_winws_engine() == engine
-                && owned_winws_profile() == profile_name
-            {
-                log::info!(
-                    "[winws] scoped spawn: жив усыновлённый {} PID {} (профиль «{}») — переиспользую, не пересоздаю",
-                    engine.exe_name(), owner_pid, profile_name
-                );
-                return Ok(format!("Переиспользован существующий scoped winws. PID: {}", owner_pid));
-            }
+        let stand_alive = test_stand_running();
+        if stand_alive && !parallel_stand_confirmed() {
             return Err(format!(
-                "обнаружен другой {}; DPI не будет его останавливать",
-                engine.exe_name()
+                "{}: идёт голосовой тест (тест-стенд PID {}) — дождитесь его окончания",
+                WINWS_BUSY, test_stand_owned().0
+            ));
+        }
+        // Живой winws, не являющийся нашим primary/стендом, — посторонний:
+        // останавливать его нельзя (баг 17.12: user-mode обходы юзера).
+        if is_winws_running() && !stand_alive {
+            return Err(format!(
+                "{}: обнаружен другой {}; DPI не будет его останавливать",
+                FOREIGN_WINWS, engine.exe_name()
             ));
         }
     } else {
@@ -604,6 +674,14 @@ fn spawn_winws(
         // пересечь DPI enable и снести его scoped процесс глобальным kill.
         if winws_scope() == WinwsScope::BoundedDirectPorts {
             return Err("DPI владеет scoped winws; сначала отключите его канал".into());
+        }
+        // Тест-стенд — тоже winws: глобальный taskkill legacy-останова убил бы
+        // его молча, оставив «залипший» тест-пул и ложный FAIL всех проб.
+        if test_stand_running() {
+            return Err(format!(
+                "{}: идёт голосовой тест (тест-стенд PID {}) — остановите его перед запуском обхода",
+                WINWS_BUSY, test_stand_owned().0
+            ));
         }
         stop_winws_locked()?;
     }
@@ -641,11 +719,16 @@ fn spawn_winws(
         ));
     }
 
-    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
     let pid = child.id();
     let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
-    set_owned_winws(pid, ct);
-    set_owned_winws_meta(engine, profile_name);
+    set_primary(OwnedWinws {
+        role,
+        pid,
+        ct,
+        engine,
+        profile: profile_name.to_string(),
+        scope,
+    });
     // Реестр усыновления (09 Блок 1.3): следующая GUI найдёт этот winws по
     // точному runtime-пути и (pid, creation_time), даже если мы умрём по
     // внешнему kill. Профиль и движок пишутся в live_state — по ним
@@ -734,7 +817,7 @@ fn start_winws_inner(app: AppHandle, profile_name: &str, game_filter: bool, quie
 
     let args_template = profile["args"].as_str().unwrap_or("");
     let final_args = resolve_args(&app, args_template, game_filter, quiet, engine)?;
-    spawn_winws(&app, final_args, quiet, WinwsScope::Hostlist, engine, profile_name)
+    spawn_winws(&app, final_args, quiet, WinwsScope::Hostlist, engine, profile_name, WinwsRole::LegacyHostlist)
 }
 
 /// DPI-канал «всё подряд без доменов»: выбранный профиль применяется ко всему
@@ -753,7 +836,7 @@ pub fn start_winws_all_traffic(app: &AppHandle, profile_name: &str) -> Result<St
     let (final_args, _) = resolve_args_core_mode_for_engine(
         args_template, true, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AllTraffic,
     )?;
-    spawn_winws(app, final_args, false, WinwsScope::AllTraffic, engine, profile_name)
+    spawn_winws(app, final_args, false, WinwsScope::AllTraffic, engine, profile_name, WinwsRole::LegacyHostlist)
 }
 
 /// Per-app DPI: обычные портовые и hostlist-фильтры профиля не участвуют.
@@ -780,7 +863,7 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
     let (final_args, _) = resolve_args_core_mode_for_engine(
         profile["args"].as_str().unwrap_or(""), game_filter, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AppPorts,
     )?;
-    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name)
+    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name, WinwsRole::DpiChannel)
 }
 
 /// Тихий запуск произвольного шаблона аргументов (используется диагностикой;
@@ -798,7 +881,7 @@ pub fn start_winws_custom_quiet_for_engine(
     engine: WinwsEngine,
 ) -> Result<String, String> {
     let final_args = resolve_args(&app, raw_args_template, game_filter, true, engine)?;
-    spawn_winws(&app, final_args, true, WinwsScope::Hostlist, engine, "")
+    spawn_winws(&app, final_args, true, WinwsScope::Hostlist, engine, "", WinwsRole::Diagnostics)
 }
 
 // ================= Параллельный тест-стенд голосовых проб (Этап 3) =================
@@ -814,43 +897,74 @@ pub fn start_winws_custom_quiet_for_engine(
 // юзер явно включает `test_stand_parallel: true` в config.json только после
 // успешного smoke.
 
-static TEST_STAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static TEST_STAND_CT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TEST_STAND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn parallel_stand_confirmed() -> bool {
+pub(crate) fn parallel_stand_confirmed() -> bool {
     crate::config::read_config()
         .ok()
         .and_then(|c| c.get("test_stand_parallel").and_then(|v| v.as_bool()))
         .unwrap_or(false)
 }
 
+/// Записать владельца тест-стенда в единый реестр владения.
+fn set_test_stand(entry: OwnedWinws) {
+    ownership_lock().test_stand = Some(entry);
+}
+
+/// Забрать запись тест-стенда из реестра (stop-путь).
+fn take_test_stand() -> Option<OwnedWinws> {
+    ownership_lock().test_stand.take()
+}
+
+/// Копия записи тест-стенда без изъятия.
+fn peek_test_stand() -> Option<OwnedWinws> {
+    ownership_lock().test_stand.clone()
+}
+
 /// Жив ли наш тест-стенд (по (pid, creation_time), без опоры на имя exe).
 pub fn test_stand_running() -> bool {
-    let pid = TEST_STAND_PID.load(std::sync::atomic::Ordering::SeqCst);
-    let ct = TEST_STAND_CT.load(std::sync::atomic::Ordering::SeqCst);
-    pid != 0 && crate::proc_own::proc_alive(pid, ct)
+    match peek_test_stand() {
+        Some(entry) => entry.pid != 0 && crate::proc_own::proc_alive(entry.pid, entry.ct),
+        None => false,
+    }
 }
 
 /// Владелец стенда как (pid, creation_time).
 pub fn test_stand_owned() -> (u32, u64) {
-    (
-        TEST_STAND_PID.load(std::sync::atomic::Ordering::SeqCst),
-        TEST_STAND_CT.load(std::sync::atomic::Ordering::SeqCst),
-    )
+    peek_test_stand().map(|e| (e.pid, e.ct)).unwrap_or((0, 0))
 }
 
 /// Погасить ТОЛЬКО тест-стенд и вернуть тест-пул. Живой канал не трогается.
+///
+/// Пул возвращается ТОЛЬКО после подтверждённой смерти процесса (спец
+/// 22.12.26): прежний слепой sleep(150мс) + безусловный release давал
+/// «залипший» WinDivert-хендл 38400 и ложный ADDR_IN_USE следующему стенду.
 pub fn stop_test_stand() -> Result<String, String> {
     let _guard = TEST_STAND_LOCK
         .lock()
         .map_err(|_| "состояние тест-стенда повреждено".to_string())?;
-    let pid = TEST_STAND_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
-    let ct = TEST_STAND_CT.swap(0, std::sync::atomic::Ordering::SeqCst);
-    if pid != 0 {
-        crate::proc_own::terminate_by_pid(pid, ct);
-        // Дать процессу уйти и отпустить WinDivert-хендл тест-пула.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+    let Some(entry) = take_test_stand() else {
+        // Стенда нет — пул мог «залипнуть» от прошлой сессии: вернуть честно.
+        crate::dpi_direct::release_test_pool();
+        return Ok("тест-стенд не был запущен".to_string());
+    };
+    let pid = entry.pid;
+    crate::proc_own::terminate_by_pid(pid, entry.ct);
+    // Ограниченное ожидание смерти (50мс × до 3с) вместо слепого сна.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while crate::proc_own::proc_alive(pid, entry.ct)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if crate::proc_own::proc_alive(pid, entry.ct) {
+        // Не дождались: запись владельца СОХРАНЯЕМ, пул НЕ возвращаем —
+        // следующий stop_test_stand попробует снова.
+        set_test_stand(entry);
+        return Err(format!(
+            "тест-стенд PID {} не завершился за 3с — тест-пул не освобождён, повторите остановку",
+            pid
+        ));
     }
     crate::dpi_direct::release_test_pool();
     Ok(format!("тест-стенд остановлен (PID {})", pid))
@@ -892,19 +1006,23 @@ fn start_test_stand_inner(
         .lock()
         .map_err(|_| "состояние тест-стенда повреждено".to_string())?;
     if test_stand_running() {
-        return Err("тест-стенд уже запущен".to_string());
+        return Err(format!(
+            "{}: тест-стенд уже запущен (PID {})",
+            WINWS_BUSY,
+            test_stand_owned().0
+        ));
     }
     // Прежний стенд умер сам — вернуть пул, чтобы не «залип» на 38400.
     crate::dpi_direct::release_test_pool();
 
-    if let Some(app) = app {
+    if app.is_some() {
         // GUI-путь: прежние in-process гейты, поведение не меняется.
         if winws_scope() == WinwsScope::Hostlist && owned_winws_is_running() {
-            return Err(
-                "уже работает другой winws приложения (обход списка/диагностика) — \
-                дождитесь его остановки перед тест-стендом"
-                    .to_string(),
-            );
+            return Err(format!(
+                "{}: уже работает другой winws приложения (обход списка/диагностика) — \
+                дождитесь его остановки перед тест-стендом",
+                WINWS_BUSY
+            ));
         }
         if crate::app_capture::active_states()
             .iter()
@@ -917,12 +1035,12 @@ fn start_test_stand_inner(
         }
         let dpi_live = winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws_is_running();
         if dpi_live && !allow_parallel {
-            return Err(
-                "параллельный тест-стенд рядом с живым DPI-каналом не подтверждён живым smoke-тестом \
+            return Err(format!(
+                "{}: параллельный тест-стенд рядом с живым DPI-каналом не подтверждён живым smoke-тестом \
 (02-ответ, §3.1). Пока безопасный путь один: выключите DPI-канал или, после успешной проверки, \
-включите test_stand_parallel: true в config.json"
-                    .to_string(),
-            );
+включите test_stand_parallel: true в config.json",
+                DPI_CHANNEL_ACTIVE
+            ));
         }
     } else if is_winws_running() && !allow_parallel {
         // Headless: живой winws виден только системно — безопасный отказ.
@@ -976,27 +1094,69 @@ fn spawn_test_stand_process(
     profile_name: &str,
 ) -> Result<String, String> {
     let winws_path = engine.ensure_runtime()?;
-    let mut child = std::process::Command::new(&winws_path)
-        .args(final_args)
-        .current_dir(engine.runtime_dir())
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска тест-стенда: {}", e))?;
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!(
-            "тест-стенд {} из {} мгновенно упал (код {:?})",
-            engine.exe_name(),
-            winws_path.display(),
-            status.code()
-        ));
-    }
+    // Stdio::null: прошлые piped-хендлы НИКТО не читал — переполненный пайп
+    // подвешивал стенд на выводе, а нечитаемый Child держал зомби-хендл
+    // (спец 22.12.26). 0xC0000142 (STATUS_DLL_INIT_FAILED) — транзиент:
+    // одна повторная попытка после 500мс.
+    const STATUS_DLL_INIT_FAILED: i32 = -1073741502;
+    let mut attempt = 0u8;
+    let mut child = loop {
+        let child = std::process::Command::new(&winws_path)
+            .args(final_args)
+            .current_dir(engine.runtime_dir())
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска тест-стенда: {}", e))?;
+        let mut child = child;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code();
+                drop(child);
+                if code == Some(STATUS_DLL_INIT_FAILED) && attempt == 0 {
+                    attempt += 1;
+                    let notice = format!(
+                        "[winws] тест-стенд {} упал 0x{:08X} (STATUS_DLL_INIT_FAILED) — повторная попытка 1/1",
+                        engine.exe_name(),
+                        STATUS_DLL_INIT_FAILED as u32
+                    );
+                    log::warn!("{}", notice);
+                    if let Some(app) = app {
+                        let _ = app.emit("log", notice);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                return Err(format!(
+                    "тест-стенд {} из {} мгновенно упал (код 0x{:08X})",
+                    engine.exe_name(),
+                    winws_path.display(),
+                    code.unwrap_or(0) as u32
+                ));
+            }
+            Ok(None) => break child,
+            Err(e) => return Err(format!("тест-стенд {}: статус процесса недоступен: {}", engine.exe_name(), e)),
+        }
+    };
     let pid = child.id();
     let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
-    TEST_STAND_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
-    TEST_STAND_CT.store(ct, std::sync::atomic::Ordering::SeqCst);
+    // Reap: забираем статус вышедшего стенда отдельным потоком, не оставляя
+    // зомби и не удерживая Child в статике.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    set_test_stand(OwnedWinws {
+        role: WinwsRole::TestStand,
+        pid,
+        ct,
+        engine,
+        profile: profile_name.to_string(),
+        // Поле scope описывает фильтр процесса: стенд ограничен тест-пулом
+        // 38400..=38415, роль TestStand не даёт ему занять primary-слот.
+        scope: WinwsScope::BoundedDirectPorts,
+    });
     log::info!(
         "[winws] тест-стенд engine={} exe={} profile=\"{}\" pid={} args={}",
         engine.as_str(),
@@ -1038,8 +1198,14 @@ pub fn stop_winws_owned(pid: u32, ct: u64) -> Result<String, String> {
 /// в warp_ops). Без регистрации `stop_winws_owned` отклонит остановку, и
 /// временный процесс останется сиротой, лоча .sys/cygwin1.dll.
 pub fn register_temp_winws(pid: u32, ct: u64) {
-    set_owned_winws(pid, ct);
-    set_owned_winws_meta(WinwsEngine::Zapret1, "__temp_warp__");
+    set_primary(OwnedWinws {
+        role: WinwsRole::TempProbe,
+        pid,
+        ct,
+        engine: WinwsEngine::Zapret1,
+        profile: "__temp_warp__".to_string(),
+        scope: WinwsScope::Hostlist,
+    });
 }
 
 fn stop_winws_owned_locked(pid: u32, ct: u64) -> Result<String, String> {
@@ -1056,8 +1222,7 @@ fn stop_winws_owned_locked(pid: u32, ct: u64) -> Result<String, String> {
             current_pid, current_ct, pid, ct
         ));
     }
-    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
-    clear_owned_winws();
+    clear_primary();
     crate::proc_own::remove_winws();
     // Сниффер принадлежит этому же запуску — гасим вместе с ним.
     crate::domain_monitor::stop_domain_monitor();
@@ -1076,8 +1241,7 @@ fn stop_winws_owned_locked(pid: u32, ct: u64) -> Result<String, String> {
 }
 
 fn stop_winws_locked() -> Result<String, String> {
-    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
-    clear_owned_winws();
+    clear_primary();
     crate::proc_own::remove_winws();
     // Сниффер-детектор глушим ПЕРВЫМ шагом: его поток должен успеть увидеть
     // shutdown и выйти до смерти обхода/службы (PRP ШАГ 3). Ошибка не роняет
@@ -1192,8 +1356,7 @@ fn finish_scoped_stop_marker(still_running: bool) -> Result<(), String> {
     if still_running {
         return Err("scoped winws ещё жив: owner PID/scope сохранены для повторной остановки".into());
     }
-    WINWS_SCOPE.store(WinwsScope::Off as u8, std::sync::atomic::Ordering::SeqCst);
-    clear_owned_winws();
+    clear_primary();
     crate::proc_own::remove_winws();
     Ok(())
 }
@@ -1214,18 +1377,25 @@ fn stop_windivert_when_unused() {
 mod scoped_stop_tests {
     #[test]
     fn failed_stop_preserves_owned_pid_and_scope() {
-        let scope = super::WINWS_SCOPE.load(std::sync::atomic::Ordering::SeqCst);
-        let pid = super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-        super::WINWS_SCOPE.store(super::WinwsScope::BoundedDirectPorts as u8, std::sync::atomic::Ordering::SeqCst);
-        super::WINWS_CHILD_PID.store(4242, std::sync::atomic::Ordering::SeqCst);
+        let saved = super::ownership_lock().primary.clone();
+        super::set_primary(super::OwnedWinws {
+            role: super::WinwsRole::DpiChannel,
+            pid: 4242,
+            ct: 0,
+            engine: super::WinwsEngine::Zapret1,
+            profile: String::new(),
+            scope: super::WinwsScope::BoundedDirectPorts,
+        });
         let alive_error = super::finish_scoped_stop_marker(true).expect_err("живой owner");
         let still_owned = super::winws_scope() == super::WinwsScope::BoundedDirectPorts
-            && super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst) == 4242;
+            && super::owned_winws().0 == 4242;
         let stopped = super::finish_scoped_stop_marker(false);
         let cleared = super::winws_scope() == super::WinwsScope::Off
-            && super::WINWS_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst) == 0;
-        super::WINWS_SCOPE.store(scope, std::sync::atomic::Ordering::SeqCst);
-        super::WINWS_CHILD_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+            && super::owned_winws().0 == 0;
+        match saved {
+            Some(entry) => super::set_primary(entry),
+            None => super::clear_primary(),
+        }
         assert!(alive_error.contains("owner PID/scope сохранены"));
         assert!(still_owned);
         assert_eq!(stopped, Ok(()));
@@ -1246,15 +1416,45 @@ fn stop_windivert_services() {
     }
 }
 
-/// Усыновление живого runtime-winws при старте GUI (09-ответ Блок 1.3):
-/// процесс с ТОЧНОГО пути runtime/winws.exe становится владельцем
-/// (WINWS_CHILD_PID + creation_time), scope восстанавливается из cmdline
-/// (`--wf-raw` на пул 38100..=38355 → BoundedDirectPorts) или live_state.
-/// Чужой winws (zapret/manual из других папок) НЕ усыновляется — он
-/// по-прежнему блокирует DPI честной ошибкой при включении.
+/// Усыновление живого runtime-winws при старте GUI (09-ответ Блок 1.3;
+/// классификация ролей — ответ спеца 22.12.26, Этап 2).
 ///
-/// Возвращает усыновлённый (pid) если найден; вызывающий (init_app) сам
+/// Роль определяется ТОЛЬКО по реальному cmdline-фильтру и live_state:
+/// - пул тест-стенда 38400..=38415 (`cmdline_has_test_pool`) — НИКОГДА не
+///   усыновляется в primary (баг 17.12: стенд становился DPI-транспортом);
+///   осиротевший стенд гасит `cleanup_stale_test_stand` в init_app;
+/// - пул DPI-канала 38100..=38355 (`cmdline_has_dpi_pool`) → DpiChannel;
+/// - иначе только при совпадении (pid, creation_time) с live_state →
+///   LegacyHostlist (scope из live_state);
+/// - неопознанный runtime-winws → НЕ усыновляется (честная ошибка
+///   FOREIGN_WINWS при включении DPI).
+/// Чужой winws (из других папок) не усыновляется — как и раньше.
+///
+/// Возвращает усыновлённый pid если найден; вызывающий (init_app) сам
 /// решает, поднимать ли поверх него DPI (restore_on_startup).
+/// Чистая классификация runtime-winws при усыновлении (спец 22.12.26 Этап 6):
+/// тест-пул в primary не попадает НИКОГДА; DPI-пул → DpiChannel; совпадение
+/// (pid, ct) с live_state → LegacyHostlist; иначе — не угадываем.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdoptClass {
+    TestStandSkip,
+    DpiChannel,
+    LegacyHostlist,
+    Unknown,
+}
+
+fn classify_adopt_winws(args: &[String], live_pid_ct_matches: bool) -> AdoptClass {
+    if crate::proc_own::cmdline_has_test_pool(args) {
+        AdoptClass::TestStandSkip
+    } else if crate::proc_own::cmdline_has_dpi_pool(args) {
+        AdoptClass::DpiChannel
+    } else if live_pid_ct_matches {
+        AdoptClass::LegacyHostlist
+    } else {
+        AdoptClass::Unknown
+    }
+}
+
 pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
     if is_winws_for_apps_running() || owned_winws().0 != 0 {
         return None;
@@ -1281,22 +1481,33 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
             );
             continue;
         }
+        let pid = process.pid().as_u32();
+        // Уже учтённые роли не переусыновляем (стенд живёт своей записью).
+        if pid == owned_winws().0 || pid == test_stand_owned().0 {
+            continue;
+        }
         let args: Vec<String> = process
             .cmd()
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        found = Some((engine, process.pid().as_u32(), args));
+        found = Some((engine, pid, args));
         break;
     }
     let (engine, pid, args) = found?;
     let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
 
+    // Тест-стенд не усыновляется в primary НИКОГДА (инвариант реестра).
+    if classify_adopt_winws(&args, false) == AdoptClass::TestStandSkip {
+        log::warn!(
+            "[adopt] {} PID {} пропущен: фильтр тест-пула 38400..=38415 (тест-стенд не усыновляется в primary; осиротевший гасит cleanup_stale_test_stand)",
+            engine.exe_name(),
+            pid
+        );
+        return None;
+    }
+
     let live = crate::proc_own::load_live_state();
-    let live_scope = live
-        .winws
-        .as_ref()
-        .and_then(|w| winws_scope_from_name(&w.scope));
     // Профиль из live_state принимаем только если он от того же движка
     // (старый live_state без engine = zapret1): чужой профиль хуже пустого.
     let live_engine_matches = live
@@ -1307,42 +1518,131 @@ pub fn adopt_live_winws(app: &AppHandle) -> Option<u32> {
             Some(name) => WinwsEngine::from_name(name).ok() == Some(engine),
         })
         .unwrap_or(false);
-    let live_profile = if live_engine_matches {
-        live.winws.as_ref().map(|w| w.profile.clone()).unwrap_or_default()
-    } else {
-        String::new()
+    let live_pid_ct_matches = live
+        .winws
+        .as_ref()
+        .is_some_and(|w| w.pid == pid && w.creation_time == ct);
+
+    let (role, scope, live_profile) = match classify_adopt_winws(&args, live_pid_ct_matches) {
+        AdoptClass::DpiChannel => {
+            let profile = if live_engine_matches {
+                live.winws.as_ref().map(|w| w.profile.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (WinwsRole::DpiChannel, WinwsScope::BoundedDirectPorts, profile)
+        }
+        AdoptClass::LegacyHostlist => {
+            let scope = live
+                .winws
+                .as_ref()
+                .and_then(|w| winws_scope_from_name(&w.scope))
+                .unwrap_or(WinwsScope::Hostlist);
+            let profile = if live_engine_matches {
+                live.winws.as_ref().map(|w| w.profile.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (WinwsRole::LegacyHostlist, scope, profile)
+        }
+        AdoptClass::TestStandSkip | AdoptClass::Unknown => {
+            // Не DPI-пул и не наша запись live_state → не угадываем роль.
+            log::warn!(
+                "[adopt] {} PID {} пропущен: неопознанный runtime-winws (не DPI-пул, live_state не совпадает; pid/ct ожидались {:?}) — при включении DPI даст честную ошибку {}",
+                engine.exe_name(),
+                pid,
+                live.winws.as_ref().map(|w| (w.pid, w.creation_time)),
+                FOREIGN_WINWS
+            );
+            return None;
+        }
     };
 
-    let scope = if crate::proc_own::cmdline_has_scoped_pool(&args) {
-        WinwsScope::BoundedDirectPorts
-    } else {
-        live_scope.unwrap_or(WinwsScope::Hostlist)
-    };
-
-    WINWS_SCOPE.store(scope as u8, std::sync::atomic::Ordering::SeqCst);
-    set_owned_winws(pid, ct);
-    set_owned_winws_meta(engine, &live_profile);
+    set_primary(OwnedWinws {
+        role,
+        pid,
+        ct,
+        engine,
+        profile: live_profile.clone(),
+        scope,
+    });
     crate::proc_own::record_winws(winws_scope_name(scope), &live_profile, engine, pid, ct);
     let _ = app.emit(
         "log",
         format!(
-            "[adopt] {} усыновлён (runtime PID {}, scope {}) — процесс НЕ перезапускался",
+            "[adopt] {} усыновлён (runtime PID {}, роль {:?}, scope {}) — процесс НЕ перезапускался",
             engine.exe_name(),
             pid,
+            role,
             winws_scope_name(scope)
         ),
     );
     log::info!(
-        "[adopt] {} усыновлён: pid={} ct={} engine={} scope={} profile=\"{}\" args={}",
+        "[adopt] {} усыновлён: pid={} ct={} engine={} role={:?} scope={} profile=\"{}\" args={}",
         engine.exe_name(),
         pid,
         ct,
         engine.as_str(),
+        role,
         winws_scope_name(scope),
         live_profile,
         args.join(" ")
     );
     Some(pid)
+}
+
+/// Гасит осиротевший тест-стенд прошлой сессии (упавший/убитый GUI оставил
+/// winws2 с фильтром тест-пула 38400..=38415). Такой процесс лочит
+/// WinDivert-хендл тест-пула: следующий голосовой тест мгновенно падал бы
+/// ADDR_IN_USE, а adoption раньше принимал его за DPI-транспорт (логи
+/// jura- 22.12.26). Вызывается из init_app ДО adopt_live_winws.
+pub fn cleanup_stale_test_stand(app: &AppHandle) {
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+    let mut orphan: Option<(WinwsEngine, u32)> = None;
+    for process in sys.processes().values() {
+        let name = process.name().to_string_lossy();
+        let Some(engine) = WinwsEngine::engine_of_process_name(&name) else {
+            continue;
+        };
+        if !crate::proc_own::exe_path_matches(process.exe(), &engine.runtime_exe()) {
+            continue;
+        }
+        let pid = process.pid().as_u32();
+        if pid == owned_winws().0 || pid == test_stand_owned().0 {
+            continue;
+        }
+        let args: Vec<String> = process
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        if crate::proc_own::cmdline_has_test_pool(&args) {
+            orphan = Some((engine, pid));
+            break;
+        }
+    }
+    let Some((engine, pid)) = orphan else {
+        return;
+    };
+    let ct = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
+    let notice = format!(
+        "Обнаружен осиротевший тест-стенд прошлой сессии ({} PID {}) — останавливаю и возвращаю тест-пул...",
+        engine.exe_name(),
+        pid
+    );
+    log::warn!("[init] осиротевший тест-стенд: engine={} pid={} ct={} — гашу", engine.as_str(), pid, ct);
+    let _ = app.emit("log", notice);
+    crate::proc_own::terminate_by_pid(pid, ct);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while crate::proc_own::proc_alive(pid, ct) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if crate::proc_own::proc_alive(pid, ct) {
+        log::warn!("[init] осиротевший тест-стенд PID {} не завершился за 3с — тест-пул не возвращён", pid);
+    } else {
+        crate::dpi_direct::release_test_pool();
+    }
 }
 
 /// Чистка грязного состояния после прошлого сеанса: winws-процессов нет, а
@@ -1436,8 +1736,7 @@ pub fn owned_winws_is_running() -> bool {
 /// Scope/owner PID устанавливаются spawn и снимаются стопом; строгая проверка
 /// живости остаётся в is_winws_for_apps_running() для статуса и lifecycle.
 pub fn winws_for_apps_scope_active() -> bool {
-    winws_scope() == WinwsScope::BoundedDirectPorts
-        && WINWS_CHILD_PID.load(std::sync::atomic::Ordering::Relaxed) != 0
+    winws_scope() == WinwsScope::BoundedDirectPorts && owned_winws().0 != 0
 }
 
 pub fn is_winws_for_apps_running() -> bool {
@@ -1460,6 +1759,26 @@ mod tests {
             assert_eq!(scope as u8 as usize, index);
             assert_eq!(serde_json::to_value(scope).unwrap(), name);
         }
+    }
+
+    /// Спец 22.12.26 Этап 6: классификация adopt — тест-стенд (test pool) не
+    /// усыновляется в primary даже при совпавшем live_state; DPI-пул →
+    /// DpiChannel; legacy → только при (pid, ct)-совпадении; иначе Unknown.
+    #[test]
+    fn adopt_classification_keeps_test_stand_out_of_primary() {
+        use crate::dpi_direct::{SRC_PORT_END, SRC_PORT_START, TEST_POOL_END, TEST_POOL_START};
+        let dpi: Vec<String> =
+            vec![format!("--wf-raw=(tcp and srcport {}-{})", SRC_PORT_START, SRC_PORT_END)];
+        let test: Vec<String> =
+            vec![format!("--wf-raw=(tcp and srcport {}-{})", TEST_POOL_START, TEST_POOL_END)];
+        let legacy: Vec<String> = vec!["--hostlist=auto".to_string()];
+
+        assert_eq!(classify_adopt_winws(&test, true), AdoptClass::TestStandSkip);
+        assert_eq!(classify_adopt_winws(&test, false), AdoptClass::TestStandSkip);
+        assert_eq!(classify_adopt_winws(&dpi, false), AdoptClass::DpiChannel);
+        assert_eq!(classify_adopt_winws(&dpi, true), AdoptClass::DpiChannel);
+        assert_eq!(classify_adopt_winws(&legacy, true), AdoptClass::LegacyHostlist);
+        assert_eq!(classify_adopt_winws(&legacy, false), AdoptClass::Unknown);
     }
 
     fn default_profiles() -> Vec<serde_json::Value> {

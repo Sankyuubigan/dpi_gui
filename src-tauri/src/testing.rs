@@ -202,22 +202,23 @@ pub fn test_single_profile(app: AppHandle, profile_name: &str, url: &str, game_f
 mod d1_preflight_tests {
     use super::*;
 
-    /// Этап 3.2: при scoped winws DPI-канала тест обязан отказать кодом
-    /// DPI_CHANNEL_ACTIVE и НЕ трогать владельца (scope/pid) — иначе отказ
-    /// сам сломал бы живой канал.
+    /// Этап 3.2 + честная живость (спец 22.12.26): scoped winws DPI-канала
+    /// обязан блокировать тест кодом DPI_CHANNEL_ACTIVE и НЕ трогать
+    /// владельца. Блокер требует ЖИВОГО владельца (pid+ct), а не один флаг
+    /// scope — симулируем живой scoped winws pid самого тест-процесса.
     #[test]
     fn preflight_refuses_when_dpi_owns_scoped_winws_and_keeps_owner_state() {
-        let prev_scope = process::winws_scope();
-        let prev_pid = process::winws_child_pid_for_test();
-        process::set_winws_scope_for_test(process::WinwsScope::BoundedDirectPorts);
+        let self_pid = std::process::id();
+        let ct = crate::proc_own::proc_creation_time(self_pid).expect("ct собственного процесса");
+        let previous = process::set_live_scoped_owner_for_test(self_pid, ct);
         let res = profile_test_preflight();
         let scope_after = process::winws_scope();
         let pid_after = process::winws_child_pid_for_test();
-        process::set_winws_scope_for_test(prev_scope);
-        let err = res.expect_err("scoped winws DPI-канала обязан блокировать тест");
+        process::restore_winws_owner_for_test(previous);
+        let err = res.expect_err("живой scoped winws DPI-канала обязан блокировать тест");
         assert!(err.starts_with(process::DPI_CHANNEL_ACTIVE), "err={err}");
         assert_eq!(scope_after, process::WinwsScope::BoundedDirectPorts);
-        assert_eq!(pid_after, prev_pid);
+        assert_eq!(pid_after, self_pid);
     }
 
     /// Фронт распознаёт отказ по префиксу — коды обязаны быть в начале текста.

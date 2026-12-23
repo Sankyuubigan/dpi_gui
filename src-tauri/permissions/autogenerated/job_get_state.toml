@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-job-get-state"
+description = "Enables the job_get_state command without any pre-configured scope."
+commands.allow = ["job_get_state"]
+
+[[permission]]
+identifier = "deny-job-get-state"
+description = "Denies the job_get_state command without any pre-configured scope."
+commands.deny = ["job_get_state"]

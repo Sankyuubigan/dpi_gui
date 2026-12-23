@@ -383,7 +383,25 @@ pub fn parse_instance_id_from_args(args: &[String]) -> Option<String> {
 /// (или прямым указанием границ). Проверяем оба числа в одном токене ИЛИ
 /// наличие записи live_state (вызывающая сторона решает приоритет).
 pub fn cmdline_has_scoped_pool(args: &[String]) -> bool {
-    args.iter().any(|a| a.contains("38100") && a.contains("38355"))
+    cmdline_has_dpi_pool(args)
+}
+
+/// DPI-пул канала `38100..=38355` в cmdline winws (SSOT диапазона — dpi_direct).
+pub fn cmdline_has_dpi_pool(args: &[String]) -> bool {
+    let (start, end) = (
+        crate::dpi_direct::SRC_PORT_START.to_string(),
+        crate::dpi_direct::SRC_PORT_END.to_string(),
+    );
+    args.iter().any(|a| a.contains(&start) && a.contains(&end))
+}
+
+/// Тест-пул голосового стенда `38400..=38415` в cmdline winws (SSOT — dpi_direct).
+pub fn cmdline_has_test_pool(args: &[String]) -> bool {
+    let (start, end) = (
+        crate::dpi_direct::TEST_POOL_START.to_string(),
+        crate::dpi_direct::TEST_POOL_END.to_string(),
+    );
+    args.iter().any(|a| a.contains(&start) && a.contains(&end))
 }
 
 /// Нормализация пути для строгого равенства exe при усыновлении: Windows
@@ -467,6 +485,30 @@ mod tests {
         assert!(cmdline_has_scoped_pool(&args2));
         let legacy: Vec<String> = vec!["--hostlist=auto".into(), "--filter-tcp=80,443".into()];
         assert!(!cmdline_has_scoped_pool(&legacy));
+    }
+
+    /// Спец 22.12.26 Этап 6: пулы DPI-канала и тест-стенда не пересекаются и
+    /// не путаются предикатами — иначе adopt примет стенд за primary/наоборот.
+    #[test]
+    fn dpi_and_test_pools_are_disjoint_and_predicates_separate() {
+        use crate::dpi_direct::{SRC_PORT_END, SRC_PORT_START, TEST_POOL_END, TEST_POOL_START};
+        assert!(
+            SRC_PORT_END < TEST_POOL_START || TEST_POOL_END < SRC_PORT_START,
+            "диапазоны пулов пересекаются: dpi {}..={} test {}..={}",
+            SRC_PORT_START, SRC_PORT_END, TEST_POOL_START, TEST_POOL_END
+        );
+        let dpi: Vec<String> =
+            vec![format!("--wf-raw=(tcp and srcport {}-{})", SRC_PORT_START, SRC_PORT_END)];
+        let test: Vec<String> =
+            vec![format!("--wf-raw=(tcp and srcport {}-{})", TEST_POOL_START, TEST_POOL_END)];
+        let legacy: Vec<String> = vec!["--filter-tcp=80,443".into(), "--hostlist=auto".into()];
+
+        assert!(cmdline_has_dpi_pool(&dpi));
+        assert!(!cmdline_has_test_pool(&dpi));
+        assert!(cmdline_has_test_pool(&test));
+        assert!(!cmdline_has_dpi_pool(&test));
+        assert!(!cmdline_has_dpi_pool(&legacy));
+        assert!(!cmdline_has_test_pool(&legacy));
     }
 
     #[test]

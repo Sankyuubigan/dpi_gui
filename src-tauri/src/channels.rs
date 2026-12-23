@@ -1055,6 +1055,14 @@ fn pawg_conflict(before: &Value, id: &str) -> Option<String> {
     None
 }
 
+/// Глотать ошибку старта канала можно ТОЛЬКО при живом DPI-транспорте
+/// (`owns_transport`: Running && живой server/winws). При Error/StopFailed и
+/// dead Running (стенд-без-канала) — пробрасываем Err, enabled не пишется.
+/// Спец 22.12.26 Этап 6 (чистый предикат ветки swallow в `enable`).
+fn swallow_dpi_enable_error(on: bool, is_dpi: bool, owns_transport: bool) -> bool {
+    on && is_dpi && owns_transport
+}
+
 pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, String> {
     let desc = descriptor_of(id).ok_or_else(|| format!("неизвестный канал «{}»", id))?;
     // Reconcile ДО config lock (12-ответ).
@@ -1091,7 +1099,7 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
             // перехвата возвращает Err при ЖИВОМ транспорте (phase=Running).
             // Писать enabled=false поверх работающего обхода нельзя — статус
             // честно остаётся включённым, а причина уходит в лог.
-            Err(e) if on && desc.id == DPI && crate::dpi_channel::owns_transport() => {
+            Err(e) if swallow_dpi_enable_error(on, desc.id == DPI, crate::dpi_channel::owns_transport()) => {
                 log::warn!("[DPI] включение вернуло ошибку, но транспорт жив: {}", e);
                 let _ = tauri::Emitter::emit(
                     app,
@@ -1562,5 +1570,18 @@ mod tests {
 
         let routed = json!({"instances": {"paid-2": {"kind": "paid", "enabled": false}}, "pac_instance": ""});
         assert!(instance_delete_guard(&routed, "paid-2", true).unwrap_err().contains("правилах"));
+    }
+
+    /// Спец 22.12.26 Этап 6: ошибка старта DPI глотается ТОЛЬКО при живом
+    /// транспорте (owns_transport=true); при Error/StopFailed/dead Running
+    /// (owns_transport=false) — Err пробрасывается и enabled=true не пишется.
+    #[test]
+    fn dpi_enable_start_error_is_swallowed_only_with_live_transport() {
+        assert!(!swallow_dpi_enable_error(true, true, false));
+        assert!(swallow_dpi_enable_error(true, true, true));
+        // Выключение и не-DPI каналы не глотают ошибку никогда.
+        assert!(!swallow_dpi_enable_error(false, true, true));
+        assert!(!swallow_dpi_enable_error(true, false, true));
+        assert!(!swallow_dpi_enable_error(true, false, false));
     }
 }

@@ -98,6 +98,12 @@ mod awg_config;
 mod psiphon;
 // Job Object Windows (22.11.26): дерево процессов sidecar'ов гасится атомарно.
 mod win_job;
+// Типизированные отказы бэкенда `{code,message}` (спец 22.12.26, Этап 1):
+// фронт не парсит формулировки, а ветвится по машиночитаемому коду.
+mod app_error;
+// Единый реестр долгих заданий (спец 22.12.26, Этап 3): циклы тестов живут
+// в Rust, UI — проекция через job_event; ремаунт вкладки их не теряет.
+mod job_registry;
 
 use tauri::AppHandle;
 
@@ -124,6 +130,11 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // чистим при старте, как WinDivert (инцидент 22.11.26). aether НЕ
     // усыновляется осознанно (psiphon.rs): kill-on-close остаётся.
     psiphon::cleanup_stale_sidecar();
+    // Осиротевший тест-стенд прошлой сессии (упавший GUI оставил winws2 с
+    // фильтром тест-пула 38400..=38415) гасим ДО усыновления: adoption по
+    // инварианту стенд в primary не берёт (спец 22.12.26), а живой хендл
+    // WinDivert лочил бы тест-пул для всех будущих голосовых проб.
+    process::cleanup_stale_test_stand(&app);
 
     // Усыновление (09): живые runtime-процессы прошлой GUI становятся
     // Adopted — связь на 7897/обход НЕ рвётся, UI сразу зелёный.
@@ -1013,6 +1024,9 @@ fn main() {
             profile_voice_quick,
             profile_voice_soak,
             channel_voice_probe,
+            job_registry::job_start,
+            job_registry::job_cancel,
+            job_registry::job_get_state,
             dpi_probe_tcp,
             pac_set,
             paid_profiles_list,

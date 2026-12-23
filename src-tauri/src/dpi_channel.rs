@@ -631,12 +631,36 @@ fn stop_inner(restore_others: bool) -> Result<(), String> {
     }
 }
 
+/// Канал РЕАЛЬНО владеет транспортом: фаза Running И живой server ИЛИ живой
+/// scoped winws. Фазы Error/StopFailed владением НЕ считаются (спец 22.12.26):
+/// `clean_failed_start` всегда ставит Error, а старое `phase != Disabled`
+/// оставляло «включённым» мёртвый канал навсегда — channels::enable глотал
+/// любую ошибку старта и писал enabled=true (главный баг логов jura-).
 pub fn owns_transport() -> bool {
     match DPI_RUNTIME.lock() {
-        Ok(state) => state.phase != DpiPhase::Disabled || state.server.is_some()
-            || crate::process::is_winws_for_apps_running(),
-        // Нельзя переключить legacy global scope, если состояние owner нечитаемо.
-        Err(_) => true,
+        Ok(state) => {
+            state.phase == DpiPhase::Running
+                && (state.server.as_ref().is_some_and(|server| server.is_alive())
+                    || crate::process::is_winws_for_apps_running())
+        }
+        // Отравлённый лок — не доказательство жизни: честно «не владеет».
+        Err(_) => false,
+    }
+}
+
+/// У канала остались незачищенные ресурсы (Starting/Running/Stopping/
+/// StopFailed, живой server или pending-cleanup) — блокирует тесты, но НЕ
+/// даёт каналу считаться «включённым» после провалившегося старта.
+pub fn has_pending_resources() -> bool {
+    match DPI_RUNTIME.lock() {
+        Ok(state) => {
+            matches!(
+                state.phase,
+                DpiPhase::Starting | DpiPhase::Running | DpiPhase::Stopping | DpiPhase::StopFailed
+            ) || state.server.is_some()
+                || !state.pending_cleanup.is_empty()
+        }
+        Err(_) => false,
     }
 }
 

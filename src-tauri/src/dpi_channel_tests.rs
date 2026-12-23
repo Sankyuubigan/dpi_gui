@@ -118,3 +118,43 @@ fn pinned_external_lease_blocks_pool_release_until_drop() {
     assert!(!crate::dpi_direct::source_port_pool_is_active(), "pool освобождён чистым stop");
     server_job.join().expect("pin server thread");
 }
+
+/// Спец 22.12.26 Этап 6: владение транспортом = только Running с живым
+/// server/winws. Error (clean_failed_start всегда ставит Error!) и StopFailed
+/// владением НЕ считаются — иначе channels::enable глотает ошибку старта и
+/// пишет enabled=true мёртвому каналу (главный баг логов jura-).
+/// Глобальный DPI_RUNTIME: тесты идут последовательно (RUST_TEST_THREADS=1),
+/// состояние сохраняем и возвращаем, лок не держим во время owns_transport().
+#[test]
+fn owns_transport_false_for_error_stop_failed_and_dead_running() {
+    let previous = {
+        let mut state = runtime().expect("runtime lock");
+        std::mem::replace(&mut *state, DpiRuntime::default())
+    };
+    for phase in [
+        DpiPhase::Disabled,
+        DpiPhase::Starting,
+        DpiPhase::Stopping,
+        DpiPhase::StopFailed,
+        DpiPhase::Error,
+    ] {
+        {
+            let mut state = runtime().expect("runtime lock");
+            state.server = None;
+            state.phase = phase;
+        }
+        assert!(!owns_transport(), "фаза {:?} не владеет транспортом", phase);
+    }
+    // Running без живого server/scoped winws (например, «жив» только
+    // тест-стенд — он в test_stand, не в primary) — тоже не владение.
+    {
+        let mut state = runtime().expect("runtime lock");
+        state.server = None;
+        state.phase = DpiPhase::Running;
+    }
+    assert!(!owns_transport(), "Running без живого server/winws не владеет транспортом");
+    {
+        let mut state = runtime().expect("runtime lock");
+        *state = previous;
+    }
+}
