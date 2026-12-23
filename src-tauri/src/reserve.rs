@@ -659,7 +659,7 @@ pub fn wg_creds_import_named(path: &str, name: Option<&str>, app: &AppHandle) ->
     // по себе; конфиг резерва генерим только при выполненной готовности WG
     // (для PMASQUE нужна WARP-учётка). Иначе — `config_generated: false` и
     // причина в `prerequisite_missing`, без тихого `let _ =`.
-    let readiness = crate::channels::readiness(crate::channels::WG, &json!({ "wg_creds": id }));
+    let readiness = crate::channels::readiness(&id, crate::channels::WG, &json!({ "wg_creds": id }));
     let (config_generated, prerequisite_missing) = match readiness {
         Ok(()) => {
             // Конфиг генерим для ИМЕННО этих кредов (P1, 02-ответ спеца):

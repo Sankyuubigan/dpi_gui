@@ -615,8 +615,14 @@ fn parse_vless(rest: &str) -> Result<Node, String> {
     if security == "reality" {
         n.reality_pbk = qget("pbk").unwrap_or("").to_string();
         n.reality_sid = qget("sid").unwrap_or("").to_string();
-        if n.fingerprint.is_empty() {
+        // Инцидент 24.12.26 (paid-3 kaonashi): mihomo с client-fingerprint
+        // firefox висит до context deadline exceeded, а chrome/edge/safari/ios
+        // проходят. Для Reality нормализуем firefox в chrome, пустой fp — тоже.
+        let fp = n.fingerprint.to_ascii_lowercase();
+        if fp.is_empty() || fp == "firefox" {
             n.fingerprint = String::from("chrome");
+        } else {
+            n.fingerprint = fp;
         }
         if n.reality_pbk.is_empty() {
             return Err(String::from("vless reality без pbk"));

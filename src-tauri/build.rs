@@ -77,9 +77,9 @@ fn main() {
                 // Системный PAC-подхват браузеров — отдельно от per-app правил;
                 // старые routing_status/routing_set_mode групп доменов удалены.
                 "pac_set",
-                "paid_profiles_list",
-                "paid_profile_add",
-                "paid_profile_delete",
+                "paid_channel_create",
+                "paid_channel_replace",
+                "paid_channel_refresh",
                 "wg_creds_status",
                 "wg_creds_import",
                 "wg_creds_reset",
@@ -102,7 +102,6 @@ fn main() {
                 "channel_set_port",
                 "channel_set_pac",
                 "channel_set_intercept",
-                "channel_select_paid_profile",
                 // Стабильность каналов (Этап 4): ручной сброс истории.
                 "stability_reset",
                 // Транспорт голоса Discord (Этап 3): quick scan / deep soak
@@ -119,8 +118,6 @@ fn main() {
                 "channel_delete",
                 "channel_bind_config",
                 "dpi_probe_tcp",
-                "paid_subscription_add",
-                "paid_subscription_refresh",
                 "paid_countries_list",
                 "paid_country_select",
                 "paid_countries_health",

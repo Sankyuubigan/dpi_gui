@@ -44,6 +44,18 @@ fn vless_reality_fields_are_mapped() {
 }
 
 #[test]
+fn vless_reality_firefox_fingerprint_falls_back_to_chrome() {
+    let n = parse_one(
+        "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&sni=www.microsoft.com&pbk=PUBKEY&sid=abcd&fp=firefox&flow=xtls-rprx-vision&type=tcp#US",
+    );
+    assert_eq!(n.fingerprint, "chrome");
+    let edge = parse_one(
+        "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=reality&sni=www.microsoft.com&pbk=PUBKEY&sid=abcd&fp=edge&flow=xtls-rprx-vision&type=tcp#US%202",
+    );
+    assert_eq!(edge.fingerprint, "edge");
+}
+
+#[test]
 fn vless_ws_tls_and_flag_country() {
     let n = parse_one(
         "vless://uuid-ws@ws.example.com:8443?security=tls&type=ws&path=%2Fws&host=cdn.example.com&sni=cdn.example.com#%F0%9F%87%A9%F0%9F%87%AA%20Germany",

@@ -33,6 +33,26 @@ pub const MULTI: [&str; 3] = [PAID, WG, PAWG];
 /// CHANNELS), новые ячейки получают первый свободный слот из 7..31.
 pub const MAX_SLOTS: u16 = 32;
 
+/// Область выхода канала: полноценный туннель для любого домена или
+/// hostlist-обход, который нельзя считать универсальным транспортом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressScope {
+    /// Любой исходящий трафик уходит через канал (mihomo-туннель).
+    UniversalTunnel,
+    /// DPI-обход: SOCKS5 открывает direct TCP через пул портов, а winws
+    /// вмешивается только по hostlist выбранного профиля.
+    HostlistDesync,
+}
+
+impl EgressScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EgressScope::UniversalTunnel => "tunnel",
+            EgressScope::HostlistDesync => "hostlist_desync",
+        }
+    }
+}
+
 /// `needs` — что каналу нужно, чтобы включиться (FE рисует подсказку/гейт):
 /// `profile` (платный yaml), `dpi_profile`, `wg_creds`, `warp_account`,
 /// `awg_account`, `pawg`, `psiphon`.
@@ -46,17 +66,19 @@ pub struct Descriptor {
     pub supports_pac: bool,
     pub supports_intercept: bool,
     pub needs: &'static str,
+    /// Можно ли использовать канал как универсальный транспорт подписки.
+    pub egress_scope: EgressScope,
 }
 
 /// Порядок типов/канонических ячеек в UI = порядок массива.
 pub const CHANNELS: [Descriptor; 7] = [
-    Descriptor { id: PAID, title: "Платный", kind: "paid", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "profile" },
-    Descriptor { id: DPI, title: "DPI-обход", kind: "dpi", has_socks_port: true, has_mihomo_api: false, supports_pac: false, supports_intercept: true, needs: "dpi_profile" },
-    Descriptor { id: WG, title: "WG через WARP MASQUE", kind: "wg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "wg_creds" },
-    Descriptor { id: WARP, title: "WARP (Cloudflare)", kind: "warp", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "warp_account" },
-    Descriptor { id: AWG, title: "WARP AWG", kind: "awg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "awg_account" },
-    Descriptor { id: PAWG, title: "AWG Proton WARP", kind: "pawg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "pawg" },
-    Descriptor { id: PSIPHON, title: "Psiphon", kind: "psiphon", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "psiphon" },
+    Descriptor { id: PAID, title: "Платный", kind: "paid", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "profile", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: DPI, title: "DPI-обход", kind: "dpi", has_socks_port: true, has_mihomo_api: false, supports_pac: false, supports_intercept: true, needs: "dpi_profile", egress_scope: EgressScope::HostlistDesync },
+    Descriptor { id: WG, title: "WG через WARP MASQUE", kind: "wg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "wg_creds", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: WARP, title: "WARP (Cloudflare)", kind: "warp", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "warp_account", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: AWG, title: "WARP AWG", kind: "awg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "awg_account", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: PAWG, title: "AWG Proton WARP", kind: "pawg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "pawg", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: PSIPHON, title: "Psiphon", kind: "psiphon", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "psiphon", egress_scope: EgressScope::UniversalTunnel },
 ];
 
 /// Тип по id (только id типа, не ячейки).
@@ -505,31 +527,12 @@ pub fn instances_using_creds(creds_id: &str) -> Vec<String> {
     out
 }
 
-/// Ячейки, привязанные к платному профилю (для запрета удаления профиля).
-pub fn instances_using_paid_profile(profile_id: &str) -> Vec<String> {
-    let st = load_state();
-    let mut out = Vec::new();
-    for id in instance_ids(&st) {
-        if instance_config_in(&st, &id, "paid_profile") == profile_id {
-            let name = st
-                .pointer(&format!("/instances/{}/name", escape_ptr(&id)))
-                .and_then(|v| v.as_str())
-                .unwrap_or(&id);
-            out.push(format!("«{}» ({})", name, id));
-        }
-    }
-    out
-}
-
 // ===================== Готовность и привязки =====================
 
 /// Существует ли привязанный конфиг (без проверки глобальных пререквизитов).
-pub fn binding_exists(kind: &str, config: &Value) -> bool {
+pub fn binding_exists(id: &str, kind: &str, config: &Value) -> bool {
     match kind {
-        PAID => {
-            let p = config.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim();
-            !p.is_empty() && crate::proxy_core::paid_profile_exists(p)
-        }
+        PAID => crate::proxy_core::paid_channel_ready(id),
         WG | PAWG => {
             let c = config.get("wg_creds").and_then(|v| v.as_str()).unwrap_or("").trim();
             !c.is_empty() && crate::reserve::has_wg_creds_id(c)
@@ -540,15 +543,11 @@ pub fn binding_exists(kind: &str, config: &Value) -> bool {
 
 /// Единый предикат готовности типа к включению: используется гейтом `enable`
 /// и фильтром левого списка (не могут разойтись).
-pub fn readiness(kind: &str, config: &Value) -> Result<(), String> {
+pub fn readiness(id: &str, kind: &str, config: &Value) -> Result<(), String> {
     match kind {
         PAID => {
-            let prof = config.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if prof.is_empty() {
-                return Err("платному каналу нужен профиль — импортируй .yaml или подписку".into());
-            }
-            if !crate::proxy_core::paid_profile_exists(prof) {
-                return Err(format!("профиль «{}» не найден в реестре — выбери другой или добавь заново", prof));
+            if !crate::proxy_core::paid_channel_ready(id) {
+                return Err("у платного канала нет подписки — замени подписку в карточке канала".into());
             }
             Ok(())
         }
@@ -598,16 +597,9 @@ pub fn readiness(kind: &str, config: &Value) -> Result<(), String> {
 /// Нормализация/проверка привязки ячейки (config-объект).
 pub fn normalize_config(kind: &str, config: &Value) -> Result<Value, String> {
     match kind {
-        PAID => {
-            let prof = config.get("paid_profile").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if prof.is_empty() {
-                return Err("не выбран платный профиль для ячейки".into());
-            }
-            if !crate::proxy_core::paid_profile_exists(prof) {
-                return Err(format!("платный профиль «{}» не найден в реестре", prof));
-            }
-            Ok(json!({ "paid_profile": prof }))
-        }
+        PAID => Err(
+            "платный канал создаётся вместе с подпиской — используй мастер канала".into()
+        ),
         WG | PAWG => {
             let creds = config.get("wg_creds").and_then(|v| v.as_str()).unwrap_or("").trim();
             if creds.is_empty() {
@@ -766,6 +758,56 @@ fn add_instance_inner(kind: &str, name: &str, config: Value) -> Result<String, S
     Ok(id)
 }
 
+/// Создать платный канал атомарно с его подпиской: `setup(id)` пишет
+/// per-channel YAML/метаданные. При ошибке setup канал откатывается, файлов
+/// и половины ячейки не остаётся.
+pub fn create_paid_channel<F>(name: &str, setup: F) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let _tx = channel_config_tx()?;
+    let mut st = load_state();
+    let name = validate_name(&st, name, None)?;
+    let id = allocate_instance_id(&st, PAID)?;
+    let slot = allocate_slot(&st, PAID, &id)?;
+    let port = allocate_port(&st, PAID)?;
+    let inst = base_instance(PAID, &name, slot, port, json!({}));
+    let Some(map) = st.get_mut("instances").and_then(|v| v.as_object_mut()) else {
+        return Err("channels.json повреждён".into());
+    };
+    map.insert(id.clone(), inst);
+    if let Some(order) = st.get_mut("order").and_then(|v| v.as_array_mut()) {
+        order.push(json!(&id));
+    } else {
+        st["order"] = json!([&id]);
+    }
+    save_state(&st)?;
+    if let Err(e) = setup(&id) {
+        let _ = crate::proxy_core::remove_paid_channel_storage(&id);
+        let mut rollback = load_state();
+        if let Some(map) = rollback.get_mut("instances").and_then(|v| v.as_object_mut()) {
+            map.remove(&id);
+        }
+        if let Some(order) = rollback.get_mut("order").and_then(|v| v.as_array_mut()) {
+            order.retain(|x| x.as_str() != Some(id.as_str()));
+        }
+        let _ = save_state(&rollback);
+        return Err(e);
+    }
+    Ok(id)
+}
+
+/// Заменить config существующей ячейки (миграция старого paid_profile).
+pub fn replace_instance_config(id: &str, config: Value) -> Result<(), String> {
+    let _tx = channel_config_tx()?;
+    let mut st = load_state();
+    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
+        return Err(format!("канал «{}» не найден", id));
+    };
+    inst["config"] = config;
+    save_state(&st)
+}
+
 pub fn rename_instance(id: &str, name: &str) -> Result<(), String> {
     let _tx = channel_config_tx()?;
     rename_instance_inner(id, name)
@@ -805,7 +847,6 @@ fn bind_config_inner(id: &str, key: &str, value: &str) -> Result<(), String> {
         return Err(format!("канал «{}» не найден", id));
     };
     let expected = match kind.as_str() {
-        PAID => "paid_profile",
         WG | PAWG => "wg_creds",
         _ => {
             return Err(format!(
@@ -895,6 +936,9 @@ fn remove_instance_inner(id: &str) -> Result<(), String> {
         order.retain(|x| x.as_str() != Some(id));
     }
     save_state(&st)?;
+    if kind == PAID {
+        crate::proxy_core::remove_paid_channel_storage(id)?;
+    }
     // Ячейки больше нет: пробер стоп, запись истории удалена (правка 7).
     crate::stability::forget(id);
     crate::node_stability::forget(id);
@@ -955,8 +999,8 @@ pub fn state() -> Value {
         let kind = inst.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let Some(desc) = descriptor(kind) else { continue };
         let config = inst.get("config").cloned().unwrap_or_else(|| json!({}));
-        let ready_res = readiness(kind, &config);
-        let configured = if is_multi(kind) { binding_exists(kind, &config) } else { true };
+        let ready_res = readiness(&id, kind, &config);
+        let configured = if is_multi(kind) { binding_exists(&id, kind, &config) } else { true };
         let port = inst.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
         let name = inst.get("name").and_then(|v| v.as_str()).unwrap_or(desc.title);
         let running = if kind == DPI {
@@ -975,6 +1019,7 @@ pub fn state() -> Value {
             "has_mihomo_api": desc.has_mihomo_api,
             "supports_pac": desc.supports_pac,
             "supports_intercept": desc.supports_intercept,
+            "egress_scope": desc.egress_scope.as_str(),
             "port": if desc.has_socks_port { port } else { 0 },
             "api_port": if desc.has_mihomo_api { api_port(port) } else { 0 },
             "enabled": inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -996,24 +1041,10 @@ pub fn state() -> Value {
         // Стабильность нод (Этап 5): только paid — history из mihomo /proxies.
         if kind == PAID {
             card["node_stability"] = crate::node_stability::snapshot(&id);
+            card["subscription"] = crate::proxy_core::paid_channel_public_info(&id);
         }
         cards.push(card);
     }
-
-    let paid_profile = st
-        .get("instances")
-        .and_then(|m| m.as_object())
-        .and_then(|m| {
-            m.iter()
-                .find(|(_, v)| v.get("kind").and_then(|k| k.as_str()) == Some(PAID))
-                .map(|(_, v)| {
-                    v.pointer("/config/paid_profile")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                })
-        })
-        .unwrap_or_default();
 
     json!({
         // `instances` — канон v2; `channels` — совместимый дубль для старого UI.
@@ -1021,7 +1052,6 @@ pub fn state() -> Value {
         "channels": cards,
         "pac_instance": pac,
         "pac_channel": pac,
-        "paid_profile": paid_profile,
         "mode": mode,
         "live_id": live_id,
     })
@@ -1075,7 +1105,7 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
     let was_on = inst.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     if on {
         let config = inst.get("config").cloned().unwrap_or_else(|| json!({}));
-        readiness(desc.id, &config)?;
+        readiness(id, desc.id, &config)?;
         // P4 (02-ответ, вариант А): две PAWG-ячейки на одной AWG-учётке
         // Cloudflare перебивают handshake друг другу — вторую не включаем.
         if desc.id == PAWG {
@@ -1217,22 +1247,6 @@ pub fn set_pac(id: &str) -> Result<Value, String> {
     Ok(state())
 }
 
-/// Выбранный профиль платного канала (легаси-команда): привязать к ячейке
-/// «paid», создав её при необходимости. Одна транзакция на обе ветки.
-pub fn set_paid_profile(profile: &str) -> Result<Value, String> {
-    let profile = profile.trim();
-    {
-        let _tx = channel_config_tx()?;
-        let st = load_state();
-        if find_instance(&st, PAID).is_some() {
-            bind_config_inner(PAID, "paid_profile", profile)?;
-        } else {
-            add_instance_inner(PAID, title_of(PAID), json!({ "paid_profile": profile }))?;
-        }
-    }
-    Ok(state())
-}
-
 /// Канал для миграции старых правил перехвата («в активный канал»).
 pub fn legacy_default_channel() -> String {
     let live = id_of_live_mode();
@@ -1263,16 +1277,6 @@ pub fn id_of_mode(mode: &str, _paid_profile: &str) -> String {
     }
     if let Some(rest) = mode.strip_prefix("__").and_then(|m| m.strip_suffix("__")) {
         return if descriptor(rest).is_some() { rest.to_string() } else { String::new() };
-    }
-    let st = load_state();
-    if let Some(map) = st.get("instances").and_then(|v| v.as_object()) {
-        for (id, inst) in map {
-            if inst.get("kind").and_then(|k| k.as_str()) == Some(PAID)
-                && inst.pointer("/config/paid_profile").and_then(|v| v.as_str()) == Some(mode)
-            {
-                return id.clone();
-            }
-        }
     }
     String::new()
 }
@@ -1322,6 +1326,17 @@ mod tests {
         assert!(validate_port(PAID, relay_last).is_err());
         assert!(validate_port(DPI, crate::dpi_direct::SRC_PORT_START).is_err());
         assert_eq!(api_port(7897), 9097);
+    }
+
+    #[test]
+    fn egress_scope_is_universal_for_mihomo_and_hostlist_for_dpi() {
+        for d in CHANNELS {
+            if d.id == DPI {
+                assert_eq!(d.egress_scope, EgressScope::HostlistDesync);
+            } else {
+                assert_eq!(d.egress_scope, EgressScope::UniversalTunnel, "канал {}", d.id);
+            }
+        }
     }
 
     #[test]
@@ -1477,28 +1492,26 @@ mod tests {
 
     #[test]
     fn readiness_requires_binding_for_multi() {
-        assert!(readiness(PAID, &json!({})).is_err());
-        assert!(readiness(WG, &json!({})).is_err());
-        assert!(readiness(PAWG, &json!({})).is_err());
+        assert!(readiness("no_such_paid_channel", PAID, &json!({})).is_err());
+        assert!(readiness("__wg__", WG, &json!({})).is_err());
+        assert!(readiness("__pawg__", PAWG, &json!({})).is_err());
     }
 
     /// Гейт готовности честно называет TYPE и причину (сообщения идут в UI
     /// ready_error карточки — по ним юзер понимает, что привязать).
     #[test]
     fn readiness_errors_name_the_type_and_binding() {
-        let e = readiness(PAID, &json!({})).unwrap_err();
-        assert!(e.contains("профиль"), "{}", e);
-        let e = readiness(PAID, &json!({"paid_profile": "no_such_xyz.yaml"})).unwrap_err();
-        assert!(e.contains("no_such_xyz.yaml"), "{}", e);
+        let e = readiness("no_such_paid_channel", PAID, &json!({})).unwrap_err();
+        assert!(e.contains("подписки"), "{}", e);
 
-        let e = readiness(WG, &json!({})).unwrap_err();
+        let e = readiness("__wg__", WG, &json!({})).unwrap_err();
         assert!(e.contains("WG"), "{}", e);
-        let e = readiness(WG, &json!({"wg_creds": "no_such_creds_xyz"})).unwrap_err();
+        let e = readiness("__wg__", WG, &json!({"wg_creds": "no_such_creds_xyz"})).unwrap_err();
         assert!(e.contains("WG-креды"), "{}", e);
 
-        let e = readiness(PAWG, &json!({})).unwrap_err();
+        let e = readiness("__pawg__", PAWG, &json!({})).unwrap_err();
         assert!(e.contains("Proton-over-AWG"), "{}", e);
-        let e = readiness(PAWG, &json!({"wg_creds": "no_such_creds_xyz"})).unwrap_err();
+        let e = readiness("__pawg__", PAWG, &json!({"wg_creds": "no_such_creds_xyz"})).unwrap_err();
         assert!(e.contains("WG-креды"), "{}", e);
     }
 

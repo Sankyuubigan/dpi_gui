@@ -219,38 +219,138 @@ pub(crate) fn proxy_dir() -> PathBuf {
     config::get_app_dir().join("proxy")
 }
 
-// ===================== Платные профили (PRP «18.11.26 Вкладка Канал») =====================
-// Список платных YAML-профилей — у каждого юзера СВОЙ (личные платные подписки,
-// делиться ими юзер не обязан). Файлы копируются в AppData/proxy/paid_profiles/,
-// реестр — paid_profiles.json. В репо/бандл личное не попадает: новые юзеры
-// стартуют с пустым списком и добавляют свои профили импортом на вкладке «Канал».
+// ===================== Платные каналы: подписка принадлежит каналу =====================
+// Единственная пользовательская сущность — платный канал (channels.json).
+// Его имя = имя подписки. YAML и приватные метаданные лежат в
+// AppData/proxy/paid_channels/<channel_id>.{yaml,json}; полный URL подписки
+// никогда не уходит в state()/логи/UI. Старый реестр paid_profiles.json
+// остаётся только хранилищем встроенных записей (__wg__, __warp__ и т.п.),
+// платные записи из него мигрируются и удаляются.
 
-fn profiles_dir() -> PathBuf {
-    proxy_dir().join("paid_profiles")
+fn paid_channels_dir() -> PathBuf {
+    proxy_dir().join("paid_channels")
 }
 
-fn registry_file() -> PathBuf {
-    proxy_dir().join("paid_profiles.json")
+fn valid_paid_channel_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
 }
 
-fn read_registry() -> Value {
-    match std::fs::read_to_string(registry_file()) {
-        Ok(t) => serde_json::from_str(&t)
-            .unwrap_or_else(|_| json!({"profiles": [], "active": ""})),
-        Err(_) => json!({"profiles": [], "active": ""}),
+fn paid_channel_yaml_path(id: &str) -> Result<PathBuf, String> {
+    let id = id.trim();
+    if !valid_paid_channel_id(id) {
+        return Err(format!("Недопустимый id платного канала: «{}»", id));
     }
+    Ok(paid_channels_dir().join(format!("{}.yaml", id)))
 }
 
-/// Есть ли профиль с таким id файла в реестре и на диске (ячейка paid).
-pub fn paid_profile_exists(file_id: &str) -> bool {
-    let file_id = file_id.trim();
-    if file_id.is_empty() || file_id.starts_with("__") {
-        return false;
+fn paid_channel_meta_path(id: &str) -> Result<PathBuf, String> {
+    let id = id.trim();
+    if !valid_paid_channel_id(id) {
+        return Err(format!("Недопустимый id платного канала: «{}»", id));
     }
-    let reg = read_registry();
-    let Some(profiles) = reg["profiles"].as_array() else { return false };
-    let found = profiles.iter().any(|p| p["file"].as_str() == Some(file_id));
-    found && profiles_dir().join(file_id).is_file()
+    Ok(paid_channels_dir().join(format!("{}.json", id)))
+}
+
+/// Готовность платного канала: есть его собственный YAML подписки.
+pub fn paid_channel_ready(id: &str) -> bool {
+    matches!(paid_channel_yaml_path(id), Ok(p) if p.is_file())
+}
+
+/// Путь к YAML подписки канала (ошибка, если её ещё нет).
+pub(crate) fn paid_channel_source_path(id: &str) -> Result<PathBuf, String> {
+    let p = paid_channel_yaml_path(id)?;
+    if !p.is_file() {
+        return Err(format!(
+            "у платного канала «{}» нет подписки — укажи ссылку или импортируй .yaml",
+            crate::channels::instance_name(id)
+        ));
+    }
+    Ok(p)
+}
+
+fn read_paid_channel_meta(id: &str) -> Value {
+    let Ok(path) = paid_channel_meta_path(id) else {
+        return json!({});
+    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_paid_channel_yaml_atomic(id: &str, text: &str) -> Result<(), String> {
+    let dir = paid_channels_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    let target = paid_channel_yaml_path(id)?;
+    let tmp = dir.join(format!("{}.yaml.tmp", id.trim()));
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
+    crate::atomic_file::replace(&tmp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn write_paid_channel_meta_atomic(id: &str, meta: &Value) -> Result<(), String> {
+    let dir = paid_channels_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
+    let target = paid_channel_meta_path(id)?;
+    let tmp = dir.join(format!("{}.json.tmp", id.trim()));
+    let text = serde_json::to_string_pretty(meta).map_err(|e| format!("метаданные подписки: {}", e))?;
+    std::fs::write(&tmp, text)
+        .map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
+    crate::atomic_file::replace(&tmp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn write_paid_channel_storage(id: &str, yaml: &str, meta: &Value) -> Result<(), String> {
+    write_paid_channel_yaml_atomic(id, yaml)?;
+    write_paid_channel_meta_atomic(id, meta)
+}
+
+/// Удалить файлы подписки канала (при удалении канала/откате создания).
+pub fn remove_paid_channel_storage(id: &str) -> Result<(), String> {
+    let yaml = paid_channel_yaml_path(id)?;
+    let meta = paid_channel_meta_path(id)?;
+    for path in [yaml, meta] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("не удалить {}: {}", path.display(), e)),
+        }
+    }
+    Ok(())
+}
+
+/// Публичная (без URL/секретов) информация о подписке канала для UI.
+pub fn paid_channel_public_info(id: &str) -> Value {
+    if !paid_channel_ready(id) {
+        return json!({ "present": false, "can_refresh": false });
+    }
+    let mut meta = read_paid_channel_meta(id);
+    let is_sub = meta.get("type").and_then(|v| v.as_str()) == Some("subscription");
+    let has_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("url");
+        obj.remove("name");
+        obj.remove("file");
+        obj.insert("present".into(), json!(true));
+        obj.insert("can_refresh".into(), json!(is_sub && has_url));
+        obj.entry("type".to_string()).or_insert_with(|| json!("yaml"));
+        obj.entry("source".to_string()).or_insert_with(|| json!("файл .yaml"));
+    }
+    meta
 }
 
 /// Id канала WireGuard в реестре (креды глобальные — запись одна).
@@ -268,12 +368,28 @@ pub const PAWG_CHANNEL_ID: &str = "__pawg__";
 /// Id канала Psiphon (aether sidecar, резерв §9) в реестре.
 pub const PSIPHON_CHANNEL_ID: &str = "__psiphon__";
 
-/// Имя канала по id записи (file) — для честного статуса и логов.
+/// Имя встроенного канала по id записи (легаси-статусы/логи).
 fn entry_name_by_file(reg: &Value, file_id: &str) -> Option<String> {
     reg["profiles"].as_array()?.iter()
         .find(|p| p["file"].as_str() == Some(file_id))
         .and_then(|p| p["name"].as_str())
         .map(|s| s.to_string())
+}
+
+fn paid_profiles_dir() -> PathBuf {
+    proxy_dir().join("paid_profiles")
+}
+
+fn registry_file() -> PathBuf {
+    proxy_dir().join("paid_profiles.json")
+}
+
+fn read_registry() -> Value {
+    match std::fs::read_to_string(registry_file()) {
+        Ok(t) => serde_json::from_str(&t)
+            .unwrap_or_else(|_| json!({"profiles": [], "active": ""})),
+        Err(_) => json!({"profiles": [], "active": ""}),
+    }
 }
 
 fn write_registry(v: &Value) -> Result<(), String> {
@@ -282,153 +398,90 @@ fn write_registry(v: &Value) -> Result<(), String> {
         .map_err(|e| format!("не записать {}: {}", registry_file().display(), e))
 }
 
-/// Реестр для фронта: приватный `url` подписки (токен) наружу не отдаётся.
-/// `can_refresh` — SSOT-признак кнопки «Обновить»: только подписка по ссылке
-/// с непустым URL (у `type:"uri"` сети нет — обновлять нечего).
-fn public_registry(mut reg: Value) -> Value {
-    if let Some(arr) = reg["profiles"].as_array_mut() {
-        for p in arr.iter_mut() {
-            let is_sub = p.get("type").and_then(|v| v.as_str()) == Some("subscription");
-            let has_url = p
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(|u| !u.trim().is_empty())
-                .unwrap_or(false);
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("can_refresh".into(), json!(is_sub && has_url));
-                if is_sub {
-                    obj.remove("url");
-                }
-            }
+/// Готовая к сохранению подписка канала (URL уже скачан/проверен, YAML
+/// провалидирован `mihomo -t`). Секреты не попадают в source/логи.
+struct PreparedSubscription {
+    yaml: String,
+    nodes: usize,
+    warnings: Vec<String>,
+    source: String,
+    entry_type: &'static str,
+    stored_url: Option<String>,
+    log_origin: &'static str,
+}
+
+impl PreparedSubscription {
+    fn meta(&self, previous: Option<&Value>) -> Value {
+        let ts = now_unix();
+        let now = chrono_now_str();
+        let added = previous
+            .and_then(|p| p.get("added"))
+            .cloned()
+            .unwrap_or_else(|| json!(now));
+        let added_ts = previous
+            .and_then(|p| p.get("added_ts"))
+            .cloned()
+            .unwrap_or_else(|| json!(ts));
+        let mut meta = json!({
+            "type": self.entry_type,
+            "added": added,
+            "added_ts": added_ts,
+            "updated": now,
+            "updated_ts": ts,
+            "size": self.yaml.len(),
+            "nodes": self.nodes,
+            "warnings": self.warnings,
+            "source": self.source,
+        });
+        if let Some(url) = &self.stored_url {
+            meta["url"] = json!(url);
         }
+        meta
     }
-    reg
 }
 
-/// Список платных профилей для фронта (реестр без приватного URL подписок).
-pub fn paid_profiles_list() -> Value {
-    public_registry(read_registry())
-}
-
-/// Безопасное имя файла профиля: из стема исходника, только [a-z0-9_-].
-/// Пустой результат → «profile».
-fn sanitize_profile_file(stem: &str) -> String {
-    let s: String = stem
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
-        .collect();
-    let s = s.trim_matches('-').to_string();
-    if s.is_empty() { "profile".to_string() } else { s }
-}
-
-/// Канонические имена платных YAML-каналов (21.11.26: имя канала = метод,
-/// переименование руками убрано): «Платная подписка», дубль → «Платная
-/// подписка 2» по порядку реестра. Идемпотентно, вызывается из ensure —
-/// юзерские имена не переживают запуск.
-/// Единственный yaml-профиль реестра — кандидат на автовыбор платного канала
-/// (редизайн 08.12.26 завёл channels.json с пустым paid_profile и не засеял
-/// его из старого реестра: профиль есть, а карточка «Платный» пуста).
-fn single_paid_yaml(reg: &Value) -> Option<String> {
-    let mut found: Vec<String> = Vec::new();
-    if let Some(profiles) = reg["profiles"].as_array() {
-        for p in profiles {
-            if let Some(f) = p["file"].as_str() {
-                if !f.starts_with("__") && (f.ends_with(".yaml") || f.ends_with(".yml")) {
-                    found.push(f.to_string());
-                }
-            }
+fn prepare_subscription_input(
+    raw_input: &str,
+    exclude_channel_id: Option<&str>,
+) -> Result<PreparedSubscription, String> {
+    let input = classify_subscription_input(raw_input)?;
+    match input {
+        SubscriptionInput::RemoteUrl(url) => {
+            validate_subscription_url(&url)?;
+            let (build, masked) = build_subscription_profile(&url, exclude_channel_id)?;
+            Ok(PreparedSubscription {
+                yaml: build.yaml,
+                nodes: build.nodes,
+                warnings: build.warnings,
+                source: masked,
+                entry_type: "subscription",
+                stored_url: Some(url),
+                log_origin: "по ссылке",
+            })
         }
-    }
-    if found.len() == 1 { found.into_iter().next() } else { None }
-}
-
-/// Если yaml в реестре ровно один, а привязки paid нет — засеять её этим
-/// файлом (v2: ячейка paid с config.paid_profile; нет ячейки — создаём её).
-/// Существующие привязки не трогаем.
-fn paid_profile_seed_single_selection() {
-    let Some(file) = single_paid_yaml(&read_registry()) else {
-        return;
-    };
-    let st = crate::channels::load_state();
-    let paid_ids: Vec<String> = crate::channels::instance_ids(&st)
-        .into_iter()
-        .filter(|id| {
-            crate::channels::instance_kind_in(&st, id).as_deref() == Some(crate::channels::PAID)
-        })
-        .collect();
-    if paid_ids.is_empty() {
-        let _ = crate::channels::add_instance(
-            crate::channels::PAID,
-            crate::channels::title_of(crate::channels::PAID),
-            json!({ "paid_profile": file }),
-        );
-        return;
-    }
-    for id in paid_ids {
-        if crate::channels::instance_config_in(&st, &id, "paid_profile")
-            .trim()
-            .is_empty()
-        {
-            let _ = crate::channels::bind_config(&id, "paid_profile", &file);
-            return;
+        SubscriptionInput::OfflineBody {
+            decoded,
+            source_label,
+            entry_type,
+        } => {
+            let build = crate::subscription::build_profile(&decoded)?;
+            mihomo_validate_profile(&build.yaml)?;
+            Ok(PreparedSubscription {
+                yaml: build.yaml,
+                nodes: build.nodes,
+                warnings: build.warnings,
+                source: source_label,
+                entry_type,
+                stored_url: None,
+                log_origin: "из",
+            })
         }
     }
 }
 
-pub fn paid_names_canonicalize(app: &AppHandle) {
-    let mut reg = read_registry();
-    let mut n = 0u32;
-    let mut changed = false;
-    if let Some(profiles) = reg["profiles"].as_array_mut() {
-        for p in profiles.iter_mut() {
-            // Подписки (type: "subscription") и URI-каналы (type: "uri")
-            // сохраняют своё имя/тип — их переименование делает пользователь.
-            if matches!(
-                p.get("type").and_then(|v| v.as_str()),
-                Some("subscription") | Some("uri")
-            ) {
-                continue;
-            }
-            // Платные — записи с файловым id (не «__…»). У старых миграций
-            // type может отсутствовать (смоук 21.11: paid_source остался без
-            // канона) — критерий по id, не по type.
-            let is_paid = p["file"].as_str()
-                .map(|f| !f.starts_with("__") && (f.ends_with(".yaml") || f.ends_with(".yml")))
-                .unwrap_or(false);
-            if is_paid {
-                // Legacy-миграции могли не записать type (paid_source без type
-                // молча выпадал из UI-фильтра e.type === "yaml").
-                if p.get("type").and_then(|v| v.as_str()) != Some("yaml") {
-                    p["type"] = json!("yaml");
-                    changed = true;
-                }
-                n += 1;
-                let canon = if n == 1 {
-                    String::from("Платная подписка")
-                } else {
-                    format!("Платная подписка {}", n)
-                };
-                if p["name"].as_str() != Some(&canon) {
-                    p["name"] = json!(canon);
-                    changed = true;
-                }
-            }
-        }
-    }
-    if changed {
-        let _ = write_registry(&reg);
-        emit_log(app, "Имена платных каналов приведены к канону метода («Платная подписка»).".into());
-    }
-}
-
-/// Добавление канала юзера: копия YAML-профиля в AppData (личное не должно
-/// зависеть от внешнего пути — юзер может удалить исходник), лёгкая валидация
-/// «это похоже на профиль clash/mihomo», регистрация в реестре. ИМЯ канала —
-/// канон метода (21.11.26: переименование руками убрано, имя задаёт код).
-pub fn paid_profile_add(src: &str, app: &AppHandle) -> Result<Value, String> {
-    let text = std::fs::read_to_string(src)
-        .map_err(|e| format!("не прочитать {}: {}", src, e))?;
+fn prepare_subscription_yaml_file(path: &str) -> Result<PreparedSubscription, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("не прочитать {}: {}", path, e))?;
     let looks_like_profile = ["proxies:", "proxy-providers:", "proxy-groups:"]
         .iter()
         .any(|k| text.contains(k));
@@ -437,102 +490,371 @@ pub fn paid_profile_add(src: &str, app: &AppHandle) -> Result<Value, String> {
             "Файл не похож на профиль mihomo/clash: нет секций proxies / proxy-providers / proxy-groups",
         ));
     }
-    let stem = std::path::Path::new(src)
-        .file_stem()
+    mihomo_validate_profile(&text)?;
+    let file_name = std::path::Path::new(path)
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("profile");
-    // Имя канала — канон метода: «Платная подписка», при существующих
-    // платных — следующий свободный номер (счётчик по реестру).
-    let display_name = {
-        let reg = read_registry();
-        let existing: Vec<String> = reg["profiles"].as_array()
-            .map(|arr| arr.iter().filter_map(|p| p["name"].as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let base = String::from("Платная подписка");
-        if !existing.contains(&base) {
-            base
-        } else {
-            let mut n = 2u32;
-            while existing.contains(&format!("{} {}", base, n)) { n += 1; }
-            format!("{} {}", base, n)
-        }
-    };
-    let base = sanitize_profile_file(stem);
-
-    let dir = profiles_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
-    let mut file = String::new();
-    for attempt in 0.. {
-        file = if attempt == 0 {
-            format!("{}.yaml", base)
-        } else {
-            format!("{}_{}.yaml", base, attempt + 1)
-        };
-        if !dir.join(&file).exists() {
-            break;
-        }
-    }
-    let dst = dir.join(&file);
-    std::fs::write(&dst, &text).map_err(|e| format!("не записать {}: {}", dst.display(), e))?;
-
-    let mut reg = read_registry();
-    if let Some(arr) = reg["profiles"].as_array_mut() {
-        arr.push(json!({
-            "name": display_name,
-            "file": file,
-            "type": "yaml",
-            "added": chrono_now_str(),
-            "added_ts": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            "size": text.len(),
-        }));
-    }
-    let was_empty = reg["active"].as_str().unwrap_or("").is_empty();
-    if was_empty {
-        reg["active"] = json!(file);
-    }
-    write_registry(&reg)?;
-    emit_log(app, format!("Канал «{}» добавлен{}.", display_name,
-        if was_empty { " и сделан активным" } else { "" }));
-    Ok(public_registry(reg))
+        .unwrap_or("profile.yaml")
+        .to_string();
+    Ok(PreparedSubscription {
+        yaml: text,
+        nodes: 0,
+        warnings: Vec::new(),
+        source: format!("файл {}", file_name),
+        entry_type: "yaml",
+        stored_url: None,
+        log_origin: "из",
+    })
 }
 
-/// Удаление канала по его id (имени файла в реестре): файл + запись. Если
-/// удалили активный — активным честно становится первый оставшийся (или никого).
-pub fn paid_profile_delete(file_id: &str, app: &AppHandle) -> Result<Value, String> {
-    // Защита мульти-ячеек: профиль, привязанный к живой/настроенной ячейке,
-    // не удаляем — иначе ячейка станет мёртвой без явного решения юзера.
-    let used = crate::channels::instances_using_paid_profile(file_id);
-    if !used.is_empty() {
+fn prepare_subscription_command(
+    input: Option<&str>,
+    path: Option<&str>,
+    exclude_channel_id: Option<&str>,
+) -> Result<PreparedSubscription, String> {
+    let input = input.map(str::trim).unwrap_or("");
+    let path = path.map(str::trim).unwrap_or("");
+    match (input.is_empty(), path.is_empty()) {
+        (false, true) => prepare_subscription_input(input, exclude_channel_id),
+        (true, false) => prepare_subscription_yaml_file(path),
+        (false, false) => Err("Укажи что-то одно: ссылку/содержимое подписки или .yaml-файл".into()),
+        (true, true) => Err("Вставь ссылку/содержимое подписки или выбери .yaml-файл".into()),
+    }
+}
+
+fn emit_subscription_log(app: Option<&AppHandle>, name: &str, sub: &PreparedSubscription, action: &str) {
+    emit_log_opt(
+        app,
+        format!(
+            "Канал «{}»: подписка {} {} {} (узлов: {}{}).",
+            name,
+            action,
+            sub.log_origin,
+            sub.source,
+            sub.nodes,
+            if sub.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(", предупреждений: {}", sub.warnings.len())
+            }
+        ),
+    );
+    for w in &sub.warnings {
+        emit_log_opt(app, format!("Канал «{}»: пропущено — {}", name, w));
+    }
+}
+
+/// Создать платный канал из имени + ссылки/содержимого или .yaml-файла.
+/// Сеть/валидация — ДО создания ячейки; при любой ошибке не остаётся ни
+/// канала, ни файлов подписки.
+pub fn paid_channel_create(
+    name: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+    app: &AppHandle,
+) -> Result<Value, String> {
+    paid_channel_create_inner(name, input, path, Some(app))
+}
+
+fn paid_channel_create_inner(
+    name: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+    app: Option<&AppHandle>,
+) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Имя канала не может быть пустым".into());
+    }
+    let sub = prepare_subscription_command(input, path, None)?;
+    let meta = sub.meta(None);
+    let id = crate::channels::create_paid_channel(name, |id| {
+        write_paid_channel_storage(id, &sub.yaml, &meta)
+    })?;
+    emit_subscription_log(app, name, &sub, "добавлена");
+    Ok(json!({ "id": id, "state": crate::channels::state() }))
+}
+
+/// Заменить подписку существующего платного канала (имя канала сохраняется).
+pub fn paid_channel_replace(
+    id: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+    app: &AppHandle,
+) -> Result<Value, String> {
+    paid_channel_replace_inner(id, input, path, Some(app))
+}
+
+fn paid_channel_replace_inner(
+    id: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+    app: Option<&AppHandle>,
+) -> Result<Value, String> {
+    let kind = crate::channels::instance_kind(id)
+        .ok_or_else(|| format!("канал «{}» не найден", id))?;
+    if kind != crate::channels::PAID {
+        return Err(format!("канал «{}» не является платным", id));
+    }
+    let sub = prepare_subscription_command(input, path, Some(id))?;
+    let previous = read_paid_channel_meta(id);
+    let meta = sub.meta(Some(&previous));
+    write_paid_channel_storage(id, &sub.yaml, &meta)?;
+    crate::stability::reset_on_config_change(id);
+    crate::node_stability::reset(id);
+    let name = crate::channels::instance_name(id);
+    emit_subscription_log(app, &name, &sub, "заменена");
+    Ok(json!({
+        "subscription": paid_channel_public_info(id),
+        "state": crate::channels::state(),
+    }))
+}
+
+/// Обновить подписку канала по сохранённой ссылке (живой канал не трогаем —
+/// новый профиль подхватится при перезапуске канала).
+pub fn paid_channel_refresh(id: &str, app: &AppHandle) -> Result<Value, String> {
+    paid_channel_refresh_inner(id, Some(app))
+}
+
+fn paid_channel_refresh_inner(id: &str, app: Option<&AppHandle>) -> Result<Value, String> {
+    let kind = crate::channels::instance_kind(id)
+        .ok_or_else(|| format!("канал «{}» не найден", id))?;
+    if kind != crate::channels::PAID {
+        return Err(format!("канал «{}» не является платным", id));
+    }
+    let meta = read_paid_channel_meta(id);
+    let entry_type = meta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if entry_type == "uri" {
         return Err(format!(
-            "профиль используется ячейками: {} — отвяжи их (смени профиль или удали ячейки)",
-            used.join(", ")
+            "Канал «{}» добавлен из URI-ссылки — обновлять нечего (сети у него нет)",
+            crate::channels::instance_name(id)
         ));
     }
-    let reg = read_registry();
-    let profiles = reg["profiles"].as_array().ok_or("Реестр каналов повреждён")?;
-    let found = profiles.iter()
-        .find(|p| p["file"].as_str() == Some(file_id))
-        .ok_or_else(|| format!("Канал «{}» не найден в списке", file_id))?;
-    let gone_file = found["file"].as_str().unwrap_or("").to_string();
-    let gone_name = found["name"].as_str().unwrap_or("").to_string();
-    let active = reg["active"].as_str().unwrap_or("").to_string();
-
-    let mut reg = reg;
-    let profiles = reg["profiles"].as_array_mut().ok_or("Реестр каналов повреждён")?;
-    profiles.retain(|p| p["file"].as_str() != Some(file_id));
-    // Файл удалённого — в мусор (личные данные юзера не должны переживать его выбор).
-    let _ = std::fs::remove_file(profiles_dir().join(&gone_file));
-    // Активный удалён? → первый оставшийся, иначе пусто.
-    if active == gone_file {
-        reg["active"] = json!(profiles.first().and_then(|p| p["file"].as_str()).unwrap_or(""));
+    if entry_type != "subscription" {
+        return Err(format!(
+            "Канал «{}» не является подпиской по ссылке — замени подписку вручную",
+            crate::channels::instance_name(id)
+        ));
     }
-    write_registry(&reg)?;
-    emit_log(app, format!("Канал «{}» удалён.", gone_name));
-    Ok(public_registry(reg))
+    let raw_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| String::from("у канала не сохранена ссылка подписки"))?
+        .to_string();
+    let url = crate::happ_crypt::normalize_subscription_input(&raw_url)?;
+    let (build, masked) = build_subscription_profile(&url, Some(id))?;
+    let sub = PreparedSubscription {
+        yaml: build.yaml,
+        nodes: build.nodes,
+        warnings: build.warnings,
+        source: masked,
+        entry_type: "subscription",
+        stored_url: None,
+        log_origin: "по ссылке",
+    };
+    let mut next_meta = sub.meta(Some(&meta));
+    next_meta["url"] = json!(url);
+    write_paid_channel_storage(id, &sub.yaml, &next_meta)?;
+    let name = crate::channels::instance_name(id);
+    emit_subscription_log(app, &name, &sub, "обновлена");
+    Ok(json!({
+        "subscription": paid_channel_public_info(id),
+        "state": crate::channels::state(),
+    }))
+}
+
+fn legacy_entry_is_paid(entry: &Value) -> bool {
+    entry
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(|f| !f.starts_with("__") && (f.ends_with(".yaml") || f.ends_with(".yml")))
+        .unwrap_or(false)
+}
+
+fn legacy_meta_for_entry(entry: Option<&Value>) -> Value {
+    let Some(entry) = entry else {
+        return json!({
+            "type": "yaml",
+            "added": chrono_now_str(),
+            "added_ts": now_unix(),
+            "updated": chrono_now_str(),
+            "updated_ts": now_unix(),
+            "size": 0,
+            "nodes": 0,
+            "warnings": [],
+            "source": "файл .yaml",
+        });
+    };
+    let mut meta = entry.clone();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("name");
+        obj.remove("file");
+    }
+    meta
+}
+
+fn create_migrated_paid_channel(base_name: &str, yaml: &str, meta: &Value) -> Result<String, String> {
+    let base = if base_name.trim().is_empty() {
+        "Платная подписка"
+    } else {
+        base_name.trim()
+    };
+    for n in 0..50u32 {
+        let candidate = if n == 0 {
+            base.to_string()
+        } else {
+            format!("{} {}", base, n + 1)
+        };
+        let yaml_owned = yaml.to_string();
+        let meta_owned = meta.clone();
+        match crate::channels::create_paid_channel(&candidate, |id| {
+            write_paid_channel_storage(id, &yaml_owned, &meta_owned)
+        }) {
+            Ok(id) => return Ok(id),
+            Err(e) if e.contains("уже есть") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!("не удалось подобрать уникальное имя для канала «{}»", base))
+}
+
+/// Перенести старые платные профили (`paid_profile` в channels.json и
+/// paid_profiles.json/paid_profiles/) в per-channel хранилище. Идемпотентно:
+/// очищает старый ключ config и убирает платные записи из рабочего реестра
+/// (бэкап — paid_profiles.v1.bak.json), сохраняя встроенные __-записи.
+pub fn migrate_paid_channels(app: &AppHandle) {
+    migrate_paid_channels_inner(Some(app));
+}
+
+fn migrate_paid_channels_inner(app: Option<&AppHandle>) {
+    let mut reg = read_registry();
+    let legacy_entries: Vec<Value> = reg["profiles"]
+        .as_array()
+        .map(|arr| arr.iter().filter(|p| legacy_entry_is_paid(p)).cloned().collect())
+        .unwrap_or_default();
+    let st = crate::channels::load_state();
+    let paid_ids: Vec<String> = crate::channels::instance_ids(&st)
+        .into_iter()
+        .filter(|id| crate::channels::instance_kind_in(&st, id).as_deref() == Some(crate::channels::PAID))
+        .collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for id in &paid_ids {
+        let legacy_file = crate::channels::instance_config_in(&st, id, "paid_profile");
+        if legacy_file.trim().is_empty() {
+            continue;
+        }
+        let file = legacy_file.trim().to_string();
+        used.insert(file.clone());
+        let dst_ready = paid_channel_ready(id);
+        if !dst_ready {
+            let src = paid_profiles_dir().join(&file);
+            match std::fs::read_to_string(&src) {
+                Ok(yaml) => {
+                    let entry = legacy_entries
+                        .iter()
+                        .find(|p| p["file"].as_str() == Some(file.as_str()));
+                    let meta = legacy_meta_for_entry(entry);
+                    if let Err(e) = write_paid_channel_storage(id, &yaml, &meta) {
+                        emit_log_opt(app, format!("Миграция подписки «{}» не удалась: {}", file, e));
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    emit_log_opt(app, format!(
+                        "Старый платный профиль «{}» не найден для канала «{}»: {}",
+                        file, crate::channels::instance_name(id), e
+                    ));
+                }
+            }
+        }
+        if let Err(e) = crate::channels::replace_instance_config(id, json!({})) {
+            emit_log_opt(app, format!("Не удалось очистить старый paid_profile у «{}»: {}", id, e));
+        } else {
+            crate::stability::reset_on_config_change(id);
+            crate::node_stability::reset(id);
+        }
+    }
+
+    // Неиспользуемые старые профили не теряем — становятся отдельными каналами.
+    for entry in &legacy_entries {
+        let file = entry["file"].as_str().unwrap_or("");
+        if file.is_empty() || used.contains(file) {
+            continue;
+        }
+        let src = paid_profiles_dir().join(file);
+        let Ok(yaml) = std::fs::read_to_string(&src) else { continue };
+        let name = entry["name"].as_str().unwrap_or("Платная подписка");
+        let meta = legacy_meta_for_entry(Some(entry));
+        match create_migrated_paid_channel(name, &yaml, &meta) {
+            Ok(id) => {
+                used.insert(file.to_string());
+                emit_log_opt(app, format!(
+                    "Старый платный профиль «{}» перенесён в канал «{}».",
+                    file,
+                    crate::channels::instance_name(&id)
+                ));
+            }
+            Err(e) => {
+                emit_log_opt(app, format!("Не удалось перенести старый профиль «{}»: {}", file, e));
+            }
+        }
+    }
+
+    // Самый старый paid_source.yaml (до появления реестра).
+    let any_paid_ready = crate::channels::load_state()
+        .get("instances")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().any(|(id, _)| paid_channel_ready(id)))
+        .unwrap_or(false);
+    let old_paid = proxy_dir().join("paid_source.yaml");
+    if legacy_entries.is_empty() && !any_paid_ready && old_paid.exists() {
+        let old_str = old_paid.to_string_lossy().to_string();
+        match prepare_subscription_yaml_file(&old_str) {
+            Ok(sub) => {
+                let meta = sub.meta(None);
+                match crate::channels::create_paid_channel(crate::channels::title_of(crate::channels::PAID), |id| {
+                    write_paid_channel_storage(id, &sub.yaml, &meta)
+                }) {
+                    Ok(id) => {
+                        emit_log_opt(app, format!(
+                            "Прежний платный профиль перенесён в канал «{}».",
+                            crate::channels::instance_name(&id)
+                        ));
+                        let backup = proxy_dir().join("paid_source.v1.bak.yaml");
+                        if !backup.exists() {
+                            let _ = std::fs::rename(&old_paid, &backup);
+                        }
+                    }
+                    Err(e) => emit_log_opt(app, format!("Миграция старого платного профиля не удалась: {}", e)),
+                }
+            }
+            Err(e) => emit_log_opt(app, format!("Миграция старого платного профиля не удалась: {}", e)),
+        }
+    }
+
+    // Рабочий реестр больше не хранит платные записи: только встроенные __-записи.
+    let any_cleared = paid_ids.iter().any(|id| {
+        !crate::channels::instance_config_in(&st, id, "paid_profile").trim().is_empty()
+    });
+    if any_cleared || !legacy_entries.is_empty() {
+        if let Some(arr) = reg["profiles"].as_array_mut() {
+            let before = arr.len();
+            arr.retain(|p| !legacy_entry_is_paid(p));
+            if arr.len() != before {
+                let backup = proxy_dir().join("paid_profiles.v1.bak.json");
+                if !backup.exists() {
+                    if let Ok(text) = std::fs::read_to_string(registry_file()) {
+                        let _ = std::fs::write(&backup, text);
+                    }
+                }
+                if let Err(e) = write_registry(&reg) {
+                    emit_log_opt(app, format!("Не удалось очистить платные записи реестра: {}", e));
+                }
+            }
+        }
+    }
 }
 
 // ===================== Подписки по ссылке (HAPP / URI / YAML) =====================
@@ -542,6 +864,10 @@ pub fn paid_profile_delete(file_id: &str, app: &AppHandle) -> Result<Value, Stri
 
 const SUBSCRIPTION_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 30;
+const DIRECT_CONNECT_TIMEOUT_SECS: u64 = 8;
+const CHANNEL_CONNECT_TIMEOUT_SECS: u64 = 15;
+const FETCH_TOTAL_BUDGET_SECS: u64 = 40;
+const FETCH_MIN_REMAINING_SECS: u64 = 2;
 
 /// Маскированный вид URL подписки для логов/статусов: только схема и хост.
 pub fn mask_subscription_url(raw: &str) -> String {
@@ -625,6 +951,29 @@ impl FetchTransport {
     }
 }
 
+/// Одна реально выполненная попытка скачивания — для честного отчёта.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub label: String,
+    pub duration_ms: u128,
+    pub outcome: String,
+}
+
+/// Транспорт, который не пробовали, и причина (мёртвый процесс/порт,
+/// непокрытый hostlist, исчерпанный бюджет).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRecord {
+    pub label: String,
+    pub reason: String,
+}
+
+/// План скачивания: что попробуем по порядку и что осознанно пропущено.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FetchPlan {
+    pub candidates: Vec<FetchTransport>,
+    pub skipped: Vec<SkippedRecord>,
+}
+
 /// Хост — локальный/приватный? Такой адрес не гоняем через сторонние каналы.
 fn host_is_local_or_private(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
@@ -657,68 +1006,172 @@ const FETCH_KIND_ORDER: [&str; 7] = [
 /// Максимум фолбэк-каналов после Direct (иначе fetch висит минутами).
 const FETCH_MAX_CHANNELS: usize = 3;
 
+/// Таймауты одной попытки: (connect, total) с учётом остатка общего бюджета.
+/// None — остаток меньше 2 с, дальше пробовать бессмысленно.
+fn attempt_timeouts(
+    is_direct: bool,
+    remaining: std::time::Duration,
+) -> Option<(std::time::Duration, std::time::Duration)> {
+    if remaining < std::time::Duration::from_secs(FETCH_MIN_REMAINING_SECS) {
+        return None;
+    }
+    let connect_cap = std::time::Duration::from_secs(if is_direct {
+        DIRECT_CONNECT_TIMEOUT_SECS
+    } else {
+        CHANNEL_CONNECT_TIMEOUT_SECS
+    });
+    let total_cap = std::time::Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS);
+    Some((connect_cap.min(remaining), total_cap.min(remaining)))
+}
+
 /// Чистое ядро выбора транспортов (тестируется без живого состояния).
-/// `live` — (id, kind, paid_profile, порт) живых mihomo-инстансов; `dpi_port` —
-/// живой bound-порт DPI-канала (None = DPI не поднят).
+/// `live` — (id, kind, порт) живых mihomo-инстансов; `dpi_port` —
+/// живой bound-порт DPI-канала (None = DPI не поднят); `dpi_coverage` —
+/// покрывает ли активный DPI-профиль host домена подписки.
 fn candidates_core(
     target: &url::Url,
-    live: &[(String, String, String, u16)],
+    live: &[(String, String, u16)],
     dpi_port: Option<u16>,
-    exclude_profile_file: Option<&str>,
-) -> Vec<FetchTransport> {
-    let mut out = vec![FetchTransport::Direct];
+    exclude_channel_id: Option<&str>,
+    dpi_coverage: crate::dpi_channel::DpiHostCoverage,
+) -> FetchPlan {
+    let mut plan = FetchPlan {
+        candidates: vec![FetchTransport::Direct],
+        skipped: Vec::new(),
+    };
     let host = target.host_str().unwrap_or("");
     // Локальный адрес или незашифрованный http (URL с токеном!) — только Direct.
     if host_is_local_or_private(host) || target.scheme() != "https" {
-        return out;
+        return plan;
     }
+    let mut channels: Vec<FetchTransport> = Vec::new();
     for kind in FETCH_KIND_ORDER {
-        if out.len() > FETCH_MAX_CHANNELS {
-            break;
-        }
         if kind == crate::channels::DPI {
-            if let Some(port) = dpi_port {
-                out.push(FetchTransport::Channel {
-                    id: String::from(crate::channels::DPI),
-                    port,
-                    socks: true,
-                });
+            use crate::dpi_channel::DpiHostCoverage;
+            match dpi_coverage {
+                DpiHostCoverage::Global | DpiHostCoverage::Matched => match dpi_port {
+                    Some(port) => {
+                        channels.push(FetchTransport::Channel {
+                            id: String::from(crate::channels::DPI),
+                            port,
+                            socks: true,
+                        });
+                    }
+                    None => {
+                        plan.skipped.push(SkippedRecord {
+                            label: format!("через канал «{}»", crate::channels::title_of(crate::channels::DPI)),
+                            reason: String::from("канал не запущен"),
+                        });
+                    }
+                },
+                DpiHostCoverage::NotCovered => {
+                    plan.skipped.push(SkippedRecord {
+                        label: format!("через канал «{}»", crate::channels::title_of(crate::channels::DPI)),
+                        reason: format!(
+                            "работает только по hostlist, домен {} не покрыт",
+                            host
+                        ),
+                    });
+                }
+                DpiHostCoverage::Unknown => {
+                    plan.skipped.push(SkippedRecord {
+                        label: format!("через канал «{}»", crate::channels::title_of(crate::channels::DPI)),
+                        reason: format!(
+                            "не подтверждено, что текущий профиль покрывает домен {}",
+                            host
+                        ),
+                    });
+                }
             }
             continue;
         }
-        for (id, k, paid_profile, port) in live {
+        for (id, k, port) in live {
             if k != kind {
                 continue;
             }
-            // Само-петля при refresh: ячейка, привязанная к обновляемому профилю,
-            // качает подписку через конфиг, который мы и перезаписываем.
+            // Само-петля при refresh: сам обновляемый канал качает подписку
+            // через конфиг, который мы и перезаписываем.
             if kind == crate::channels::PAID
-                && exclude_profile_file.is_some_and(|f| !f.is_empty() && paid_profile == f)
+                && exclude_channel_id.is_some_and(|cid| !cid.is_empty() && id == cid)
             {
+                plan.skipped.push(SkippedRecord {
+                    label: format!("через канал «{}»", crate::channels::instance_name(id)),
+                    reason: String::from("обновляемый канал (само-петля)"),
+                });
                 continue;
             }
-            out.push(FetchTransport::Channel { id: id.clone(), port: *port, socks: false });
+            channels.push(FetchTransport::Channel { id: id.clone(), port: *port, socks: false });
         }
     }
-    out.truncate(FETCH_MAX_CHANNELS + 1);
-    out
+    for (idx, transport) in channels.into_iter().enumerate() {
+        if idx < FETCH_MAX_CHANNELS {
+            plan.candidates.push(transport);
+        } else {
+            plan.skipped.push(SkippedRecord {
+                label: transport.label(),
+                reason: String::from("не поместился в лимит фолбэк-каналов"),
+            });
+        }
+    }
+    plan
 }
 
 /// Транспорты скачивания подписки по текущему живому состоянию каналов.
+/// Живость процесса снимается под коротким lock CHANNEL, проверка порта
+/// (TCP connect) идёт уже вне lock. Учитываются только универсальные
+/// туннели (`EgressScope::UniversalTunnel`); DPI проверяется отдельно по
+/// покрытию hostlist активного профиля.
 pub fn subscription_proxy_candidates(
     target: &url::Url,
-    exclude_profile_file: Option<&str>,
-) -> Vec<FetchTransport> {
+    exclude_channel_id: Option<&str>,
+) -> FetchPlan {
+    let host = target.host_str().unwrap_or("");
+    if host_is_local_or_private(host) || target.scheme() != "https" {
+        return FetchPlan {
+            candidates: vec![FetchTransport::Direct],
+            skipped: Vec::new(),
+        };
+    }
+    // Снимок живых инстансов: только id/port/is_alive, lock отпускаем сразу.
+    let mut snapshot: Vec<(String, u16, bool)> = match CHANNEL.lock() {
+        Ok(g) => g
+            .instances
+            .iter()
+            .map(|(id, i)| (id.clone(), i.port, i.proc.is_alive()))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    snapshot.sort_by(|a, b| a.0.cmp(&b.0));
     let st = crate::channels::load_state();
-    let live: Vec<(String, String, String, u16)> = live_instance_ids()
-        .into_iter()
-        .filter_map(|id| {
-            let kind = crate::channels::instance_kind_in(&st, &id)?;
-            let paid = crate::channels::instance_config_in(&st, &id, "paid_profile");
-            let port = instance_port(&id)?;
-            Some((id, kind, paid, port))
-        })
-        .collect();
+    let mut live: Vec<(String, String, u16)> = Vec::new();
+    let mut pre_skipped: Vec<SkippedRecord> = Vec::new();
+    for (id, port, alive) in snapshot {
+        let Some(kind) = crate::channels::instance_kind_in(&st, &id) else {
+            continue;
+        };
+        let Some(desc) = crate::channels::descriptor(&kind) else {
+            continue;
+        };
+        if desc.egress_scope != crate::channels::EgressScope::UniversalTunnel {
+            continue;
+        }
+        let label = format!("через канал «{}»", crate::channels::instance_name(&id));
+        if !alive {
+            pre_skipped.push(SkippedRecord {
+                label,
+                reason: String::from("процесс не запущен"),
+            });
+            continue;
+        }
+        if !port_alive(port) {
+            pre_skipped.push(SkippedRecord {
+                label,
+                reason: format!("порт {} не отвечает", port),
+            });
+            continue;
+        }
+        live.push((id, kind, port));
+    }
     let dpi_port = {
         let s = crate::dpi_channel::status_json();
         if s["running"].as_bool().unwrap_or(false) {
@@ -727,7 +1180,11 @@ pub fn subscription_proxy_candidates(
             None
         }
     };
-    candidates_core(target, &live, dpi_port, exclude_profile_file)
+    let dpi_coverage = crate::dpi_channel::dpi_host_coverage(host);
+    let mut plan = candidates_core(target, &live, dpi_port, exclude_channel_id, dpi_coverage);
+    pre_skipped.append(&mut plan.skipped);
+    plan.skipped = pre_skipped;
+    plan
 }
 
 /// Почему попытку стоит повторить через другой транспорт.
@@ -743,11 +1200,13 @@ fn fetch_subscription_once(
     raw_url: &str,
     u: &url::Url,
     transport: &FetchTransport,
+    connect_timeout: std::time::Duration,
+    total_timeout: std::time::Duration,
 ) -> Result<String, FetchFailure> {
     let masked = mask_subscription_url(raw_url);
     let mut builder = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
-        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(total_timeout)
+        .connect_timeout(connect_timeout)
         .user_agent("HAPP/2.14.0");
     builder = match transport {
         FetchTransport::Direct => builder.no_proxy(),
@@ -823,76 +1282,218 @@ fn fetch_subscription_once(
     }
 }
 
-/// Скачать тело подписки: Direct первым, затем живые каналы (только при
-/// транспортной ошибке/403/451). Тело может быть зашифровано AES-128-GCM
+/// Короткая (≤500 мс) read-only диагностика mihomo-канала после транспортной
+/// ошибки: какая нода выбрана в группе и её последняя задержка. Не заменяет
+/// исходную ошибку и не задерживает фолбэк.
+fn mihomo_diagnostic_summary(value: &Value) -> Option<String> {
+    let proxies = value.get("proxies")?.as_object()?;
+    for group in ["PROTON", "AWG WARP", "ВЫХОД"] {
+        let Some(group_value) = proxies.get(group) else {
+            continue;
+        };
+        let Some(now) = group_value.get("now").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let delay = proxies
+            .get(now)
+            .and_then(|p| p.get("history"))
+            .and_then(|h| h.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|last| last.get("delay"))
+            .and_then(|d| d.as_u64());
+        return Some(match delay {
+            Some(delay) => format!(
+                "группа «{}» выбрала «{}», последняя задержка {} мс",
+                group, now, delay
+            ),
+            None => format!(
+                "группа «{}» выбрала «{}», истории задержки нет",
+                group, now
+            ),
+        });
+    }
+    None
+}
+
+fn diagnose_mihomo_channel(id: &str, port: u16) {
+    let api_port = instance_api_port(id).unwrap_or_else(|| crate::channels::api_port(port));
+    let url = format!("http://127.0.0.1:{}/proxies", api_port);
+    let client = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(500))
+        .connect_timeout(std::time::Duration::from_millis(250))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            log::info!("Подписка: диагностика канала «{}» недоступна: {}", id, e);
+            return;
+        }
+    };
+    match client
+        .get(&url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<Value>())
+    {
+        Ok(value) => match mihomo_diagnostic_summary(&value) {
+            Some(summary) => log::info!(
+                "Подписка: диагностика mihomo-канала «{}» (API {}): {}",
+                id,
+                api_port,
+                summary
+            ),
+            None => log::info!(
+                "Подписка: диагностика mihomo-канала «{}» (API {}): группы PROTON/AWG WARP/ВЫХОД не найдены",
+                id,
+                api_port
+            ),
+        },
+        Err(e) => log::info!(
+            "Подписка: диагностика mihomo-канала «{}» (API {}) не удалась: {}",
+            id,
+            api_port,
+            e.without_url()
+        ),
+    }
+}
+
+/// Полный текст отказа: попытки, пропуски и что делать дальше. Никаких
+/// сырых URL/токенов — только маскированный URL и уже очищенные причины.
+fn format_fetch_failure(
+    masked: &str,
+    host: &str,
+    attempts: &[AttemptRecord],
+    skipped: &[SkippedRecord],
+) -> String {
+    let mut lines = vec![format!(
+        "не скачать подписку {} — ни один транспорт не подключился.",
+        masked
+    )];
+    lines.push(String::from("Пробовали:"));
+    if attempts.is_empty() {
+        lines.push(String::from("  (попыток не было)"));
+    } else {
+        for attempt in attempts {
+            let cap = if attempt.label == "напрямую" {
+                DIRECT_CONNECT_TIMEOUT_SECS
+            } else {
+                CHANNEL_CONNECT_TIMEOUT_SECS
+            };
+            lines.push(format!(
+                "  {} ({:.1} с): {}",
+                attempt.label, cap as f64, attempt.outcome
+            ));
+        }
+    }
+    if !skipped.is_empty() {
+        lines.push(String::from("Пропущено:"));
+        for item in skipped {
+            lines.push(format!("  {}: {}", item.label, item.reason));
+        }
+    }
+    lines.push(String::from("Что делать:"));
+    lines.push(String::from(
+        "  1. Включи рабочий туннельный канал (платный / WG / WARP / AWG / Psiphon) и повтори.",
+    ));
+    lines.push(String::from(
+        "  2. Либо импортируй подписку оффлайн: вставь содержимое (base64, YAML или список vless://…) или укажи .yaml-файл.",
+    ));
+    lines.push(format!(
+        "  3. Если хочешь скачать через DPI-обход — добавь домен {} в hostlist выбранного DPI-профиля (если сайт блокируется по SNI, а не по IP).",
+        host
+    ));
+    lines.join("\n")
+}
+
+/// Скачать тело подписки: Direct первым, затем живые универсальные каналы
+/// (только при транспортной ошибке/403/451). Общий бюджет ограничен
+/// FETCH_TOTAL_BUDGET_SECS; каждая попытка получает свои connect/total
+/// таймауты от остатка. Тело может быть зашифровано AES-128-GCM
 /// (HAPP `Encrypt-Tag` + `?key=keyNN`) — тогда расшифровываем.
-fn fetch_subscription(raw_url: &str, exclude_profile_file: Option<&str>) -> Result<String, String> {
+fn fetch_subscription(raw_url: &str, exclude_channel_id: Option<&str>) -> Result<String, String> {
     let u = validate_subscription_url(raw_url)?;
     let masked = mask_subscription_url(raw_url);
-    let candidates = subscription_proxy_candidates(&u, exclude_profile_file);
-    if candidates.len() > 1 {
+    let host = u.host_str().unwrap_or("").to_string();
+    let mut plan = subscription_proxy_candidates(&u, exclude_channel_id);
+    if plan.candidates.len() > 1 {
         log::info!(
             "Подписка {}: порядок транспортов: {}",
             masked,
-            candidates
+            plan.candidates
                 .iter()
                 .map(|t| t.label())
                 .collect::<Vec<_>>()
                 .join(" → ")
         );
     }
-    let mut last: Option<String> = None;
+    for item in &plan.skipped {
+        log::info!("Подписка {}: пропущен {}: {}", masked, item.label, item.reason);
+    }
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(FETCH_TOTAL_BUDGET_SECS);
+    let mut attempts: Vec<AttemptRecord> = Vec::new();
+    let candidates = plan.candidates.clone();
     for (idx, transport) in candidates.iter().enumerate() {
-        match fetch_subscription_once(raw_url, &u, transport) {
+        let remaining = budget.saturating_sub(started.elapsed());
+        let is_direct = *transport == FetchTransport::Direct;
+        let Some((connect_timeout, total_timeout)) = attempt_timeouts(is_direct, remaining) else {
+            for skipped_transport in &candidates[idx..] {
+                let record = SkippedRecord {
+                    label: skipped_transport.label(),
+                    reason: String::from("общий лимит ожидания исчерпан"),
+                };
+                log::info!("Подписка {}: пропущен {}: {}", masked, record.label, record.reason);
+                plan.skipped.push(record);
+            }
+            break;
+        };
+        let t0 = std::time::Instant::now();
+        match fetch_subscription_once(raw_url, &u, transport, connect_timeout, total_timeout) {
             Ok(body) => {
-                if *transport != FetchTransport::Direct {
+                if !is_direct {
                     log::info!("Подписка {} скачана {}", masked, transport.label());
                 }
                 return Ok(body);
             }
-            Err(FetchFailure::Fatal(e)) => return Err(e),
+            Err(FetchFailure::Fatal(e)) => {
+                attempts.push(AttemptRecord {
+                    label: transport.label(),
+                    duration_ms: t0.elapsed().as_millis(),
+                    outcome: e.clone(),
+                });
+                log::warn!("Подписка {}: фатальная ошибка {}: {}", masked, transport.label(), e);
+                return Err(e);
+            }
             Err(FetchFailure::Transport(e)) => {
-                let has_next = idx + 1 < candidates.len();
-                if has_next {
-                    log::info!(
-                        "Подписка {}: {} не удалось ({}) — пробую следующий транспорт",
-                        masked,
-                        transport.label(),
-                        e
-                    );
-                } else {
-                    log::info!(
-                        "Подписка {}: {} не удалось ({}); других транспортов нет",
-                        masked,
-                        transport.label(),
-                        e
-                    );
-                }
-                last = Some(e);
-            }
-        }
-    }
-    match last {
-        Some(e) => {
-            // Единственный транспорт Direct (живых каналов нет) — честная
-            // подсказка, что делать: подписка обычно блокируется без обхода.
-            if candidates.len() == 1 && candidates[0] == FetchTransport::Direct {
-                Err(format!(
-                    "{} (напрямую недоступно — включи канал и повтори, тогда подписка скачается через него)",
+                let label = transport.label();
+                attempts.push(AttemptRecord {
+                    label: label.clone(),
+                    duration_ms: t0.elapsed().as_millis(),
+                    outcome: e.clone(),
+                });
+                log::info!(
+                    "Подписка {}: {} не удалось за {} мс ({})",
+                    masked,
+                    label,
+                    t0.elapsed().as_millis(),
                     e
-                ))
-            } else {
-                Err(e)
+                );
+                if let FetchTransport::Channel { id, port, socks: false } = transport {
+                    diagnose_mihomo_channel(id, *port);
+                }
             }
         }
-        None => Err(format!("не скачать подписку {}: нет доступных транспортов", masked)),
     }
+    let report = format_fetch_failure(&masked, &host, &attempts, &plan.skipped);
+    log::warn!("Подписка {}: {}", masked, report);
+    Err(report)
 }
 
 /// Валидация профиля реальным ядром `mihomo -t -f <tmp>` до записи в реестр.
 fn mihomo_validate_profile(text: &str) -> Result<(), String> {
     let exe = process::runtime_file(MIHOMO_EXE)?;
-    let dir = profiles_dir();
+    let dir = paid_profiles_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
     let tmp = dir.join(format!(".validate_{}.yaml", std::process::id()));
@@ -919,20 +1520,6 @@ fn mihomo_validate_profile(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Атомарная запись YAML профиля в profiles_dir (tmp → replace).
-fn write_profile_atomic(file: &str, text: &str) -> Result<(), String> {
-    let dir = profiles_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
-    let target = dir.join(file);
-    let tmp = dir.join(format!("{}.tmp", file));
-    std::fs::write(&tmp, text)
-        .map_err(|e| format!("не записать {}: {}", tmp.display(), e))?;
-    crate::atomic_file::replace(&tmp, &target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -940,50 +1527,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn subscription_display_name(reg: &Value) -> String {
-    let existing: Vec<String> = reg["profiles"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| p["name"].as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let base = String::from("Подписка");
-    if !existing.contains(&base) {
-        base
-    } else {
-        let mut n = 2u32;
-        while existing.contains(&format!("{} {}", base, n)) {
-            n += 1;
-        }
-        format!("{} {}", base, n)
-    }
-}
-
-fn subscription_unique_file() -> String {
-    let dir = profiles_dir();
-    for attempt in 0.. {
-        let file = if attempt == 0 {
-            String::from("subscription.yaml")
-        } else {
-            format!("subscription_{}.yaml", attempt + 1)
-        };
-        if !dir.join(&file).exists() {
-            return file;
-        }
-    }
-    unreachable!()
-}
-
 /// Скачать и разобрать подписку в YAML (с валидацией mihomo -t).
-/// `exclude_profile_file` — профиль, который сейчас обновляем (защита от
-/// само-петли: ячейка на нём не должна качать подписку через себя).
+/// `exclude_channel_id` — канал, который сейчас обновляем (защита от
+/// само-петли: его инстанс не должен качать подписку через себя).
 fn build_subscription_profile(
     raw_url: &str,
-    exclude_profile_file: Option<&str>,
+    exclude_channel_id: Option<&str>,
 ) -> Result<(crate::subscription::ProfileBuild, String), String> {
-    let body = fetch_subscription(raw_url, exclude_profile_file)?;
+    let body = fetch_subscription(raw_url, exclude_channel_id)?;
     let decoded = crate::subscription::decode_body(&body)?;
     let build = crate::subscription::build_profile(&decoded)?;
     mihomo_validate_profile(&build.yaml)?;
@@ -1004,147 +1555,88 @@ fn looks_like_uri_input(input: &str) -> Option<&'static str> {
     URI_SCHEMES.iter().copied().find(|s| lower.starts_with(s))
 }
 
-/// Добавить канал по ссылке подписки (HAPP / URI-список / YAML mihomo).
-/// Вход нормализуется (`happ_crypt`): `happ://crypt…` расшифровывается,
-/// `happ://add/…` разворачивается, ссылка без схемы дополняется `https://`.
-/// Одиночный proxy-URI/список URI принимается БЕЗ сети (`type:"uri"`, без
-/// фейкового `url`). Для https-подписки в реестр пишется расшифрованный URL —
-/// refresh работает без диплинка; в логи/`source` только маскированный вид.
-pub fn paid_subscription_add(raw_url: &str, app: &AppHandle) -> Result<Value, String> {
-    let trimmed = crate::happ_crypt::normalize_subscription_input(raw_url)?;
-    let uri_scheme = looks_like_uri_input(&trimmed);
-    let (build, source, entry_type, stored_url) = match uri_scheme {
-        Some(scheme) => {
-            let decoded = crate::subscription::decode_body(&trimmed)?;
-            let build = crate::subscription::build_profile(&decoded)?;
-            mihomo_validate_profile(&build.yaml)?;
-            // В source — только схема: URI несёт uuid/пароль.
-            (build, format!("{}…", scheme), "uri", None)
-        }
-        None => {
-            validate_subscription_url(&trimmed)?;
-            let (build, masked) = build_subscription_profile(&trimmed, None)?;
-            (build, masked, "subscription", Some(trimmed.clone()))
-        }
-    };
-    let mut reg = read_registry();
-    let display_name = subscription_display_name(&reg);
-    let file = subscription_unique_file();
-    write_profile_atomic(&file, &build.yaml)?;
-    let ts = now_unix();
-    let added = chrono_now_str();
-    if let Some(arr) = reg["profiles"].as_array_mut() {
-        let mut entry = json!({
-            "name": display_name,
-            "file": file,
-            "type": entry_type,
-            "added": added,
-            "added_ts": ts,
-            "updated": added,
-            "updated_ts": ts,
-            "size": build.yaml.len(),
-            "nodes": build.nodes,
-            "warnings": build.warnings,
-            "source": source,
-        });
-        if let Some(url) = stored_url {
-            entry["url"] = json!(url);
-        }
-        arr.push(entry);
-    }
-    let was_empty = reg["active"].as_str().unwrap_or("").is_empty();
-    if was_empty {
-        reg["active"] = json!(file);
-    }
-    write_registry(&reg)?;
-    emit_log(
-        app,
-        format!(
-            "Канал «{}» добавлен {} (узлов: {}{}).",
-            display_name,
-            if entry_type == "uri" {
-                format!("из URI-ссылки {}", source)
-            } else {
-                format!("по ссылке {}", source)
-            },
-            build.nodes,
-            if build.warnings.is_empty() {
-                String::new()
-            } else {
-                format!(", предупреждений: {}", build.warnings.len())
-            }
-        ),
-    );
-    for w in &build.warnings {
-        emit_log(app, format!("Подписка «{}»: пропущено — {}", display_name, w));
-    }
-    Ok(public_registry(reg))
+/// Классифицированный вход добавления подписки: удалённая ссылка или уже
+/// готовое тело (URI-список, base64, YAML mihomo), которое не требует сети.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SubscriptionInput {
+    RemoteUrl(String),
+    OfflineBody {
+        decoded: crate::subscription::DecodedBody,
+        source_label: String,
+        entry_type: &'static str,
+    },
 }
 
-/// Обновить существующую подписку: перекачать, перегенерировать, атомарно
-/// заменить файл (живой канал не трогаем — новый профиль подхватится при
-/// следующем запуске канала). Выбор/имя/активность сохраняются.
-pub fn paid_subscription_refresh(file_id: &str, app: &AppHandle) -> Result<Value, String> {
-    let mut reg = read_registry();
-    let (name, url) = {
-        let entry = reg["profiles"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|p| p["file"].as_str() == Some(file_id)))
-            .ok_or_else(|| format!("Канал «{}» не найден в списке", file_id))?;
-        if entry["type"].as_str() == Some("uri") {
-            return Err(format!(
-                "Канал «{}» добавлен из URI-ссылки — обновлять нечего (сети у него нет)",
-                file_id
-            ));
-        }
-        if entry["type"].as_str() != Some("subscription") {
-            return Err(format!("Канал «{}» не является подпиской по ссылке", file_id));
-        }
-        let url = entry["url"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| String::from("у записи подписки не сохранена ссылка"))?
-            .to_string();
-        let name = entry["name"].as_str().unwrap_or(file_id).to_string();
-        (name, url)
-    };
-    // Записанные ранее URL — https, но нормализация идемпотентна и подстрахует
-    // записи, сохранённые до появления happ://-поддержки.
-    let url = crate::happ_crypt::normalize_subscription_input(&url)?;
-    let (build, masked) = build_subscription_profile(&url, Some(file_id))?;
-    write_profile_atomic(file_id, &build.yaml)?;
-    let ts = now_unix();
-    let updated = chrono_now_str();
-    if let Some(arr) = reg["profiles"].as_array_mut() {
-        if let Some(entry) = arr.iter_mut().find(|p| p["file"].as_str() == Some(file_id)) {
-            entry["size"] = json!(build.yaml.len());
-            entry["nodes"] = json!(build.nodes);
-            entry["warnings"] = json!(build.warnings);
-            entry["source"] = json!(masked);
-            entry["updated"] = json!(updated);
-            entry["updated_ts"] = json!(ts);
-        }
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Строгий порядок распознавания входа (ТЗ спеца):
+/// 1) пусто → ошибка; 2) happ:// → normalize, затем URI или URL;
+/// 3) proxy-URI/список URI → оффлайн; 4) YAML mihomo → оффлайн;
+/// 5) http(s):// → RemoteUrl; 6) base64 без `://` и `.` → оффлайн;
+/// 7) остальное → normalize (ссылка без схемы) и validate URL.
+pub(crate) fn classify_subscription_input(raw: &str) -> Result<SubscriptionInput, String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return Err(String::from("пустая строка подписки"));
     }
-    write_registry(&reg)?;
-    emit_log(
-        app,
-        format!(
-            "Подписка «{}» обновлена ({}, узлов: {}{}).",
-            name,
-            masked,
-            build.nodes,
-            if build.warnings.is_empty() {
-                String::new()
-            } else {
-                format!(", предупреждений: {}", build.warnings.len())
+    if starts_with_ascii_ci(trimmed, "happ://") {
+        let normalized = crate::happ_crypt::normalize_subscription_input(trimmed)?;
+        if let Some(scheme) = looks_like_uri_input(&normalized) {
+            let decoded = crate::subscription::decode_body(&normalized)?;
+            return Ok(SubscriptionInput::OfflineBody {
+                decoded,
+                source_label: format!("{}…", scheme),
+                entry_type: "uri",
+            });
+        }
+        validate_subscription_url(&normalized)?;
+        return Ok(SubscriptionInput::RemoteUrl(normalized));
+    }
+    if let Some(scheme) = looks_like_uri_input(trimmed) {
+        let decoded = crate::subscription::decode_body(trimmed)?;
+        return Ok(SubscriptionInput::OfflineBody {
+            decoded,
+            source_label: format!("{}…", scheme),
+            entry_type: "uri",
+        });
+    }
+    if crate::subscription::looks_like_mihomo(trimmed) {
+        let decoded = crate::subscription::decode_body(trimmed)?;
+        return Ok(SubscriptionInput::OfflineBody {
+            decoded,
+            source_label: String::from("YAML-текст"),
+            entry_type: "yaml",
+        });
+    }
+    if starts_with_ascii_ci(trimmed, "http://") || starts_with_ascii_ci(trimmed, "https://") {
+        validate_subscription_url(trimmed)?;
+        return Ok(SubscriptionInput::RemoteUrl(trimmed.to_string()));
+    }
+    if !trimmed.contains("://") && !trimmed.contains('.') {
+        match crate::subscription::decode_body(trimmed) {
+            Ok(decoded @ crate::subscription::DecodedBody::UriList(_)) => {
+                return Ok(SubscriptionInput::OfflineBody {
+                    decoded,
+                    source_label: String::from("base64-список URI"),
+                    entry_type: "uri",
+                });
             }
-        ),
-    );
-    for w in &build.warnings {
-        emit_log(app, format!("Подписка «{}»: пропущено — {}", name, w));
+            Ok(decoded @ crate::subscription::DecodedBody::MihomoYaml(_)) => {
+                return Ok(SubscriptionInput::OfflineBody {
+                    decoded,
+                    source_label: String::from("base64-YAML"),
+                    entry_type: "yaml",
+                });
+            }
+            Err(_) => {}
+        }
     }
-    Ok(public_registry(reg))
+    let normalized = crate::happ_crypt::normalize_subscription_input(trimmed)?;
+    validate_subscription_url(&normalized)?;
+    Ok(SubscriptionInput::RemoteUrl(normalized))
 }
 
 /// Синхронизация WG-записи в реестре каналов: креды глобальные, канал один —
@@ -1457,18 +1949,8 @@ pub fn ensure_proxy_files(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| format!("не записать {}: {}", p.display(), e))?;
     }
 
-    // Миграция платного: реестра нет, а paid_source.yaml есть → профиль «NeVPN (импорт)».
-    if !registry_file().exists() {
-        let old = dir.join("paid_source.yaml");
-        if old.exists() {
-            let old_str = old.to_string_lossy().to_string();
-            if let Err(e) = paid_profile_add(&old_str, app) {
-                emit_log(app, format!("Миграция платного профиля не удалась: {}", e));
-            } else {
-                emit_log(app, "Прежний платный профиль перенесён во вкладку «Канал».".into());
-            }
-        }
-    }
+    // Миграция старых платных профилей в подписки каналов (идемпотентно).
+    migrate_paid_channels(app);
 
     // Миграция WG-кредов + перегенерация reserve_profile.yaml из текущего шаблона.
     crate::reserve::migrate_existing_creds(app);
@@ -1501,9 +1983,6 @@ pub fn ensure_proxy_files(app: &AppHandle) -> Result<(), String> {
     // per-channel generators (которые мог забыть следующий хендлер — корень
     // бага №1). Ошибки не роняют запуск — честный лог.
     reconcile_builtin_channels(app);
-    // Канонические имена платных (21.11.26: имя = метод, юзерские не выживают).
-    paid_names_canonicalize(app);
-    paid_profile_seed_single_selection();
     Ok(())
 }
 
@@ -1687,6 +2166,13 @@ fn emit_log(app: &AppHandle, msg: String) {
     let line = format!("[Канал] {}", msg);
     log::info!("{}", line);
     let _ = app.emit("log", line);
+}
+
+fn emit_log_opt(app: Option<&AppHandle>, msg: String) {
+    match app {
+        Some(app) => emit_log(app, msg),
+        None => log::info!("[Канал] {}", msg),
+    }
 }
 
 // ===================== Системный перехват: сторож, мины, честный детект =====================
@@ -2240,26 +2726,17 @@ fn write_paid_config_file(out_path: &std::path::Path, text: &str) -> Result<(), 
 }
 
 /// Патч yaml-канала юзера: структурная переработка patch_paid_yaml_tree
-/// (юнит-тесты patcher_tests). Источник — id канала из реестра (имя файла
-/// без пути): патч-защита от path traversal (mode со «/», «\», «..» не дойдёт
-/// до файловой системы), плюс канал обязан быть в реестре юзера — чужой
-/// файл не патчим.
-fn generate_paid_config(src_file: &str) -> Result<PathBuf, String> {
-    generate_paid_config_for(crate::channels::PAID, src_file)
+/// (юнит-тесты patcher_tests). Источник — YAML подписки конкретного канала
+/// из paid_channels/<id>.yaml; id валидируется, чужие файлы не патчим.
+fn generate_paid_config(instance_id: &str) -> Result<PathBuf, String> {
+    generate_paid_config_for(instance_id)
 }
 
 /// Патч yaml-канала юзера в конфиг КОНКРЕТНОЙ ячейки paid: у каждой ячейки
 /// свой paid.yaml в её instance-каталоге (instances/<id>/), ячейки не делят
-/// один файл. Источник — id канала из реестра (см. патч-защита выше).
-fn generate_paid_config_for(instance_id: &str, src_file: &str) -> Result<PathBuf, String> {
-    if src_file.contains('\\') || src_file.contains('/') || src_file.contains("..") {
-        return Err(format!("Недопустимый id канала: «{}»", src_file));
-    }
-    let reg = read_registry();
-    if entry_name_by_file(&reg, src_file).is_none() {
-        return Err(format!("Канал «{}» не найден в списке — добавь его заново", src_file));
-    }
-    let src_path = profiles_dir().join(src_file);
+/// один файл.
+fn generate_paid_config_for(instance_id: &str) -> Result<PathBuf, String> {
+    let src_path = paid_channel_source_path(instance_id)?;
     let out_path = instance_dir(instance_id).join("paid.yaml");
     let text = std::fs::read_to_string(&src_path)
         .map_err(|e| format!("не прочитать {}: {}", src_path.display(), e))?;
@@ -2791,10 +3268,7 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
             crate::psiphon::generate_psiphon_config()?;
             crate::psiphon::validate_psiphon_config()?
         }
-        crate::channels::PAID => {
-            let prof = crate::channels::instance_config_in(&st, id, "paid_profile");
-            generate_paid_config_for(id, &prof)?
-        }
+        crate::channels::PAID => generate_paid_config_for(id)?,
         _ => return Err(format!("неизвестный канал «{}»", id)),
     };
     let (port, api_port) = match (instance_port(id), instance_api_port(id)) {
@@ -2898,7 +3372,7 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         .and_then(|i| i.get("config"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    crate::channels::readiness(&kind, &inst_cfg)?;
+    crate::channels::readiness(id, &kind, &inst_cfg)?;
     if kind == crate::channels::DPI {
         crate::dpi_channel::selected_profile()?;
         crate::channels::validate_port(
@@ -2917,9 +3391,9 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
     // mode: v2-контракт — мульти `inst:<id>`, одиночные `__<kind>__`.
     let mode = mode_for_instance(id, &kind);
     // Токен для легаси-реестра paid_profiles.active (как до v2: "__<id>__"
-    // для не-paid, имя профиля для paid).
+    // для не-paid; у платных подписка своя, реестр профилей не участвует).
     let active_token = if kind == crate::channels::PAID {
-        crate::channels::instance_config_in(&st_cfg, id, "paid_profile")
+        format!("inst:{}", id)
     } else {
         format!("__{}__", id)
     };
@@ -3053,10 +3527,7 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
             crate::psiphon::generate_psiphon_config()?;
             crate::psiphon::validate_psiphon_config()?
         }
-        crate::channels::PAID => {
-            let prof = crate::channels::instance_config_in(&st_cfg, id, "paid_profile");
-            generate_paid_config_for(id, &prof)?
-        }
+        crate::channels::PAID => generate_paid_config_for(id)?,
         _ => unreachable!(),
     };
 
@@ -3371,11 +3842,11 @@ mod multi_cell_tests {
     /// Патч платного профиля: path traversal/неизвестный профиль — ошибка
     /// до любых записей в instance-каталог.
     #[test]
-    fn paid_config_rejects_bad_or_unknown_profile() {
-        assert!(generate_paid_config_for("paid-2", "../evil.yaml").is_err());
-        assert!(generate_paid_config_for("paid-2", "a/b.yaml").is_err());
-        assert!(generate_paid_config_for("paid-2", "..").is_err());
-        assert!(generate_paid_config_for("paid-2", "no_such_profile_xyz.yaml").is_err());
+    fn paid_config_rejects_bad_or_unknown_channel() {
+        assert!(generate_paid_config_for("../evil").is_err());
+        assert!(generate_paid_config_for("a/b").is_err());
+        assert!(generate_paid_config_for("..").is_err());
+        assert!(generate_paid_config_for("no_such_channel_xyz").is_err());
     }
 
     /// API-порт paid-ячейки: реестр ячейки (порт+1200) как фолбэк без ядра.
@@ -3522,7 +3993,12 @@ mod patcher_tests {
 
 #[cfg(test)]
 mod subscription_fetch_tests {
-    use super::{candidates_core, fetch_error_text, looks_like_uri_input, FetchTransport};
+    use super::{
+        attempt_timeouts, candidates_core, classify_subscription_input, fetch_error_text,
+        format_fetch_failure, looks_like_uri_input, AttemptRecord, FetchPlan, FetchTransport,
+        SkippedRecord, SubscriptionInput,
+    };
+    use crate::dpi_channel::DpiHostCoverage;
 
     /// Ошибка скачивания не должна содержать URL с токеном (инцидент 22.12.26:
     /// reqwest::Error печатал полный URL подписки в лог/отчёт).
@@ -3684,8 +4160,8 @@ mod subscription_fetch_tests {
         assert_eq!(failed, 0, "не все ссылки импортировались");
     }
 
-    fn live(id: &str, kind: &str, paid: &str, port: u16) -> (String, String, String, u16) {
-        (id.to_string(), kind.to_string(), paid.to_string(), port)
+    fn live(id: &str, kind: &str, port: u16) -> (String, String, u16) {
+        (id.to_string(), kind.to_string(), port)
     }
 
     /// B1: одиночный proxy-URI распознаётся как вход без сети и разбирается
@@ -3708,7 +4184,7 @@ mod subscription_fetch_tests {
     /// (URL с токеном не отправляем через сторонние каналы).
     #[test]
     fn candidates_skip_proxy_for_loopback_and_plain_http() {
-        let live = vec![live("paid-1", "paid", "", 7897)];
+        let live = vec![live("paid-1", "paid", 7897)];
         for raw in [
             "https://127.0.0.1/sub",
             "https://localhost/sub",
@@ -3717,31 +4193,50 @@ mod subscription_fetch_tests {
             "http://sub.example.com/x",
         ] {
             let u = url::Url::parse(raw).unwrap();
+            let plan = candidates_core(
+                &u,
+                &live,
+                Some(7903),
+                None,
+                DpiHostCoverage::Global,
+            );
             assert_eq!(
-                candidates_core(&u, &live, Some(7903), None),
-                vec![FetchTransport::Direct],
+                plan,
+                FetchPlan {
+                    candidates: vec![FetchTransport::Direct],
+                    skipped: Vec::new(),
+                },
                 "{}",
                 raw
             );
         }
     }
 
-    /// B2: ячейка paid, привязанная к обновляемому профилю, не используется
-    /// как транспорт (само-петля), остальные живые каналы — используются.
+    /// B2: сам обновляемый платный канал не используется как транспорт
+    /// (само-петля), остальные живые каналы — используются.
     #[test]
-    fn candidates_exclude_cells_bound_to_refreshed_profile() {
+    fn candidates_exclude_refreshed_channel_self_loop() {
         let u = url::Url::parse("https://sub.example.com/x").unwrap();
         let live = vec![
-            live("paid-1", "paid", "subscription.yaml", 7897),
-            live("paid-2", "paid", "other.yaml", 7898),
+            live("paid-1", "paid", 7897),
+            live("paid-2", "paid", 7898),
         ];
-        let c = candidates_core(&u, &live, None, Some("subscription.yaml"));
-        assert!(c.contains(&FetchTransport::Channel {
+        let plan = candidates_core(
+            &u,
+            &live,
+            None,
+            Some("paid-1"),
+            DpiHostCoverage::NotCovered,
+        );
+        assert!(plan.candidates.contains(&FetchTransport::Channel {
             id: String::from("paid-2"),
             port: 7898,
             socks: false
         }));
-        assert!(!c.iter().any(|t| matches!(t, FetchTransport::Channel { id, .. } if id == "paid-1")));
+        assert!(!plan
+            .candidates
+            .iter()
+            .any(|t| matches!(t, FetchTransport::Channel { id, .. } if id == "paid-1")));
     }
 
     /// B2: Direct всегда первый, DPI — socks5h, число фолбэков ограничено.
@@ -3749,12 +4244,19 @@ mod subscription_fetch_tests {
     fn candidates_direct_first_dpi_socks_and_capped() {
         let u = url::Url::parse("https://sub.example.com/x").unwrap();
         let live = vec![
-            live("paid-1", "paid", "", 7897),
-            live("paid-2", "paid", "", 7898),
-            live("wg-1", "wg", "", 7899),
-            live("awg-1", "awg", "", 7900),
+            live("paid-1", "paid", 7897),
+            live("paid-2", "paid", 7898),
+            live("wg-1", "wg", 7899),
+            live("awg-1", "awg", 7900),
         ];
-        let c = candidates_core(&u, &live, Some(7903), None);
+        let plan = candidates_core(
+            &u,
+            &live,
+            Some(7903),
+            None,
+            DpiHostCoverage::Global,
+        );
+        let c = &plan.candidates;
         assert_eq!(c.first(), Some(&FetchTransport::Direct));
         assert!(c.len() <= super::FETCH_MAX_CHANNELS + 1, "len={}", c.len());
         // Порядок типов детерминирован: paid раньше wg.
@@ -3768,5 +4270,653 @@ mod subscription_fetch_tests {
         {
             assert!(*socks);
         }
+    }
+
+    #[test]
+    fn candidates_skip_dpi_when_host_not_covered_or_unknown() {
+        let u = url::Url::parse("https://go.south.now/sub").unwrap();
+        let plan = candidates_core(&u, &[], Some(7903), None, DpiHostCoverage::NotCovered);
+        assert_eq!(plan.candidates, vec![FetchTransport::Direct]);
+        assert!(plan.skipped.iter().any(|s| {
+            s.label.contains("DPI-обход")
+                && s.reason.contains("домен go.south.now не покрыт")
+        }), "skipped={:?}", plan.skipped);
+
+        let plan = candidates_core(&u, &[], Some(7903), None, DpiHostCoverage::Unknown);
+        assert_eq!(plan.candidates, vec![FetchTransport::Direct]);
+        assert!(plan.skipped.iter().any(|s| {
+            s.label.contains("DPI-обход")
+                && s.reason.contains("не подтверждено")
+                && s.reason.contains("go.south.now")
+        }), "skipped={:?}", plan.skipped);
+    }
+
+    #[test]
+    fn candidates_include_dpi_when_matched_or_global() {
+        let u = url::Url::parse("https://go.south.now/sub").unwrap();
+        for coverage in [DpiHostCoverage::Matched, DpiHostCoverage::Global] {
+            let plan = candidates_core(&u, &[], Some(7903), None, coverage);
+            assert!(plan.candidates.contains(&FetchTransport::Channel {
+                id: String::from("dpi"),
+                port: 7903,
+                socks: true,
+            }), "coverage={:?} plan={:?}", coverage, plan);
+            assert!(!plan.skipped.iter().any(|s| s.label.contains("DPI-обход")));
+        }
+    }
+
+    #[test]
+    fn fetch_report_formats_attempts_skips_and_never_leaks_token() {
+        let secret = "SUPERSECRETTOKEN";
+        let raw = format!("https://sub.example.com/get?token={}", secret);
+        let masked = super::mask_subscription_url(&raw);
+        assert!(!masked.contains(secret));
+        let attempts = vec![
+            AttemptRecord {
+                label: String::from("напрямую"),
+                duration_ms: 10,
+                outcome: format!("не скачать подписку {}: connection refused", masked),
+            },
+            AttemptRecord {
+                label: String::from("через канал «AWG Proton WARP»"),
+                duration_ms: 20,
+                outcome: format!("не скачать подписку {}: timeout", masked),
+            },
+        ];
+        let skipped = vec![SkippedRecord {
+            label: String::from("через канал «DPI-обход»"),
+            reason: String::from("работает только по hostlist, домен sub.example.com не покрыт"),
+        }];
+        let report = format_fetch_failure(&masked, "sub.example.com", &attempts, &skipped);
+        let first = report.lines().next().unwrap_or("");
+        assert_eq!(
+            first,
+            format!("не скачать подписку {} — ни один транспорт не подключился.", masked)
+        );
+        assert!(report.contains("Пробовали:"), "{}", report);
+        assert!(report.contains("напрямую (8.0 с):"), "{}", report);
+        assert!(report.contains("через канал «AWG Proton WARP» (15.0 с):"), "{}", report);
+        assert!(report.contains("Пропущено:"), "{}", report);
+        assert!(report.contains("через канал «DPI-обход»:"), "{}", report);
+        assert!(report.contains("Что делать:"), "{}", report);
+        assert!(report.contains("sub.example.com"), "{}", report);
+        assert!(!report.contains(secret), "утечка токена в отчёт: {}", report);
+    }
+
+    #[test]
+    fn classify_subscription_input_routes_urls_and_offline_bodies() {
+        use crate::subscription::DecodedBody;
+
+        let url = "https://sub.example.com/list?token=abc";
+        assert_eq!(
+            classify_subscription_input(&format!("  \"{}\"  ", url)).unwrap(),
+            SubscriptionInput::RemoteUrl(url.to_string())
+        );
+        assert_eq!(
+            classify_subscription_input("sub.example.com/list?token=abc").unwrap(),
+            SubscriptionInput::RemoteUrl(String::from("https://sub.example.com/list?token=abc"))
+        );
+        match classify_subscription_input("happ://add/https%3A%2F%2Fsub.example.com%2Fx%3Ftoken%3D1").unwrap() {
+            SubscriptionInput::RemoteUrl(u) => assert_eq!(u, "https://sub.example.com/x?token=1"),
+            other => panic!("ожидался RemoteUrl, получили {:?}", other),
+        }
+        assert_eq!(
+            classify_subscription_input("happ://add/https://sub.example.com/x").unwrap(),
+            SubscriptionInput::RemoteUrl(String::from("https://sub.example.com/x"))
+        );
+
+        let vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=ws&security=tls#node";
+        match classify_subscription_input(vless).unwrap() {
+            SubscriptionInput::OfflineBody { decoded, source_label, entry_type } => {
+                assert!(matches!(decoded, DecodedBody::UriList(_)));
+                assert_eq!(source_label, "vless://…");
+                assert_eq!(entry_type, "uri");
+            }
+            other => panic!("ожидался OfflineBody URI, получили {:?}", other),
+        }
+        let multiline_uri = format!("\n{}\nss://YWVzOnBhc3M@example.org:8388#n2\n", vless);
+        match classify_subscription_input(&multiline_uri).unwrap() {
+            SubscriptionInput::OfflineBody { decoded, source_label, entry_type } => {
+                assert!(matches!(decoded, DecodedBody::UriList(_)));
+                assert_eq!(source_label, "vless://…");
+                assert_eq!(entry_type, "uri");
+            }
+            other => panic!("ожидался OfflineBody списка URI, получили {:?}", other),
+        }
+        use base64::Engine;
+        let b64_uri = base64::engine::general_purpose::STANDARD.encode(multiline_uri.as_bytes());
+        let wrapped_b64_uri = format!("{}\n{}\n", &b64_uri[..b64_uri.len() / 2], &b64_uri[b64_uri.len() / 2..]);
+        assert!(b64_uri.contains('='));
+        match classify_subscription_input(&wrapped_b64_uri).unwrap() {
+            SubscriptionInput::OfflineBody { decoded, source_label, entry_type } => {
+                assert!(matches!(decoded, DecodedBody::UriList(_)));
+                assert_eq!(source_label, "base64-список URI");
+                assert_eq!(entry_type, "uri");
+            }
+            other => panic!("ожидался OfflineBody base64 URI, получили {:?}", other),
+        }
+
+        let yaml = "proxies:\n  - name: n1\n    type: ss\n    server: example.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: pass\ndns:\n  enable: true\n  nameserver:\n    - https://dns.google/dns-query\n";
+        match classify_subscription_input(yaml).unwrap() {
+            SubscriptionInput::OfflineBody { decoded, source_label, entry_type } => {
+                assert!(matches!(decoded, DecodedBody::MihomoYaml(_)));
+                assert_eq!(source_label, "YAML-текст");
+                assert_eq!(entry_type, "yaml");
+            }
+            other => panic!("ожидался OfflineBody YAML, получили {:?}", other),
+        }
+        let b64_yaml = base64::engine::general_purpose::STANDARD.encode(yaml.as_bytes());
+        match classify_subscription_input(&b64_yaml).unwrap() {
+            SubscriptionInput::OfflineBody { decoded, source_label, entry_type } => {
+                assert!(matches!(decoded, DecodedBody::MihomoYaml(_)));
+                assert_eq!(source_label, "base64-YAML");
+                assert_eq!(entry_type, "yaml");
+            }
+            other => panic!("ожидался OfflineBody base64 YAML, получили {:?}", other),
+        }
+
+        assert!(classify_subscription_input("   ").is_err());
+        assert!(classify_subscription_input("\"\"").is_err());
+        assert!(classify_subscription_input("happ://routing/off").is_err());
+        assert!(classify_subscription_input("hello").is_err());
+    }
+
+    #[test]
+    fn total_budget_stops_further_attempts() {
+        use std::time::Duration;
+        assert!(attempt_timeouts(true, Duration::from_millis(1999)).is_none());
+        assert_eq!(
+            attempt_timeouts(true, Duration::from_secs(20)),
+            Some((Duration::from_secs(8), Duration::from_secs(20)))
+        );
+        assert_eq!(
+            attempt_timeouts(false, Duration::from_secs(20)),
+            Some((Duration::from_secs(15), Duration::from_secs(20)))
+        );
+        assert_eq!(
+            attempt_timeouts(true, Duration::from_secs(3)),
+            Some((Duration::from_secs(3), Duration::from_secs(3)))
+        );
+        assert_eq!(
+            attempt_timeouts(false, Duration::from_secs(35)),
+            Some((Duration::from_secs(15), Duration::from_secs(30)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod paid_channel_tests {
+    use super::*;
+    use crate::config::ENV_LOCK;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::MutexGuard;
+    use std::thread;
+
+    /// Изолированный AppData для per-channel тестов + общий lock с
+    /// config::tests (оба крутят DPI_GUI_APP_DIR).
+    struct Sandbox {
+        _guard: MutexGuard<'static, ()>,
+        dir: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new(label: &str) -> Self {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dpi_gui_paid_channel_{}_{}_{}",
+                label,
+                std::process::id(),
+                unique
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("sandbox-папка");
+            std::env::set_var("DPI_GUI_APP_DIR", &dir);
+            Self { _guard: guard, dir }
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            std::env::remove_var("DPI_GUI_APP_DIR");
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn profile_yaml(server: &str) -> String {
+        format!(
+            "mixed-port: 7890\nproxies:\n  - name: n1\n    type: ss\n    server: {}\n    port: 8388\n    cipher: aes-128-gcm\n    password: pass\n",
+            server
+        )
+    }
+
+    fn paid_ids() -> Vec<String> {
+        let st = crate::channels::load_state();
+        crate::channels::instance_ids(&st)
+            .into_iter()
+            .filter(|id| {
+                crate::channels::instance_kind_in(&st, id).as_deref()
+                    == Some(crate::channels::PAID)
+            })
+            .collect()
+    }
+
+    fn channel_of(id: &str) -> String {
+        std::fs::read_to_string(paid_channel_yaml_path(id).expect("путь yaml"))
+            .expect("yaml канала")
+    }
+
+    /// Локальный HTTP-сервер: отдаёт по одному телу на запрос (для проверки
+    /// create/refresh через настоящий сетевой путь без внешней сети).
+    fn spawn_http_bodies(bodies: Vec<String>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        let port = listener.local_addr().expect("local_addr").port();
+        let handle = thread::spawn(move || {
+            for body in bodies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (
+            format!("http://127.0.0.1:{}/sub?token=secret123", port),
+            handle,
+        )
+    }
+
+    #[test]
+    fn create_paid_channel_from_name_and_offline_input_is_ready() {
+        let _s = Sandbox::new("create");
+        let yaml = profile_yaml("node.alpha.example");
+        let res = paid_channel_create_inner("  Моя подписка  ", Some(&yaml), None, None)
+            .expect("канал создаётся из оффлайн-профиля");
+        let id = res["id"].as_str().expect("id канала").to_string();
+        assert_eq!(crate::channels::instance_name(&id), "Моя подписка");
+        assert!(paid_channel_ready(&id));
+
+        let info = paid_channel_public_info(&id);
+        assert_eq!(info["present"], json!(true));
+        assert_eq!(info["type"], json!("yaml"));
+        assert_eq!(info["source"], json!("YAML-текст"));
+        assert_eq!(info["nodes"], json!(1));
+        assert_eq!(info["can_refresh"], json!(false));
+        assert!(info.get("url").is_none(), "URL не должен уходить наружу");
+        assert!(info.get("file").is_none());
+        assert!(info.get("name").is_none());
+
+        let state = crate::channels::state();
+        let card = state["instances"]
+            .as_array()
+            .expect("instances")
+            .iter()
+            .find(|c| c["id"].as_str() == Some(id.as_str()))
+            .expect("карточка канала");
+        assert_eq!(card["title"], json!("Моя подписка"));
+        assert_eq!(card["ready"], json!(true));
+        assert_eq!(card["config"], json!({}));
+        assert_eq!(card["subscription"]["present"], json!(true));
+        assert!(
+            !proxy_dir().join("paid_profiles.json").exists(),
+            "старый реестр не создаётся"
+        );
+    }
+
+    #[test]
+    fn create_errors_and_duplicate_name_leave_no_channel_or_files() {
+        let _s = Sandbox::new("errors");
+        let yaml1 = profile_yaml("node.one.example");
+        let yaml2 = profile_yaml("node.two.example");
+        let id = paid_channel_create_inner("Канал А", Some(&yaml1), None, None)
+            .expect("первый канал")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let dup = paid_channel_create_inner("Канал А", Some(&yaml2), None, None).unwrap_err();
+        assert!(dup.contains("уже есть"), "дубль имени: {}", dup);
+        let bad = paid_channel_create_inner("Пустой", Some("hello world"), None, None).unwrap_err();
+        assert!(!bad.is_empty());
+        let empty = paid_channel_create_inner("Пустой", None, None, None).unwrap_err();
+        assert!(empty.contains("Вставь"), "пустой вход: {}", empty);
+
+        assert_eq!(paid_ids(), vec![id.clone()], "лишних каналов не создано");
+        let yaml_files: Vec<_> = std::fs::read_dir(paid_channels_dir())
+            .expect("каталог paid_channels")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("yaml"))
+            .collect();
+        assert_eq!(yaml_files.len(), 1);
+        let text = channel_of(&id);
+        assert!(text.contains("node.one.example"), "{}", text);
+        assert!(!text.contains("node.two.example"));
+    }
+
+    #[test]
+    fn replace_and_refresh_offline_channel_by_id() {
+        let _s = Sandbox::new("replace");
+        let yaml1 = profile_yaml("node.alpha.example");
+        let id = paid_channel_create_inner("Мой канал", Some(&yaml1), None, None)
+            .expect("канал")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let err = paid_channel_refresh_inner(&id, None).unwrap_err();
+        assert!(err.contains("не является подпиской"), "{}", err);
+
+        let yaml2 = profile_yaml("node.beta.example");
+        let res = paid_channel_replace_inner(&id, Some(&yaml2), None, None)
+            .expect("замена подписки");
+        assert_eq!(res["subscription"]["source"], json!("YAML-текст"));
+        assert_eq!(res["subscription"]["nodes"], json!(1));
+        assert_eq!(crate::channels::instance_name(&id), "Мой канал");
+        let text = channel_of(&id);
+        assert!(text.contains("node.beta.example"), "{}", text);
+        assert!(
+            !text.contains("node.alpha.example"),
+            "старый профиль заменён"
+        );
+        let meta = read_paid_channel_meta(&id);
+        assert_eq!(meta["type"], json!("yaml"));
+        assert!(meta.get("url").is_none());
+
+        let wrong_kind = paid_channel_refresh_inner("dpi", None).unwrap_err();
+        assert!(
+            wrong_kind.contains("не является платным"),
+            "{}",
+            wrong_kind
+        );
+    }
+
+    #[test]
+    fn refresh_preserves_metrics_and_replace_resets_them() {
+        let _s = Sandbox::new("metrics_lifecycle");
+        let body1 = profile_yaml("node.first.example");
+        let body2 = profile_yaml("node.second.example");
+        let (url, server) = spawn_http_bodies(vec![body1, body2]);
+        let id = paid_channel_create_inner("Метрики", Some(&url), None, None)
+            .expect("канал из URL")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        crate::stability::reset(&id);
+        crate::node_stability::reset(&id);
+        crate::stability::record_probe_meta(&id, true, "", "ВЫХОД", "node-first");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fixture = json!({"proxies": {
+            "node-first": {
+                "type": "Vless",
+                "history": [{"time": crate::warp::iso_utc_now(), "delay": 120}]
+            }
+        }});
+        crate::node_stability::ingest_json(&id, &fixture, now);
+        assert_eq!(crate::stability::snapshot(&id)["probes"], json!(1));
+        assert_eq!(crate::node_stability::snapshot(&id)["nodes"], json!(1));
+
+        // Обновление подписки не стирает историю проб/нод: старые ноды
+        // отсеются прунингом, но накопленные метрики остаются.
+        paid_channel_refresh_inner(&id, None).expect("обновление подписки");
+        assert_eq!(crate::stability::snapshot(&id)["probes"], json!(1));
+        assert_eq!(crate::node_stability::snapshot(&id)["nodes"], json!(1));
+
+        // Замена профиля — другой конфиг, метрики сбрасываются.
+        let yaml = profile_yaml("node.third.example");
+        paid_channel_replace_inner(&id, Some(&yaml), None, None).expect("замена подписки");
+        assert_eq!(crate::stability::snapshot(&id)["probes"], json!(0));
+        assert_eq!(crate::node_stability::snapshot(&id)["nodes"], json!(0));
+
+        crate::stability::reset(&id);
+        crate::node_stability::reset(&id);
+        server.join().expect("HTTP-сервер завершился");
+    }
+
+    #[test]
+    fn refresh_subscription_uses_stored_url_and_keeps_it_private() {
+        let _s = Sandbox::new("refresh_url");
+        let body1 = profile_yaml("node.first.example");
+        let body2 = profile_yaml("node.second.example");
+        let (url, server) = spawn_http_bodies(vec![body1, body2]);
+
+        let id = paid_channel_create_inner("Живая подписка", Some(&url), None, None)
+            .expect("канал из URL")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let info = paid_channel_public_info(&id);
+        assert_eq!(info["type"], json!("subscription"));
+        assert_eq!(info["can_refresh"], json!(true));
+        let info_text = info.to_string();
+        assert!(
+            !info_text.contains("secret123"),
+            "утечка токена: {}",
+            info_text
+        );
+        let meta = read_paid_channel_meta(&id);
+        assert_eq!(meta["url"], json!(url));
+        let text = channel_of(&id);
+        assert!(text.contains("node.first.example"));
+        assert!(!text.contains("node.second.example"));
+
+        let res = paid_channel_refresh_inner(&id, None).expect("обновление подписки");
+        assert_eq!(res["subscription"]["nodes"], json!(1));
+        assert_eq!(res["subscription"]["type"], json!("subscription"));
+        let text = channel_of(&id);
+        assert!(text.contains("node.second.example"), "{}", text);
+        assert!(!text.contains("node.first.example"));
+        assert_eq!(read_paid_channel_meta(&id)["url"], json!(url));
+        assert_eq!(crate::channels::instance_name(&id), "Живая подписка");
+        server.join().expect("HTTP-сервер завершился");
+    }
+
+    #[test]
+    fn delete_channel_removes_its_subscription_files() {
+        let _s = Sandbox::new("delete");
+        let yaml = profile_yaml("node.del.example");
+        let id = paid_channel_create_inner("Удаляемый", Some(&yaml), None, None)
+            .expect("канал")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let yp = paid_channel_yaml_path(&id).unwrap();
+        let mp = paid_channel_meta_path(&id).unwrap();
+        assert!(yp.is_file() && mp.is_file());
+        assert!(paid_channel_ready(&id));
+
+        crate::channels::remove_instance(&id).expect("канал удаляется");
+        assert!(!yp.exists(), "yaml удалён");
+        assert!(!mp.exists(), "json удалён");
+        assert!(!paid_channel_ready(&id));
+        assert!(paid_ids().is_empty());
+    }
+
+    #[test]
+    fn migration_copies_legacy_paid_profiles_per_channel_and_keeps_unused() {
+        let _s = Sandbox::new("migrate");
+        let proxy = proxy_dir();
+        let legacy_dir = proxy.join("paid_profiles");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let shared_yaml = profile_yaml("node.shared.example");
+        let unused_yaml = profile_yaml("node.unused.example");
+        std::fs::write(legacy_dir.join("shared.yaml"), &shared_yaml).unwrap();
+        std::fs::write(legacy_dir.join("unused.yaml"), &unused_yaml).unwrap();
+        let url = "https://sub.example.com/shared?token=oldsecret";
+        let registry = json!({
+            "profiles": [
+                {
+                    "name": "Общий профиль",
+                    "file": "shared.yaml",
+                    "type": "subscription",
+                    "url": url,
+                    "source": "https://sub.example.com/…",
+                    "added": "01.01.26", "added_ts": 100,
+                    "updated": "01.01.26", "updated_ts": 100,
+                    "size": shared_yaml.len(), "nodes": 1, "warnings": []
+                },
+                {
+                    "name": "Неиспользуемая",
+                    "file": "unused.yaml",
+                    "type": "yaml",
+                    "source": "файл unused.yaml",
+                    "added": "01.01.26", "added_ts": 100,
+                    "updated": "01.01.26", "updated_ts": 100,
+                    "size": unused_yaml.len(), "nodes": 1, "warnings": []
+                },
+                { "name": "WARP (Cloudflare)", "file": "__warp__", "type": "yaml" }
+            ],
+            "active": ""
+        });
+        std::fs::write(
+            registry_file(),
+            serde_json::to_string_pretty(&registry).unwrap(),
+        )
+        .unwrap();
+        let ch_state = json!({
+            "version": 2,
+            "instances": {
+                "paid": {
+                    "kind": "paid", "name": "Старый А", "enabled": false,
+                    "port": 7897, "intercept": false, "slot": 0,
+                    "config": { "paid_profile": "shared.yaml" }
+                },
+                "paid-2": {
+                    "kind": "paid", "name": "Старый Б", "enabled": false,
+                    "port": 7898, "intercept": false, "slot": 7,
+                    "config": { "paid_profile": "shared.yaml" }
+                }
+            },
+            "order": ["paid", "paid-2"],
+            "pac_instance": ""
+        });
+        std::fs::write(
+            proxy.join("channels.json"),
+            serde_json::to_string_pretty(&ch_state).unwrap(),
+        )
+        .unwrap();
+
+        migrate_paid_channels_inner(None);
+
+        for id in ["paid", "paid-2"] {
+            assert!(paid_channel_ready(id), "канал {} готов после миграции", id);
+            assert_eq!(channel_of(id), shared_yaml, "копия профиля канала {}", id);
+            let st = crate::channels::load_state();
+            assert_eq!(
+                crate::channels::instance_config_in(&st, id, "paid_profile"),
+                "",
+                "старый ключ config очищен у {}",
+                id
+            );
+            let meta = read_paid_channel_meta(id);
+            assert_eq!(meta["type"], json!("subscription"));
+            assert_eq!(
+                meta["url"],
+                json!(url),
+                "URL подписки сохранён для refresh"
+            );
+        }
+        let a = paid_channel_yaml_path("paid").unwrap();
+        let b = paid_channel_yaml_path("paid-2").unwrap();
+        assert_ne!(a, b, "у каналов независимые файлы");
+        // Независимость копий: правка одного файла не меняет другой.
+        std::fs::write(&b, format!("{}\n# changed\n", channel_of("paid-2"))).unwrap();
+        assert!(!channel_of("paid").contains("# changed"));
+
+        let ids = paid_ids();
+        assert_eq!(
+            ids.len(),
+            3,
+            "два старых канала + один неиспользуемый профиль: {:?}",
+            ids
+        );
+        let unused_id = ids
+            .iter()
+            .find(|id| crate::channels::instance_name(id) == "Неиспользуемая")
+            .expect("неиспользуемый профиль стал каналом");
+        assert!(paid_channel_ready(unused_id));
+        assert!(channel_of(unused_id).contains("node.unused.example"));
+        assert_eq!(crate::channels::instance_name("paid"), "Старый А");
+        assert_eq!(crate::channels::instance_name("paid-2"), "Старый Б");
+
+        let reg = read_registry();
+        let files: Vec<&str> = reg["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["file"].as_str())
+            .collect();
+        assert_eq!(
+            files,
+            vec!["__warp__"],
+            "платные записи вычищены, встроенные остались"
+        );
+        assert!(
+            proxy.join("paid_profiles.v1.bak.json").exists(),
+            "бэкап старого реестра"
+        );
+
+        // Идемпотентность: повторный запуск ничего не плодит и не ломает.
+        let before: Vec<String> = paid_ids();
+        let snapshot = channel_of("paid");
+        migrate_paid_channels_inner(None);
+        assert_eq!(
+            paid_ids().len(),
+            before.len(),
+            "повторная миграция без дублей"
+        );
+        assert_eq!(channel_of("paid"), snapshot);
+        assert_eq!(read_registry()["profiles"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paid_config_and_channel_exclude_use_channel_id() {
+        let _s = Sandbox::new("exclude");
+        let yaml = profile_yaml("node.exclude.example");
+        let id = paid_channel_create_inner("Для exclude", Some(&yaml), None, None)
+            .expect("канал")
+            .get("id")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let out = generate_paid_config_for(&id).expect("конфиг инстанса из per-channel yaml");
+        assert_eq!(out, instance_dir(&id).join("paid.yaml"));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("node.exclude.example"), "{}", text);
+        let domains = crate::channel_endpoints::node_domains_from_yaml(&text);
+        assert_eq!(domains, vec!["node.exclude.example".to_string()]);
+
+        let lists = crate::config::get_app_dir().join("lists").join("defaults");
+        std::fs::create_dir_all(&lists).unwrap();
+        assert_eq!(refresh_channel_exclude_from(&domains), Ok(1));
+        let exclude = std::fs::read_to_string(lists.join("channel-exclude.txt")).unwrap();
+        assert!(exclude.contains("node.exclude.example"), "{}", exclude);
     }
 }

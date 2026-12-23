@@ -18,36 +18,44 @@
 //! Личных данных нет (только счётчики), но файл всё равно в AppData, не в репо.
 
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::metrics_contract::{
+    CHANNEL_MIN_PROBES as MIN_PROBES, CHANNEL_MIN_SPAN_SECS as MIN_SPAN_SECS,
+    CHANNEL_PROBE_LABEL, CHANNEL_PROBE_URL, CHANNEL_STABLE_COVERED_HOURS as STABLE_COVERED_HOURS,
+    CHANNEL_STABLE_PERCENT as STABLE_PERCENT, WINDOW_HOURS,
+};
+
 /// Окно агрегации — сутки (почасовые бакеты).
-pub const WINDOW_HOURS: u64 = 24;
-/// Минимум проб для вердикта (иначе «наблюдаем»).
-pub const MIN_PROBES: u64 = 20;
-/// Минимум наблюдения для вердикта — 1 час.
-pub const MIN_SPAN_SECS: u64 = 3600;
 /// Интервал пробера PAID/DPI.
 pub const PROBE_INTERVAL_SECS: u64 = 60;
 /// Таймаут одной пробы.
 pub const PROBE_TIMEOUT_SECS: u64 = 10;
 /// Троттл записи на диск.
 pub const SAVE_THROTTLE_SECS: u64 = 60;
-/// Порог «стабилен (24ч)».
-pub const STABLE_PERCENT: f64 = 99.5;
-/// Минимум НЕПУСТЫХ часовых бакетов для «стабилен (24ч)».
-pub const STABLE_COVERED_HOURS: u64 = 20;
-/// Нейтральная проба: успех СТРОГО при HTTP 204 (правка 2 спеца).
-const PROBE_URL: &str = "https://redirector.googlevideo.com/generate_204";
+/// Сколько последних проб держим для блока «сейчас» (10 = последние ~10 мин).
+const RECENT_LIMIT: usize = 10;
+/// Максимум ключей в разбивке по выходам.
+const EXIT_KEYS_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 struct Bucket {
     hour: u64,
     ok: u64,
     fail: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProbeSample {
+    ts: u64,
+    ok: bool,
+    err: String,
+    exit_group: String,
+    exit_node: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,6 +69,9 @@ struct History {
     config_epoch: String,
     first_ts: u64,
     last_ts: u64,
+    recent: VecDeque<ProbeSample>,
+    /// 24ч-бакеты по выбранному выходу (selected entry MATCH-группы).
+    by_exit: BTreeMap<String, Vec<Bucket>>,
 }
 
 struct Store {
@@ -107,28 +118,39 @@ pub fn classify_204(status: Option<u16>) -> (bool, String) {
     }
 }
 
-/// Записать одно событие в историю (чистая, без глобального состояния).
-fn apply_probe(h: &mut History, ok: bool, err: &str, ts: u64) {
+fn bump_buckets(buckets: &mut Vec<Bucket>, ok: bool, ts: u64) {
     let hour = hour_of(ts);
-    if h.first_ts == 0 {
-        h.first_ts = ts;
-    }
-    h.last_ts = ts;
-    if let Some(b) = h.buckets.last_mut().filter(|b| b.hour == hour) {
+    if let Some(b) = buckets.last_mut().filter(|b| b.hour == hour) {
         if ok {
             b.ok += 1;
         } else {
             b.fail += 1;
         }
     } else {
-        h.buckets.push(Bucket {
+        buckets.push(Bucket {
             hour,
             ok: u64::from(ok),
             fail: u64::from(!ok),
         });
     }
-    // Окно 24ч: держим только непустые часы не старше WINDOW_HOURS.
-    h.buckets.retain(|b| b.hour + WINDOW_HOURS > hour);
+    buckets.retain(|b| b.hour + WINDOW_HOURS > hour);
+}
+
+/// Записать событие с атрибуцией выхода (чистая, без глобального состояния).
+fn apply_probe_at(
+    h: &mut History,
+    ok: bool,
+    err: &str,
+    ts: u64,
+    exit_group: &str,
+    exit_node: &str,
+) {
+    let hour = hour_of(ts);
+    if h.first_ts == 0 {
+        h.first_ts = ts;
+    }
+    h.last_ts = ts;
+    bump_buckets(&mut h.buckets, ok, ts);
     if ok {
         h.ok_total += 1;
         h.last_ok_ts = ts;
@@ -137,6 +159,41 @@ fn apply_probe(h: &mut History, ok: bool, err: &str, ts: u64) {
         h.last_fail_ts = ts;
         h.last_error = err.to_string();
     }
+    h.recent.push_back(ProbeSample {
+        ts,
+        ok,
+        err: if ok { String::new() } else { err.to_string() },
+        exit_group: exit_group.to_string(),
+        exit_node: exit_node.to_string(),
+    });
+    while h.recent.len() > RECENT_LIMIT {
+        h.recent.pop_front();
+    }
+    if !exit_group.is_empty() {
+        bump_buckets(h.by_exit.entry(exit_group.to_string()).or_default(), ok, ts);
+        while h.by_exit.len() > EXIT_KEYS_LIMIT {
+            let victim = h
+                .by_exit
+                .iter()
+                .min_by_key(|(_, bs)| {
+                    bs.iter()
+                        .map(|b| b.fail * 1_000_000 + b.ok)
+                        .sum::<u64>()
+                })
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    h.by_exit.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Записать одно событие в историю (обратная совместимость для guard-каналов).
+fn apply_probe(h: &mut History, ok: bool, err: &str, ts: u64) {
+    apply_probe_at(h, ok, err, ts, "", "");
 }
 
 /// Суммы по окну 24ч: (ok, fail, непустых часов).
@@ -156,9 +213,8 @@ fn window_stats(h: &History, now: u64) -> (u64, u64, u64) {
     (ok, fail, covered)
 }
 
-/// Вердикт по окну: процент, достаточность данных и ярлык.
-/// Правки 3–4 спеца: до `probes >= 20 && span >= 1ч` — «наблюдаем» (без 100%),
-/// «стабилен (24ч)» требует ещё и `covered_hours >= 20`.
+/// Вердикт по окну: процент, достаточность данных, тир и ярлык.
+/// Пороги и тиры — SSOT в `metrics_contract`.
 pub fn verdict(ok: u64, fail: u64, covered_hours: u64, span_secs: u64) -> Value {
     let probes = ok + fail;
     let percent = if probes == 0 {
@@ -167,17 +223,7 @@ pub fn verdict(ok: u64, fail: u64, covered_hours: u64, span_secs: u64) -> Value 
         (ok as f64) * 100.0 / (probes as f64)
     };
     let sufficient = probes >= MIN_PROBES && span_secs >= MIN_SPAN_SECS;
-    let label = if !sufficient {
-        "наблюдаем"
-    } else if percent >= STABLE_PERCENT && covered_hours >= STABLE_COVERED_HOURS {
-        "стабилен (24ч)"
-    } else if percent >= 97.0 {
-        "редкие сбои"
-    } else if percent >= 90.0 {
-        "сбои"
-    } else {
-        "нестабилен"
-    };
+    let (tier, label) = crate::metrics_contract::channel_tier(percent, covered_hours, sufficient);
     json!({
         "percent": (percent * 10.0).round() / 10.0,
         "ok": ok,
@@ -186,7 +232,12 @@ pub fn verdict(ok: u64, fail: u64, covered_hours: u64, span_secs: u64) -> Value 
         "window_hours": WINDOW_HOURS,
         "covered_hours": covered_hours,
         "sufficient": sufficient,
+        "tier": tier,
         "label": label,
+        "min_probes": MIN_PROBES,
+        "probe_url": CHANNEL_PROBE_URL,
+        "probe_label": CHANNEL_PROBE_LABEL,
+        "stable_covered_hours": STABLE_COVERED_HOURS,
     })
 }
 
@@ -227,6 +278,41 @@ fn load_histories(v: &Value) -> BTreeMap<String, History> {
             }
         }
         hist.buckets.sort_by_key(|b| b.hour);
+        if let Some(arr) = h.get("recent").and_then(|x| x.as_array()) {
+            for r in arr {
+                hist.recent.push_back(ProbeSample {
+                    ts: r.get("ts").and_then(|x| x.as_u64()).unwrap_or(0),
+                    ok: r.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
+                    err: r.get("err").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    exit_group: r
+                        .get("exit_group")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    exit_node: r
+                        .get("exit_node")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+        if let Some(map) = h.get("by_exit").and_then(|x| x.as_object()) {
+            for (exit, arr) in map {
+                let mut bs = Vec::new();
+                if let Some(arr) = arr.as_array() {
+                    for b in arr {
+                        bs.push(Bucket {
+                            hour: b.get("hour").and_then(|x| x.as_u64()).unwrap_or(0),
+                            ok: b.get("ok").and_then(|x| x.as_u64()).unwrap_or(0),
+                            fail: b.get("fail").and_then(|x| x.as_u64()).unwrap_or(0),
+                        });
+                    }
+                }
+                bs.sort_by_key(|b| b.hour);
+                hist.by_exit.insert(exit.clone(), bs);
+            }
+        }
         out.insert(id.clone(), hist);
     }
     out
@@ -266,6 +352,24 @@ fn histories_to_json(instances: &BTreeMap<String, History>) -> serde_json::Map<S
             .iter()
             .map(|b| json!({ "hour": b.hour, "ok": b.ok, "fail": b.fail }))
             .collect();
+        let recent: Vec<Value> = h
+            .recent
+            .iter()
+            .map(|r| {
+                json!({
+                    "ts": r.ts, "ok": r.ok, "err": r.err,
+                    "exit_group": r.exit_group, "exit_node": r.exit_node
+                })
+            })
+            .collect();
+        let mut by_exit = serde_json::Map::new();
+        for (exit, bs) in &h.by_exit {
+            let arr: Vec<Value> = bs
+                .iter()
+                .map(|b| json!({ "hour": b.hour, "ok": b.ok, "fail": b.fail }))
+                .collect();
+            by_exit.insert(exit.clone(), json!(arr));
+        }
         map.insert(
             id.clone(),
             json!({
@@ -278,6 +382,8 @@ fn histories_to_json(instances: &BTreeMap<String, History>) -> serde_json::Map<S
                 "config_epoch": h.config_epoch,
                 "first_ts": h.first_ts,
                 "last_ts": h.last_ts,
+                "recent": recent,
+                "by_exit": by_exit,
             }),
         );
     }
@@ -290,7 +396,7 @@ fn save_to(
     udp: &BTreeMap<String, History>,
 ) -> Result<(), String> {
     let doc = json!({
-        "version": 2,
+        "version": 3,
         "instances": histories_to_json(instances),
         "udp": histories_to_json(udp),
     });
@@ -354,16 +460,27 @@ pub fn init() {
     }
 }
 
-/// Одно событие пробы канала (ok/fail + текст ошибки при провале).
-pub fn record_probe(id: &str, ok: bool, err: &str) {
+/// Одно событие пробы канала с атрибуцией текущего выхода.
+pub fn record_probe_meta(
+    id: &str,
+    ok: bool,
+    err: &str,
+    exit_group: &str,
+    exit_node: &str,
+) {
     let now = now_ts();
     let mut guard = lock_store();
     ensure_loaded(&mut guard);
     let Some(store) = guard.as_mut() else { return };
     let h = store.instances.entry(id.to_string()).or_default();
-    apply_probe(h, ok, err, now);
+    apply_probe_at(h, ok, err, now, exit_group, exit_node);
     store.dirty = true;
     maybe_save(store, now);
+}
+
+/// Одно событие пробы канала (ok/fail + текст ошибки при провале).
+pub fn record_probe(id: &str, ok: bool, err: &str) {
+    record_probe_meta(id, ok, err, "", "");
 }
 
 /// Одно UDP-событие пробера DPI (STUN через живой DPI-пул). Отдельный ряд:
@@ -379,6 +496,106 @@ pub fn record_probe_udp(id: &str, ok: bool, err: &str) {
     maybe_save(store, now);
 }
 
+/// Длина наблюдения ТОЛЬКО по бакетам внутри текущего 24ч-окна:
+/// `first_ts` не должен становиться вечно старым после ротации.
+fn window_span(h: &History, now: u64) -> u64 {
+    let hour = hour_of(now);
+    let oldest = h
+        .buckets
+        .iter()
+        .filter(|b| b.hour + WINDOW_HOURS > hour)
+        .map(|b| b.hour)
+        .min();
+    match oldest {
+        Some(oh) => h.last_ts.saturating_sub(oh * 3600),
+        None => 0,
+    }
+}
+
+/// Блок «сейчас»: последние 10 проб.
+fn recent_view(h: Option<&History>) -> Value {
+    let Some(h) = h else {
+        return json!({
+            "ok": 0, "fail": 0, "total": 0, "consec_fail": 0,
+            "last_ts": 0, "last_ok": false, "last_error": "",
+            "last_exit_group": "", "last_exit_node": ""
+        });
+    };
+    let mut ok = 0u64;
+    let mut fail = 0u64;
+    for r in &h.recent {
+        if r.ok {
+            ok += 1;
+        } else {
+            fail += 1;
+        }
+    }
+    let mut consec = 0u64;
+    for r in h.recent.iter().rev() {
+        if r.ok {
+            break;
+        }
+        consec += 1;
+    }
+    let last = h.recent.back();
+    json!({
+        "ok": ok,
+        "fail": fail,
+        "total": ok + fail,
+        "consec_fail": consec,
+        "last_ts": last.map(|r| r.ts).unwrap_or(0),
+        "last_ok": last.map(|r| r.ok).unwrap_or(false),
+        "last_error": last.map(|r| r.err.clone()).unwrap_or_default(),
+        "last_exit_group": last.map(|r| r.exit_group.clone()).unwrap_or_default(),
+        "last_exit_node": last.map(|r| r.exit_node.clone()).unwrap_or_default(),
+    })
+}
+
+/// Топ-5 выходов по числу сбоев за 24ч.
+fn exit_breakdown(h: Option<&History>, now: u64) -> Vec<Value> {
+    let Some(h) = h else { return Vec::new() };
+    let hour = hour_of(now);
+    let mut items: Vec<(u64, f64, Value)> = h
+        .by_exit
+        .iter()
+        .filter_map(|(exit, buckets)| {
+            let mut ok = 0u64;
+            let mut fail = 0u64;
+            for b in buckets {
+                if b.hour + WINDOW_HOURS <= hour {
+                    continue;
+                }
+                ok += b.ok;
+                fail += b.fail;
+            }
+            if fail == 0 {
+                return None;
+            }
+            let total = ok + fail;
+            let rate = if total == 0 {
+                0.0
+            } else {
+                fail as f64 * 100.0 / total as f64
+            };
+            Some((
+                fail,
+                rate,
+                json!({
+                    "exit": exit,
+                    "ok": ok,
+                    "fail": fail,
+                    "fail_rate": (rate * 10.0).round() / 10.0,
+                }),
+            ))
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    items.into_iter().take(5).map(|(_, _, v)| v).collect()
+}
+
 /// Вердикт одной серии по истории (или пустой вердикт, если истории нет).
 fn history_verdict(h: Option<&History>, now: u64) -> Value {
     let Some(h) = h else {
@@ -390,7 +607,7 @@ fn history_verdict(h: Option<&History>, now: u64) -> Value {
         return v;
     };
     let (ok, fail, covered) = window_stats(h, now);
-    let span = h.last_ts.saturating_sub(h.first_ts);
+    let span = window_span(h, now);
     let mut v = verdict(ok, fail, covered, span);
     v["last_error"] = json!(h.last_error);
     v["last_fail_ts"] = json!(h.last_fail_ts);
@@ -408,8 +625,11 @@ pub fn snapshot(id: &str) -> Value {
     let Some(store) = guard.as_ref() else {
         return json!({});
     };
-    let mut v = history_verdict(store.instances.get(id), now);
+    let h = store.instances.get(id);
+    let mut v = history_verdict(h, now);
     v["source"] = json!(source_for(id));
+    v["recent"] = recent_view(h);
+    v["exit_breakdown"] = json!(exit_breakdown(h, now));
     if crate::channels::instance_kind(id).as_deref() == Some(crate::channels::DPI) {
         let mut u = history_verdict(store.udp.get(id), now);
         u["source"] = json!("prober");
@@ -533,7 +753,7 @@ fn prober_loop(app: tauri::AppHandle, id: String, generation: u64) {
         "log",
         format!(
             "[Стабильность] пробер «{}» запущен ({}с, целевой хост {})",
-            id, PROBE_INTERVAL_SECS, PROBE_URL
+            id, PROBE_INTERVAL_SECS, CHANNEL_PROBE_URL
         ),
     );
     // Первая проба — через 5с (быстрый честный сигнал), дальше раз в 60с.
@@ -553,18 +773,30 @@ fn prober_loop(app: tauri::AppHandle, id: String, generation: u64) {
         if !crate::channels::enabled(&id) {
             return;
         }
+        let kind = crate::channels::instance_kind(&id).unwrap_or_default();
+        // PAID: до пробы фиксируем текущий выход, чтобы приписать сбой
+        // конкретной группе/ноде; ошибка резолва = пустая атрибуция, не сбой.
+        let exit = if kind == crate::channels::PAID {
+            crate::mihomo_api::resolve_exit(&id, Duration::from_secs(2))
+        } else {
+            None
+        };
+        let (group, node) = match exit {
+            Some((g, n)) => (g, n),
+            None => (String::new(), String::new()),
+        };
         let (ok, err) = probe_once(&id);
-        record_probe(&id, ok, &err);
+        record_probe_meta(&id, ok, &err, &group, &node);
         // PAID — рядом ингест истории нод из mihomo `/proxies` (Этап 5):
         // та же 60-секундная каденция, отдельный файл node_stability.json.
-        if crate::channels::instance_kind(&id).as_deref() == Some(crate::channels::PAID) {
+        if kind == crate::channels::PAID {
             crate::node_stability::ingest_once(&id);
         }
         if !ok {
             log::debug!("[Стабильность] «{}»: TCP-проба не прошла: {}", id, err);
         }
         // DPI — второй, независимый ряд: UDP STUN через живой DPI-пул.
-        if crate::channels::instance_kind(&id).as_deref() == Some(crate::channels::DPI) {
+        if kind == crate::channels::DPI {
             let (udp_ok, udp_err) = match crate::voice_probe::probe_stun_once(
                 crate::voice_probe::ProbePath::LiveDpi,
             ) {
@@ -607,7 +839,7 @@ fn probe_once(id: &str) -> (bool, String) {
         Ok(c) => c,
         Err(e) => return (false, format!("не собрать клиент проб: {}", e)),
     };
-    match client.get(PROBE_URL).send() {
+    match client.get(CHANNEL_PROBE_URL).send() {
         Ok(r) => classify_204(Some(r.status().as_u16())),
         Err(e) => (false, format!("нет ответа: {}", e)),
     }
@@ -656,9 +888,11 @@ mod tests {
         let v = verdict(996, 4, 20, 86_400);
         assert_eq!(v["label"], "стабилен (24ч)");
         assert_eq!(v["percent"], 99.6);
-        // 99.6%, но покрытие 5ч — НЕ «стабилен (24ч)» (правка 4 спеца).
+        // 99.6%, но покрытие 5ч — НЕ «стабилен (24ч)» и НЕ «редкие сбои»:
+        // честный тир «пока ок (5ч/24ч)».
         let v = verdict(996, 4, 5, 18_000);
-        assert_eq!(v["label"], "редкие сбои");
+        assert_eq!(v["tier"], "accumulating_ok");
+        assert_eq!(v["label"], "пока ок (5ч/24ч)");
         // 98% — редкие сбои; 95% — сбои; 80% — нестабилен.
         assert_eq!(verdict(98, 2, 24, 86_400)["label"], "редкие сбои");
         assert_eq!(verdict(95, 5, 24, 86_400)["label"], "сбои");
@@ -736,6 +970,65 @@ mod tests {
         let missing = p.with_file_name("nope.json");
         let (m, u) = load_from(&missing);
         assert!(m.is_empty() && u.is_empty());
+    }
+
+    #[test]
+    fn window_span_ignores_buckets_outside_window() {
+        let now = 800_000 * 3600 + 120;
+        let mut h = History::default();
+        // Старый бакет вне 24ч окна + свежий.
+        h.buckets.push(Bucket { hour: hour_of(now) - 30, ok: 50, fail: 0 });
+        h.buckets.push(Bucket { hour: hour_of(now), ok: 20, fail: 0 });
+        h.last_ts = now;
+        let (ok, fail, covered) = window_stats(&h, now);
+        assert_eq!((ok, fail, covered), (20, 0, 1));
+        let span = window_span(&h, now);
+        assert!(span < MIN_SPAN_SECS, "старый бакет не должен давать span суток: {}", span);
+        let v = history_verdict(Some(&h), now);
+        assert_eq!(v["sufficient"], false);
+    }
+
+    #[test]
+    fn recent_and_exit_breakdown_are_attributed() {
+        let now = 900_000 * 3600 + 300;
+        let mut h = History::default();
+        for i in 0..12 {
+            let ts = now - (12 - i) * 60;
+            let (ok, g) = if i < 2 { (true, "EE ⭐️") } else { (false, "CZ 🚀") };
+            apply_probe_at(&mut h, ok, if ok { "" } else { "HTTP 500" }, ts, g, "node-x");
+        }
+        let r = recent_view(Some(&h));
+        assert_eq!(r["total"], 10, "храним только последние 10 проб");
+        assert_eq!(r["fail"], 10);
+        assert_eq!(r["consec_fail"], 10);
+        assert_eq!(r["last_exit_group"], "CZ 🚀");
+        let br = exit_breakdown(Some(&h), now);
+        // В разбивку попадают только выходы с хотя бы одним сбоем (EE был ok).
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0]["exit"], "CZ 🚀");
+        assert_eq!(br[0]["fail"], 10);
+        assert_eq!(br[0]["ok"], 0);
+    }
+
+    #[test]
+    fn load_v2_without_recent_or_by_exit_is_safe() {
+        let v = json!({
+            "version": 2,
+            "instances": {
+                "paid-1": {
+                    "buckets": [{"hour": 100, "ok": 5, "fail": 1}],
+                    "ok_total": 5, "fail_total": 1, "last_ok_ts": 100,
+                    "last_fail_ts": 101, "last_error": "x", "config_epoch": "",
+                    "first_ts": 100, "last_ts": 101
+                }
+            },
+            "udp": {}
+        });
+        let map = load_histories(&v);
+        let h = map.get("paid-1").expect("loaded");
+        assert_eq!(h.recent.len(), 0);
+        assert!(h.by_exit.is_empty());
+        assert_eq!(h.buckets.len(), 1);
     }
 
     #[test]

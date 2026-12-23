@@ -850,6 +850,15 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
         .ok_or("Профиль DPI не найден")?;
     let engine = WinwsEngine::from_profile(profile)
         .map_err(|e| format!("Профиль «{}»: {}", profile_name, e))?;
+    let final_args = resolve_dpi_profile_args(profile)
+        .map_err(|e| format!("Профиль «{}»: {}", profile_name, e))?;
+    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name, WinwsRole::DpiChannel)
+}
+
+/// Итоговые аргументы выбранного DPI-профиля для scoped-запуска (AppPorts).
+/// Один источник истины для старта winws и проверки покрытия hostlist.
+pub(crate) fn resolve_dpi_profile_args(profile: &serde_json::Value) -> Result<Vec<String>, String> {
+    let engine = WinwsEngine::from_profile(profile)?;
     let lists_dir = config::get_app_dir().join("lists").to_string_lossy().replace("\\", "/");
     let bin_dir = get_bin_dir()?.to_string_lossy().replace("\\", "/");
     let lua_dir = lua_dir_for(engine);
@@ -863,7 +872,7 @@ pub fn start_winws_for_apps(app: &AppHandle, profile_name: &str) -> Result<Strin
     let (final_args, _) = resolve_args_core_mode_for_engine(
         profile["args"].as_str().unwrap_or(""), game_filter, &lists_dir, &bin_dir, &lua_dir, true, engine, ResolveMode::AppPorts,
     )?;
-    spawn_winws(app, final_args, false, WinwsScope::BoundedDirectPorts, engine, profile_name, WinwsRole::DpiChannel)
+    Ok(final_args)
 }
 
 /// Тихий запуск произвольного шаблона аргументов (используется диагностикой;

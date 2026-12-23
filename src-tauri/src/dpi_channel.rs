@@ -74,6 +74,158 @@ pub fn selected_profile() -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Покрывает ли активный DPI-профиль конкретный домен. DPI-обход — не
+/// универсальный туннель: вне hostlist профиля winws не вмешивается.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DpiHostCoverage {
+    /// Профиль без hostlist — desync применяется ко всему scoped-трафику.
+    Global,
+    /// Домен в hostlist и не исключён.
+    Matched,
+    /// Hostlist используется, но домен не входит в него или исключён.
+    NotCovered,
+    /// Не удалось достоверно определить покрытие (fail-closed).
+    Unknown,
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone)]
+struct HostlineRule {
+    pattern: String,
+    strict: bool,
+}
+
+impl HostlineRule {
+    /// Точная семантика `hostlist.c`: комментарии — только если первый
+    /// символ строки `#`, `;` или `/`; пробелы не обрезаются; `^` снимается
+    /// и включает strict-match (только точный хост, без поддоменов).
+    fn parse(raw: &str) -> Option<Self> {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.is_empty() || matches!(line.as_bytes()[0], b'#' | b';' | b'/') {
+            return None;
+        }
+        let (strict, rest) = match line.strip_prefix('^') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        Some(Self {
+            pattern: rest.to_ascii_lowercase(),
+            strict,
+        })
+    }
+
+    /// Семантика zapret hostlist: обычная строка матчит хост и его
+    /// поддомены, `^` — только точное совпадение.
+    fn matches(&self, host: &str) -> bool {
+        if self.strict {
+            host == self.pattern
+        } else {
+            host == self.pattern || host.ends_with(&format!(".{}", self.pattern))
+        }
+    }
+}
+
+fn parse_domain_list(value: &str, out: &mut Vec<HostlineRule>) {
+    for item in value.split(',') {
+        if let Some(rule) = HostlineRule::parse(item) {
+            out.push(rule);
+        }
+    }
+}
+
+fn read_hostlist_file(path: &str, out: &mut Vec<HostlineRule>) -> Result<(), ()> {
+    let mut target = std::path::PathBuf::from(path);
+    if !target.is_absolute() && !target.exists() {
+        target = crate::config::get_app_dir().join(&target);
+    }
+    let text = std::fs::read_to_string(&target).map_err(|_| ())?;
+    for line in text.lines() {
+        if let Some(rule) = HostlineRule::parse(line) {
+            out.push(rule);
+        }
+    }
+    Ok(())
+}
+
+/// Чистое ядро покрытия по уже разрешённым аргументам winws (AppPorts):
+/// читает `--hostlist`/`--hostlist-exclude` (файлы и списки доменов).
+/// Отсутствие hostlist-аргументов означает Global; отсутствующий/нечитаемый
+/// файл — Unknown (лучше не использовать DPI, чем соврать).
+pub(crate) fn dpi_host_coverage_from_args(host: &str, args: &[String]) -> DpiHostCoverage {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return DpiHostCoverage::Unknown;
+    }
+    let mut include_args = false;
+    let mut includes: Vec<HostlineRule> = Vec::new();
+    let mut excludes: Vec<HostlineRule> = Vec::new();
+    for arg in args {
+        if let Some(value) = arg.strip_prefix("--hostlist-domains=") {
+            include_args = true;
+            parse_domain_list(value, &mut includes);
+        } else if let Some(value) = arg.strip_prefix("--hostlist-exclude-domains=") {
+            parse_domain_list(value, &mut excludes);
+        } else if let Some(value) = arg.strip_prefix("--hostlist=") {
+            include_args = true;
+            if read_hostlist_file(value, &mut includes).is_err() {
+                return DpiHostCoverage::Unknown;
+            }
+        } else if let Some(value) = arg.strip_prefix("--hostlist-exclude=") {
+            if read_hostlist_file(value, &mut excludes).is_err() {
+                return DpiHostCoverage::Unknown;
+            }
+        }
+    }
+    // Нет hostlist-ограничения (или фактически пустой include-набор —
+    // winws считает пустую коллекцию «пропускать всё») → покрытие глобальное.
+    if !include_args || includes.is_empty() {
+        return DpiHostCoverage::Global;
+    }
+    if excludes.iter().any(|rule| rule.matches(&host)) {
+        return DpiHostCoverage::NotCovered;
+    }
+    if includes.iter().any(|rule| rule.matches(&host)) {
+        return DpiHostCoverage::Matched;
+    }
+    DpiHostCoverage::NotCovered
+}
+
+/// Покрытие домена активным выбранным DPI-профилем. Ошибки чтения профиля
+/// или конфига — честный Unknown (fail-closed).
+pub fn dpi_host_coverage(host: &str) -> DpiHostCoverage {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return DpiHostCoverage::Unknown;
+    }
+    let profile_name = match selected_profile() {
+        Ok(name) => name,
+        Err(_) => return DpiHostCoverage::Unknown,
+    };
+    let profiles = match crate::config::read_profiles() {
+        Ok(profiles) => profiles,
+        Err(_) => return DpiHostCoverage::Unknown,
+    };
+    let Some(profile) = profiles
+        .iter()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(profile_name.as_str()))
+    else {
+        return DpiHostCoverage::Unknown;
+    };
+    match crate::process::resolve_dpi_profile_args(profile) {
+        Ok(args) => dpi_host_coverage_from_args(&host, &args),
+        Err(_) => DpiHostCoverage::Unknown,
+    }
+}
+
 fn remember_error(state: &mut DpiRuntime, error: String) -> String {
     state.phase = DpiPhase::Error;
     state.bound_port = None;

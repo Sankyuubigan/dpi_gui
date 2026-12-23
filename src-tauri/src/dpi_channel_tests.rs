@@ -158,3 +158,82 @@ fn owns_transport_false_for_error_stop_failed_and_dead_running() {
         *state = previous;
     }
 }
+
+fn coverage_fixture(files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "proxyhydra_dpi_coverage_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("coverage fixture dir");
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).expect("coverage fixture file");
+    }
+    dir
+}
+
+#[test]
+fn dpi_coverage_outside_inside_excluded_and_suffix_semantics() {
+    let dir = coverage_fixture(&[
+        ("include.txt", "googlevideo.com\n"),
+        ("exclude.txt", "bad.googlevideo.com\n"),
+    ]);
+    let include = format!("--hostlist={}", dir.join("include.txt").to_string_lossy().replace('\\', "/"));
+    let exclude = format!("--hostlist-exclude={}", dir.join("exclude.txt").to_string_lossy().replace('\\', "/"));
+    let args = vec![include.clone(), exclude.clone()];
+
+    assert_eq!(
+        dpi_host_coverage_from_args("example.org", &args),
+        DpiHostCoverage::NotCovered,
+        "домен вне hostlist не покрыт"
+    );
+    assert_eq!(
+        dpi_host_coverage_from_args("googlevideo.com", &args),
+        DpiHostCoverage::Matched
+    );
+    assert_eq!(
+        dpi_host_coverage_from_args("a.googlevideo.com", &args),
+        DpiHostCoverage::Matched,
+        "обычная строка покрывает поддомены"
+    );
+    assert_eq!(
+        dpi_host_coverage_from_args("bad.googlevideo.com", &args),
+        DpiHostCoverage::NotCovered,
+        "exclude проверяется раньше include"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dpi_coverage_strict_rule_matches_only_exact_host() {
+    let dir = coverage_fixture(&[("include.txt", "^dns.google\n")]);
+    let args = vec![format!("--hostlist={}", dir.join("include.txt").to_string_lossy().replace('\\', "/"))];
+    assert_eq!(dpi_host_coverage_from_args("dns.google", &args), DpiHostCoverage::Matched);
+    assert_eq!(
+        dpi_host_coverage_from_args("a.dns.google", &args),
+        DpiHostCoverage::NotCovered,
+        "^dns.google не должен матчить поддомены"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dpi_coverage_without_hostlist_is_global_and_missing_file_is_unknown() {
+    assert_eq!(
+        dpi_host_coverage_from_args("any.example", &[]),
+        DpiHostCoverage::Global,
+        "профиль без --hostlist работает глобально"
+    );
+    let missing = vec![format!(
+        "--hostlist={}",
+        std::env::temp_dir().join("proxyhydra_no_such_hostlist.txt").to_string_lossy().replace('\\', "/")
+    )];
+    assert_eq!(
+        dpi_host_coverage_from_args("any.example", &missing),
+        DpiHostCoverage::Unknown,
+        "нечитаемый hostlist — fail-closed Unknown"
+    );
+}

@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use serde_json::json;
 
+/// Сериализация тестов, которые подменяют DPI_GUI_APP_DIR (sandbox).
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn get_app_dir() -> PathBuf {
     // Тест/дев-оверрайд: вместо реального AppData — своя папка (sandbox для
     // юнит-тестов ensure_directories_and_files; в проде переменная не задана).
@@ -495,9 +499,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Оба env-теста (ensure… и merge-миграция) крутят общий DPI_GUI_APP_DIR —
-    /// без сериализации они гонялись бы за переменной окружения.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::ENV_LOCK;
 
     #[test]
     fn cookie_source_roundtrip_replaces_and_clears() {

@@ -805,10 +805,49 @@ fn warmup_channel(port: u16) -> Probe {
     last
 }
 
+/// Метаданные прогресса для одного канала внутри общего прогона.
+/// `channel_test_one` передаёт None — одиночный перетест не рисует общий прогрессбар.
+#[derive(Clone, Copy)]
+struct TestProgress {
+    index: usize,
+    total: usize,
+}
+
+fn emit_test_stage(
+    app: &AppHandle,
+    id: &str,
+    name: &str,
+    progress: Option<TestProgress>,
+    stage: &str,
+    elapsed: u64,
+) {
+    let Some(p) = progress else { return };
+    let _ = app.emit(
+        "channel-test-progress",
+        json!({
+            "id": id,
+            "name": name,
+            "state": "stage",
+            "stage": stage,
+            "index": p.index,
+            "total": p.total,
+            "elapsed": elapsed,
+        }),
+    );
+}
+
 /// Живой тест одного канала. Активный — на его боевом порту (второй mihomo
 /// не нужен), остальные — тестовый стенд (mihomo 7920 + aether 10828 для
 /// psiphon). Тестовые процессы гасятся KillOnDrop'ом при любом выходе.
 pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
+    test_channel_with_progress(app, id, None)
+}
+
+fn test_channel_with_progress(
+    app: &AppHandle,
+    id: &str,
+    progress: Option<TestProgress>,
+) -> Result<Value, String> {
     let t0 = Instant::now();
     if id.contains('\\') || id.contains('/') || id.contains("..") {
         return Err(format!("Недопустимый id канала: «{}»", id));
@@ -833,21 +872,12 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
         }
         TestTarget::Legacy { kind, token } => {
             let active = if kind == crate::channels::PAID {
-                !live_id.is_empty()
-                    && crate::channels::instance_config(&live_id, "paid_profile") == *token
+                !live_id.is_empty() && live_id == *token
             } else {
                 live_id == *kind
             };
-            let reg = proxy_core::paid_profiles_list();
-            let name = reg["profiles"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|p| p["file"].as_str() == Some(token.as_str()))
-                        .and_then(|p| p["name"].as_str())
-                })
-                .unwrap_or(token.as_str())
-                .to_string();
+            let n = crate::channels::instance_name(token);
+            let name = if n.is_empty() { token.clone() } else { n };
             (name, active)
         }
     };
@@ -858,6 +888,7 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
     };
     emit_log(app, format!("[Тест каналов] «{}»: старт{}...", name,
         if active { " (активный, боевой порт)" } else { " (тестовый стенд)" }));
+    emit_test_stage(app, id, &name, progress, "старт", t0.elapsed().as_secs());
 
     let mut aether_child: Option<crate::win_job::TreeChild> = None;
     // Тестовый mihomo должен жить ВСЮ test_channel (до конца функции). До
@@ -866,14 +897,14 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
     // 10061 (порт закрылся) → ложные «МЁРТВ» на живых каналах (инцидент 21.11.26).
     let mut child: Option<KillOnDrop> = None;
     if !active {
+        emit_test_stage(app, id, &name, progress, "подготовка стенда", t0.elapsed().as_secs());
         // Боевой конфиг: у мульти-ячейки свой файл в её instance-каталоге
         // (генерим при отсутствии — как при включении, только в её каталог);
         // одиночные типы делят файл типа; платный собирается из профиля юзера.
         let combat_text = match &target {
             TestTarget::Cell { id, kind } => match kind.as_str() {
                 crate::channels::PAID => {
-                    let file = crate::channels::instance_config(id, "paid_profile");
-                    let src = proxy_core::proxy_dir().join("paid_profiles").join(&file);
+                    let src = proxy_core::paid_channel_source_path(id)?;
                     std::fs::read_to_string(&src)
                         .map_err(|e| format!("не прочитать {}: {}", src.display(), e))?
                 }
@@ -911,8 +942,12 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
                 Some(p) => std::fs::read_to_string(&p)
                     .map_err(|e| format!("не прочитать {}: {}", p.display(), e))?,
                 None => {
-                    // Платный: исходник юзера в paid_profiles/ (личное, в AppData).
-                    let src = proxy_core::proxy_dir().join("paid_profiles").join(token);
+                    // Легаси-токен платного: канал по id (после миграции) или
+                    // старый файл в paid_profiles/ (только до миграции).
+                    let src = match proxy_core::paid_channel_source_path(token) {
+                        Ok(p) => p,
+                        Err(_) => proxy_core::proxy_dir().join("paid_profiles").join(token),
+                    };
                     std::fs::read_to_string(&src)
                         .map_err(|e| format!("не прочитать {}: {}", src.display(), e))?
                 }
@@ -947,6 +982,7 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
             "[Тест каналов] «{}»: ⚪ НЕ ЗАПУЩЕН — канал включён, но боевой mihomo не отвечает (упал? выключили извне?)",
             name
         ));
+        emit_test_stage(app, id, &name, progress, "не запущен", t0.elapsed().as_secs());
         return Ok(json!({
             "id": id, "name": name, "status": "not_running", "active": true, "port": port,
             "note": "боевой mihomo не отвечает — выключи и включи канал заново, потом перетестируй",
@@ -954,14 +990,20 @@ pub fn test_channel(app: &AppHandle, id: &str) -> Result<Value, String> {
         }));
     }
 
+    emit_test_stage(app, id, &name, progress, "прогрев", t0.elapsed().as_secs());
     let w = warmup_channel(port);
     emit_log(app, format!("[Тест каналов] «{}»: прогрев — {}", name, w.detail));
     // Страна нужна ПЕРЕД гео-пробой (country gate: RU/BY/... = блок).
+    emit_test_stage(app, id, &name, progress, "страна выхода", t0.elapsed().as_secs());
     let (cc, cc_probe) = probe_country(port);
     emit_log(app, format!("[Тест каналов] «{}»: {}", name, cc_probe.detail));
+    emit_test_stage(app, id, &name, progress, "ютуб/медиа", t0.elapsed().as_secs());
     let y = probe_youtube(port);  // составная: HTTPS youtube + googlevideo
+    emit_test_stage(app, id, &name, progress, "гео", t0.elapsed().as_secs());
     let g = probe_geo(port, &cc); // country gate + openrouter + aistudio/gemini
+    emit_test_stage(app, id, &name, progress, "скорость", t0.elapsed().as_secs());
     let s = probe_speed(port);
+    emit_test_stage(app, id, &name, progress, "вердикт", t0.elapsed().as_secs());
     let (status, note) = verdict(&y, &g, &cc);
 
     emit_log(app, format!(
@@ -1004,23 +1046,65 @@ pub fn channel_test_all(app: &AppHandle) -> Result<Vec<Value>, String> {
                 ))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            crate::channels::readiness(&kind, &cfg).is_ok() || crate::channels::enabled(id)
+            crate::channels::readiness(id, &kind, &cfg).is_ok() || crate::channels::enabled(id)
         })
         .collect();
+    let total = ids.len();
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = app.emit(
+        "channel-test-progress",
+        json!({ "state": "start", "total": total, "started_at_ms": started_ms }),
+    );
     let mut results = Vec::new();
-    for id in &ids {
-        let _ = app.emit("channel-test-progress", json!({ "id": id, "state": "running" }));
-        let r = match test_channel(app, id) {
+    for (i, id) in ids.iter().enumerate() {
+        let index = i + 1;
+        let raw_name = crate::channels::instance_name(id);
+        let name = if raw_name.is_empty() { id.clone() } else { raw_name };
+        let _ = app.emit(
+            "channel-test-progress",
+            json!({
+                "id": id, "name": name, "state": "running",
+                "index": index, "total": total, "stage": "старт",
+                "elapsed": 0, "started_at_ms": started_ms,
+            }),
+        );
+        let r = match test_channel_with_progress(app, id, Some(TestProgress { index, total })) {
             Ok(v) => v,
             Err(e) => {
                 emit_log(app, format!("[Тест каналов] {}: ошибка — {}", id, e));
-                json!({ "id": id, "status": "dead", "error": e })
+                json!({ "id": id, "name": name, "status": "dead", "error": e })
             }
         };
-        let _ = app.emit("channel-test-progress", json!({ "id": id, "state": "done", "result": r }));
+        let elapsed = r.get("elapsed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let _ = app.emit(
+            "channel-test-progress",
+            json!({
+                "id": id, "name": name, "state": "done",
+                "index": index, "total": total, "elapsed": elapsed,
+                "result": &r,
+            }),
+        );
         results.push(r);
     }
+    let _ = app.emit(
+        "channel-test-progress",
+        json!({
+            "state": "finished", "total": total,
+            "elapsed": app_started_elapsed_ms(started_ms),
+        }),
+    );
     Ok(results)
+}
+
+fn app_started_elapsed_ms(started_ms: u64) -> u64 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(started_ms);
+    now_ms.saturating_sub(started_ms)
 }
 
 // ---------- Тесты чистой логики (порты/вердикты; живые пробы — только в UI) ----------
@@ -1224,9 +1308,12 @@ mod live {
             Some(p) => std::fs::read_to_string(p)
                 .map_err(|e| format!("не прочитать {}: {}", p.display(), e))?,
             None => {
-                let src = proxy_core::proxy_dir().join("paid_profiles").join(id);
+                let src = match proxy_core::paid_channel_source_path(id) {
+                    Ok(p) => p,
+                    Err(_) => proxy_core::proxy_dir().join("paid_profiles").join(id),
+                };
                 std::fs::read_to_string(&src).map_err(|e| {
-                    format!("не прочитать {}: {} (нет платного профиля в AppData)", src.display(), e)
+                    format!("не прочитать {}: {} (нет подписки канала в AppData)", src.display(), e)
                 })?
             }
         };

@@ -9,6 +9,8 @@ mod acl_check;
 mod app_routing;
 mod channels;
 mod stability;
+mod mihomo_api;
+mod metrics_contract;
 mod app_packet;
 mod packet_filter;
 mod app_socks;
@@ -362,11 +364,6 @@ async fn channel_bind_config(
     .map_err(|e| format!("привязка конфига: {}", e))?
 }
 
-#[tauri::command]
-fn channel_select_paid_profile(profile: String) -> Result<serde_json::Value, String> {
-    channels::set_paid_profile(&profile)
-}
-
 /// Ручной сброс истории стабильности (одной ячейки или всей).
 #[tauri::command]
 fn stability_reset(id: Option<String>) -> Result<(), String> {
@@ -495,38 +492,56 @@ async fn channel_voice_probe(id: String) -> Result<serde_json::Value, String> {
 // ==== Вкладка «Канал» (PRP 18.11.26): личные каналы юзера + WG-креды ====
 // Личное живёт ТОЛЬКО в AppData и попадает туда только импортом на машине юзера.
 
+/// Создать платный канал вместе с подпиской (ссылка / оффлайн / .yaml).
+/// Сеть+валидация в spawn_blocking, канал появляется только при успехе.
 #[tauri::command]
-fn paid_profiles_list() -> serde_json::Value {
-    proxy_core::paid_profiles_list()
-}
-
-#[tauri::command]
-fn paid_profile_add(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
-    proxy_core::paid_profile_add(&path, &app)
-}
-
-/// Импорт подписки по ссылке (HAPP / URI-список / YAML mihomo) и обновление
-/// существующей — сеть+валидация в spawn_blocking, чтобы не вешать окно.
-#[tauri::command]
-async fn paid_subscription_add(app: AppHandle, url: String) -> Result<serde_json::Value, String> {
+async fn paid_channel_create(
+    app: AppHandle,
+    name: String,
+    input: Option<String>,
+    path: Option<String>,
+) -> Result<serde_json::Value, String> {
     let result = tauri::async_runtime::spawn_blocking(move || {
-        proxy_core::paid_subscription_add(&url, &app)
+        proxy_core::paid_channel_create(
+            &name,
+            input.as_deref(),
+            path.as_deref(),
+            &app,
+        )
     })
     .await
-    .map_err(|e| format!("поток загрузки подписки прерван: {}", e))?;
+    .map_err(|e| format!("поток создания подписки прерван: {}", e))?;
     if let Err(err) = &result {
-        log::warn!("[Канал] добавление подписки не удалось: {}", err);
+        log::warn!("[Канал] создание платного канала не удалось: {}", err);
     }
     result
 }
 
 #[tauri::command]
-async fn paid_subscription_refresh(
+async fn paid_channel_replace(
     app: AppHandle,
-    file_id: String,
+    id: String,
+    input: Option<String>,
+    path: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let result = tauri::async_runtime::spawn_blocking(move || {
-        proxy_core::paid_subscription_refresh(&file_id, &app)
+        proxy_core::paid_channel_replace(&id, input.as_deref(), path.as_deref(), &app)
+    })
+    .await
+    .map_err(|e| format!("поток замены подписки прерван: {}", e))?;
+    if let Err(err) = &result {
+        log::warn!("[Канал] замена подписки не удалась: {}", err);
+    }
+    result
+}
+
+#[tauri::command]
+async fn paid_channel_refresh(
+    app: AppHandle,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        proxy_core::paid_channel_refresh(&id, &app)
     })
     .await
     .map_err(|e| format!("поток обновления подписки прерван: {}", e))?;
@@ -575,11 +590,6 @@ async fn channel_test_all(app: AppHandle) -> Result<Vec<serde_json::Value>, Stri
     tauri::async_runtime::spawn_blocking(move || crate::channel_test::channel_test_all(&app))
         .await
         .map_err(|e| format!("поток теста прерван: {}", e))?
-}
-
-#[tauri::command]
-fn paid_profile_delete(app: AppHandle, file_id: String) -> Result<serde_json::Value, String> {
-    proxy_core::paid_profile_delete(&file_id, &app)
 }
 
 #[tauri::command]
@@ -1019,7 +1029,6 @@ fn main() {
             channel_delete,
             channel_bind_config,
             channel_set_intercept,
-            channel_select_paid_profile,
             stability_reset,
             profile_voice_quick,
             profile_voice_soak,
@@ -1029,11 +1038,9 @@ fn main() {
             job_registry::job_get_state,
             dpi_probe_tcp,
             pac_set,
-            paid_profiles_list,
-            paid_profile_add,
-            paid_subscription_add,
-            paid_subscription_refresh,
-            paid_profile_delete,
+            paid_channel_create,
+            paid_channel_replace,
+            paid_channel_refresh,
             paid_countries_list,
             paid_country_select,
             paid_countries_health,
