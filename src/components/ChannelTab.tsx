@@ -75,6 +75,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const [ruleDrafts, setRuleDrafts] = useState<Record<string, { kind: string; value: string }>>({});
   const [portDraft, setPortDraft] = useState<Record<string, string>>({});
   const [dpiProbeBusy, setDpiProbeBusy] = useState(false);
+  const [dpiPreflightWarning, setDpiPreflightWarning] = useState("");
   const [dpiProbeTarget, setDpiProbeTarget] = useState({ host: "example.com", port: "80" });
   const [dpiProbe, setDpiProbe] = useState<{
     result?: string;
@@ -579,14 +580,54 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   const saveDpiProfile = async (name: string) => {
     if (!config) return;
+    const previous = String(config.dpiProfile || "");
     const next = { ...config, dpiProfile: name };
     setConfig(next);
     try {
       await invoke("save_config", { config: next });
       logMsg(`Канал: DPI-профиль «${name || "не выбран"}» сохранён.`);
       if (liveId === "dpi" && name.trim()) {
+        setDpiPreflightWarning("");
+        // Этап 4.2 ответа спеца 05: при подтверждённом test_stand_parallel
+        // проверяем кандидата на тест-стенде ДО перезапуска живого канала.
+        try {
+          const cand: any = await invoke("dpi_profile_preflight", {
+            profileName: name,
+            previousProfile: previous || null,
+            candidate: true,
+          });
+          if (cand?.skipped) {
+            logMsg(`Канал: preflight кандидата пропущен — ${cand?.note ?? cand?.reason ?? "нет test_stand_parallel"}`);
+          } else if (cand?.report) {
+            const overall = String(cand.report.overall ?? "unknown");
+            logMsg(`Канал: preflight кандидата «${name}» — overall=${overall}.`);
+            if (cand.warning) {
+              setDpiPreflightWarning(String(cand.warning));
+              logMsg(`Канал: ВНИМАНИЕ: ${cand.warning}`);
+            }
+          }
+        } catch (e: any) {
+          logMsg(`Канал: preflight кандидата не выполнен — ${e}`);
+        }
         logMsg("Канал: DPI-профиль изменён на активном канале — перезапускаю обход...");
         await enableChannel("dpi", true);
+        // После запуска нового winws/winws2 всегда проверяем живой DPI-пул:
+        // сломанный профиль не должен молча оставлять Discord без TLS.
+        try {
+          const live: any = await invoke("dpi_profile_preflight", {
+            profileName: name,
+            previousProfile: previous || null,
+            candidate: false,
+          });
+          if (live?.warning) {
+            setDpiPreflightWarning(String(live.warning));
+            logMsg(`Канал: ВНИМАНИЕ: ${live.warning}`);
+          } else if (live?.report) {
+            logMsg(`Канал: preflight профиля «${name}» — overall=${live.report.overall ?? "unknown"}.`);
+          }
+        } catch (e: any) {
+          logMsg(`Канал: preflight профиля не выполнен — ${e}`);
+        }
       }
     } catch (e: any) {
       logMsg(`Канал: не удалось сохранить DPI-профиль: ${e}`);
@@ -1124,6 +1165,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   return (
     <div className="flex flex-col gap-4">
+      {dpiPreflightWarning && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm text-amber-800">
+          <b>Проверка DPI-профиля:</b> {dpiPreflightWarning}
+        </div>
+      )}
       {/* Тонкий статус: Pac находится ниже списка каналов, тест здесь не нужен. */}
       <div className="bg-white px-4 py-2.5 rounded-xl border border-gray-100">
         <div className="flex items-center justify-between gap-3 flex-wrap">

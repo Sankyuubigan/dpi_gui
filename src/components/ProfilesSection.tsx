@@ -138,12 +138,19 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
     try {
       const r: any = await invoke("profile_voice_quick", { profileName });
       setQuickResult(r);
-      const tcpOk = Boolean(r?.tcp?.ok);
-      const stunVerdict = r?.stun?.verdict ?? "—";
+      const gateway = r?.gateway_tcp ?? r?.tcp;
+      const stun = r?.neutral_stun ?? r?.stun;
+      const tcpOk = Boolean(gateway?.ok);
+      const overall = String(r?.overall ?? (tcpOk ? "ok" : "failed"));
+      const ws = r?.voice_ws_tcp;
+      const wsText = ws?.status === "probed"
+        ? (ws?.ok ? `voice_ws OK (${ws?.rtt_ms} мс)` : `voice_ws FAIL (${ws?.error ?? "нет ответа"})`)
+        : `voice_ws ${ws?.status ?? "skipped"}`;
       appendEntry(
-        `[Голос] ${profileName}: TCP gateway ${tcpOk ? "OK" : "FAIL"}; ` +
-          `STUN ${r?.stun?.received ?? 0}/${r?.stun?.sent ?? 0} (${stunVerdict}); путь: ${r?.path ?? "—"}`,
-        tcpOk ? "ok" : "warn",
+        `[Голос] ${profileName}: overall=${overall}; ` +
+          `gateway ${tcpOk ? "OK" : "FAIL"}; ${wsText}; ` +
+          `STUN ${stun?.received ?? 0}/${stun?.sent ?? 0} (${stun?.verdict ?? "—"}); путь: ${r?.path ?? "—"}`,
+        overall === "failed" ? "warn" : "ok",
       );
       if (r?.note) appendLog(String(r.note));
     } catch (e: any) {
@@ -309,23 +316,40 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
                 stopBtn("Остановить замер: текущая проба завершится, остальные не запустятся", true)}
             </div>
           </div>
-          {quickResult && (
+          {quickResult && (() => {
+            const gateway = quickResult.gateway_tcp ?? quickResult.tcp;
+            const stun = quickResult.neutral_stun ?? quickResult.stun;
+            const ipd = quickResult.voice_udp_ipd ?? quickResult.ipd;
+            const ws = quickResult.voice_ws_tcp;
+            return (
             <div className="mt-2 text-xs text-gray-700 space-y-1">
               <p>
-                <b>TCP gateway.discord.gg:</b>{" "}
-                {quickResult.tcp?.ok
-                  ? `OK (${quickResult.tcp?.rtt_ms} мс)`
-                  : `FAIL (${quickResult.tcp?.error ?? "нет ответа"})`}
+                <b>Итог:</b>{" "}
+                <span className={quickResult.overall === "failed" ? "text-red-700 font-semibold" : ""}>
+                  {quickResult.overall ?? "—"}
+                </span>
               </p>
               <p>
-                <b>STUN UDP:</b> {quickResult.stun?.received ?? 0}/{quickResult.stun?.sent ?? 0} ·{" "}
-                {quickResult.stun?.verdict ?? "—"}
+                <b>TCP gateway.discord.gg:</b>{" "}
+                {gateway?.ok
+                  ? `OK (${gateway?.rtt_ms} мс)`
+                  : `FAIL (${gateway?.error ?? "нет ответа"})`}
+              </p>
+              <p>
+                <b>Voice WS (TLS):</b>{" "}
+                {ws?.status === "probed"
+                  ? (ws?.ok ? `OK (${ws?.rtt_ms} мс)` : `FAIL (${ws?.error ?? "нет ответа"})`)
+                  : `${ws?.status ?? "skipped"}${ws?.hint ? ` — ${ws.hint}` : ""}`}
+              </p>
+              <p>
+                <b>STUN UDP:</b> {stun?.received ?? 0}/{stun?.sent ?? 0} ·{" "}
+                {stun?.verdict ?? "—"}
               </p>
               <p>
                 <b>Discord IP Discovery:</b>{" "}
-                {quickResult.ipd?.status === "probed"
-                  ? `${quickResult.ipd?.received ?? 0}/${quickResult.ipd?.sent ?? 0} · ${quickResult.ipd?.verdict ?? "—"}`
-                  : `пропущено — ${quickResult.ipd?.hint ?? "нет voice_ipd_endpoint"}`}
+                {ipd?.status === "probed"
+                  ? `${ipd?.received ?? 0}/${ipd?.sent ?? 0} · ${ipd?.verdict ?? "—"}`
+                  : `пропущено — ${ipd?.hint ?? ipd?.error ?? "нет voice_ipd_endpoint"}`}
               </p>
               <p>
                 <b>Порт &gt;50100:</b>{" "}
@@ -339,7 +363,8 @@ export default function ProfilesSection({ profiles, setProfiles, config, url, se
                 <p className="text-amber-700">{String(quickResult.note)}</p>
               )}
             </div>
-          )}
+            );
+          })()}
         </div>
       </div>
 

@@ -477,22 +477,39 @@ export default function ChannelCard({ p }: { p: any }) {
             <div className="mt-2 space-y-0.5">
               {voice.error ? (
                 <p className="text-red-700">{voice.error}</p>
-              ) : (
+              ) : (() => {
+                const gateway = voice.gateway_tcp ?? voice.tcp;
+                const stun = voice.neutral_stun ?? voice.stun;
+                const ipd = voice.voice_udp_ipd ?? voice.ipd;
+                const ws = voice.voice_ws_tcp;
+                return (
                 <>
                   <p>
+                    <b>Итог:</b>{" "}
+                    <span className={voice.overall === "failed" ? "text-red-700 font-semibold" : ""}>
+                      {voice.overall ?? "—"}
+                    </span>
+                  </p>
+                  <p>
                     <b>TCP gateway:</b>{" "}
-                    {voice.tcp?.ok ? `OK (${voice.tcp?.rtt_ms} мс)` : `FAIL (${voice.tcp?.error ?? "нет ответа"})`}
+                    {gateway?.ok ? `OK (${gateway?.rtt_ms} мс)` : `FAIL (${gateway?.error ?? "нет ответа"})`}
                     {" · "}
-                    <b>STUN:</b> {voice.stun?.received ?? 0}/{voice.stun?.sent ?? 0} ({voice.stun?.verdict ?? "—"})
+                    <b>WS TLS:</b>{" "}
+                    {ws?.status === "probed"
+                      ? (ws?.ok ? `OK (${ws?.rtt_ms} мс)` : `FAIL (${ws?.error ?? "нет ответа"})`)
+                      : (ws?.status ?? "skipped")}
+                    {" · "}
+                    <b>STUN:</b> {stun?.received ?? 0}/{stun?.sent ?? 0} ({stun?.verdict ?? "—"})
                   </p>
                   <p>
                     <b>IP Discovery:</b>{" "}
-                    {voice.ipd?.status === "probed"
-                      ? `${voice.ipd?.received ?? 0}/${voice.ipd?.sent ?? 0} (${voice.ipd?.verdict ?? "—"})`
+                    {ipd?.status === "probed"
+                      ? `${ipd?.received ?? 0}/${ipd?.sent ?? 0} (${ipd?.verdict ?? "—"})`
                       : "пропущено (нет voice_ipd_endpoint в config.json)"}
                   </p>
                 </>
-              )}
+                );
+              })()}
               {voice.note && <p className="text-amber-700">{String(voice.note)}</p>}
             </div>
           )}
