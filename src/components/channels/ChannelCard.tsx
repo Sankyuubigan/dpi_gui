@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Globe, KeyRound, Shield, Cloud, Radio, Loader2, CheckCircle2, RotateCcw, Copy, FlaskConical, Volume2,
+  Globe, KeyRound, Shield, Cloud, Radio, Loader2, RotateCcw, Copy, FlaskConical, Volume2,
+  ChevronDown, ChevronRight,
 } from "lucide-react";
 import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
@@ -42,9 +43,26 @@ export type Card = {
     covered_hours: number;
     sufficient: boolean;
     label: string;
+    tier?: string;
+    min_probes?: number;
+    probe_url?: string;
+    probe_label?: string;
+    stable_covered_hours?: number;
     last_error: string;
     last_fail_ts: number;
     source: string;
+    recent?: {
+      ok: number;
+      fail: number;
+      total: number;
+      consec_fail: number;
+      last_ts: number;
+      last_ok: boolean;
+      last_error: string;
+      last_exit_group: string;
+      last_exit_node: string;
+    };
+    exit_breakdown?: { exit: string; ok: number; fail: number; fail_rate: number }[];
     // DPI: второй ряд — UDP STUN через живой DPI-пул (раздельные TCP/UDP).
     udp?: {
       percent: number;
@@ -54,6 +72,8 @@ export type Card = {
       covered_hours: number;
       sufficient: boolean;
       label: string;
+      tier?: string;
+      min_probes?: number;
       last_error: string;
     };
   };
@@ -61,6 +81,14 @@ export type Card = {
   node_stability?: {
     window_hours: number;
     nodes: number;
+    unstable?: number;
+    ready?: number;
+    max_probes?: number;
+    min_probes?: number;
+    fail_rate_pct?: number;
+    consec_fail_limit?: number;
+    probe_source?: string;
+    probe_label?: string;
     worst: {
       node: string;
       probes: number;
@@ -68,6 +96,14 @@ export type Card = {
       fail_rate: number;
       consec_fail: number;
       label: string;
+      unstable?: boolean;
+      groups?: string[];
+      in_auto?: boolean;
+      in_match_direct?: boolean;
+      is_active?: boolean;
+      alive?: boolean | null;
+      last_ok_ts?: number;
+      last_fail_ts?: number;
     }[];
   };
   dpi?: {
@@ -97,11 +133,12 @@ export function CardIcon({ kind }: { kind: string }) {
 
 /** Карточка канала: настройки типа, желаемый enable и фактическое live-состояние. */
 export default function ChannelCard({ p }: { p: any }) {
-  const { card, isLive, isDead, channelBusy, missing, testResult, testRunning, onEnable, onRetest } = p;
+  const { card, isLive, channelBusy, missing, testResult, testRunning, onEnable, onRetest } = p;
   const c: Card = card;
   const [copyResult, setCopyResult] = useState("");
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voice, setVoice] = useState<any>(null);
+  const [nodeStabilityOpen, setNodeStabilityOpen] = useState(false);
   async function runVoiceProbe() {
     setVoiceBusy(true);
     setVoice(null);
@@ -113,7 +150,6 @@ export default function ChannelCard({ p }: { p: any }) {
       setVoiceBusy(false);
     }
   }
-  const experimental = c.kind !== "paid";
   const dpiStopError = c.kind === "dpi" && !isLive && Boolean(c.dpi?.stop_error);
   const retryDpi = c.kind === "dpi" && c.enabled && !isLive && !dpiStopError;
   // Одна кнопка-тоггл (14.12.26): live или незавершённый stop → on=false,
@@ -129,18 +165,19 @@ export default function ChannelCard({ p }: { p: any }) {
   // Стабильность (Этап 4): честный процент по пробам через сам канал.
   // До порога (≥20 проб и ≥1ч) показываем «наблюдаем», а не 100%.
   const st = c.stability;
-  const stProbes = Number(st?.probes ?? 0);
-  const stFail = Number(st?.fail ?? 0);
-  const stSufficient = Boolean(st?.sufficient);
-  const stTitle = stProbes > 0
-    ? `Проб за ${st?.window_hours ?? 24}ч: ${stProbes} (успешных ${st?.ok ?? 0}, сбоев ${stFail}); ` +
-      `покрытие ${st?.covered_hours ?? 0}ч.` +
-      (st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : "") +
-      (st?.source === "prober"
-        ? " Источник: собственный пробер канала (1/мин, целевой хост redirector.googlevideo.com/generate_204)."
-        : " Источник: гард канала.") +
-      (stSufficient ? "" : " Для вердикта нужно ≥20 проб и ≥1ч наблюдения.")
-    : "Проб ещё нет: включи канал — стабильность начнёт считаться по пробам 1/мин.";
+  const ns = c.kind === "paid" ? c.node_stability : undefined;
+  const nsWorst = ns?.worst ?? [];
+  const nsUnstable = Number(ns?.unstable ?? nsWorst.length);
+  const nsReady = Number(ns?.ready ?? 0);
+  const nsMaxProbes = Number(ns?.max_probes ?? 0);
+  const nsMinProbes = Number(ns?.min_probes ?? 15);
+  const nsFailRate = Number(ns?.fail_rate_pct ?? 20);
+  const nsConsecLimit = Number(ns?.consec_fail_limit ?? 5);
+  const stProbeLabel = String(st?.probe_label || "YouTube/204");
+  const fmtTs = (ts?: number) => {
+    if (!ts) return "—";
+    try { return new Date(ts * 1000).toLocaleString(); } catch { return String(ts); }
+  };
 
   async function copyAddress(address: string) {
     try {
@@ -157,35 +194,6 @@ export default function ChannelCard({ p }: { p: any }) {
         <div className="flex items-center gap-2 flex-wrap">
           <CardIcon kind={c.kind} />
           <h3 className="font-bold text-gray-800">{c.title}</h3>
-          {c.multi && c.type_title && (
-            <span className="px-2 py-0.5 rounded bg-gray-100 text-gray-600 text-xs font-semibold">
-              {c.type_title}
-            </span>
-          )}
-          <span
-            className={
-              "inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-bold " +
-              (isLive
-                ? "bg-green-100 text-green-700"
-                : isDead || retryDpi
-                  ? "bg-amber-100 text-amber-700"
-                  : "bg-gray-100 text-gray-500")
-            }
-          >
-            {isLive && <CheckCircle2 size={12} />}
-            {isLive
-              ? "ВКЛЮЧЁН"
-              : dpiStopError
-                ? "ОШИБКА ВЫКЛЮЧЕНИЯ"
-                : isDead
-                  ? "ОШИБКА ЗАПУСКА"
-                  : retryDpi
-                    ? "НЕ ЗАПУЩЕН"
-                    : "ВЫКЛЮЧЕН"}
-          </span>
-          {(experimental || stProbes > 0) && (
-            <StabilityCapsule st={st} title={stTitle} />
-          )}
           <TestStatusIcons r={testResult} />
         </div>
         <div className="flex items-center gap-2">
@@ -259,12 +267,6 @@ export default function ChannelCard({ p }: { p: any }) {
               живой порт ядра: <b>{p.livePort ?? "?"}</b>
             </span>
           )}
-          <span className="text-xs text-gray-500 basis-full">
-            {c.kind === "dpi" && isLive
-              ? "Включённый DPI сразу проверяет и применяет новый порт; старые SOCKS-сессии при смене порта закрываются. Ошибка bind сохраняет прежний рабочий listener."
-              : "Порт применяется при включении канала."} Порт не должен совпадать с listener,
-            API другого канала или служебными диапазонами DPI — сохранение проверит конфликты.
-          </span>
           {p.portErr && (
             <span className="basis-full text-xs text-red-600 break-words">{p.portErr}</span>
           )}
@@ -282,22 +284,98 @@ export default function ChannelCard({ p }: { p: any }) {
         </div>
       )}
 
-      {c.kind === "paid" && c.node_stability && (c.node_stability.worst?.length ?? 0) > 0 && (
-        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs">
-          <p className="font-semibold text-amber-800">
-            Нестабильные ноды за {c.node_stability.window_hours}ч (из {c.node_stability.nodes} наблюдаемых):
-          </p>
-          <ul className="mt-1 space-y-0.5 text-amber-900">
-            {c.node_stability.worst.map((n) => (
-              <li key={n.node} title={`Сбоев ${n.fail} из ${n.probes}; подряд в конце серии: ${n.consec_fail}`}>
-                {n.node} — {n.fail}/{n.probes} сбоев ({n.fail_rate}%)
-              </li>
-            ))}
-          </ul>
-          <p className="mt-1 text-amber-700">
-            Источник: history проб самого ядра mihomo (/proxies). Ноды не исключаются автоматически —
-            это информация, а не действие.
-          </p>
+      {ns && (
+        <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 text-xs">
+          <button
+            type="button"
+            onClick={() => setNodeStabilityOpen((v) => !v)}
+            aria-expanded={nodeStabilityOpen}
+            title="Показать/скрыть статистику стабильности нод из пассивной history mihomo /proxies (отдельно от пробера канала YouTube/204)"
+            className="w-full flex items-center gap-1.5 px-2 py-2 text-left text-amber-900 hover:bg-amber-100/60 rounded-lg"
+          >
+            {nodeStabilityOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span className="font-semibold text-amber-800">
+              Стабильность нод за {ns.window_hours}ч
+            </span>
+            <span className="text-amber-900/80">
+              · наблюдаемых {ns.nodes}
+              {nsUnstable > 0 ? ` · нестабильных ${nsUnstable}` : ""}
+              {ns.nodes > 0 && nsReady === 0
+                ? ` · мало данных (макс. ${nsMaxProbes}/${nsMinProbes} проб)`
+                : ""}
+            </span>
+          </button>
+          {nodeStabilityOpen && (
+            <div className="border-t border-amber-200 px-2 py-2 text-amber-900">
+              <p className="text-[11px] text-amber-700">
+                Пассивные проверки самого ядра mihomo (URL группы/провайдера), отдельно от
+                пробера канала ({stProbeLabel}) и ручных проб «Проверить». «Активна сейчас» —
+                текущая leaf-нода выбранного выхода; «в Авто»/«прямая нода» объясняют, где нода
+                реально участвует.
+              </p>
+              {nsWorst.length > 0 ? (
+                <>
+                  <p className="mt-1 font-semibold text-amber-800">
+                    Худшие нестабильные ноды
+                    {nsUnstable > nsWorst.length ? ` (${nsWorst.length} из ${nsUnstable})` : ""}:
+                  </p>
+                  <ul className="mt-1 space-y-1">
+                    {nsWorst.map((n) => {
+                      const groups = Array.isArray(n.groups) ? n.groups : [];
+                      return (
+                        <li
+                          key={n.node}
+                          title={
+                            `Сбоев ${n.fail} из ${n.probes}; подряд: ${n.consec_fail}; ` +
+                            `последний ok: ${fmtTs(n.last_ok_ts)}; последний fail: ${fmtTs(n.last_fail_ts)}`
+                          }
+                        >
+                          <span className="font-semibold">{n.node}</span>
+                          {" — "}
+                          {n.fail}/{n.probes} сбоев ({n.fail_rate}%)
+                          {n.alive === false && (
+                            <span className="ml-1 px-1.5 py-0 rounded bg-red-100 text-red-700 font-bold">не отвечает</span>
+                          )}
+                          <span className="ml-1 inline-flex flex-wrap gap-1 align-middle">
+                            {n.is_active && (
+                              <span className="px-1.5 py-0 rounded bg-green-100 text-green-700 font-bold">активна сейчас</span>
+                            )}
+                            {groups.map((g) => (
+                              <span key={g} className="px-1.5 py-0 rounded bg-violet-100 text-violet-700">в «{g}»</span>
+                            ))}
+                            {n.in_auto && (
+                              <span className="px-1.5 py-0 rounded bg-sky-100 text-sky-700">в Авто</span>
+                            )}
+                            {n.in_match_direct && (
+                              <span className="px-1.5 py-0 rounded bg-emerald-100 text-emerald-700">прямая нода</span>
+                            )}
+                          </span>
+                          {n.consec_fail > n.fail && (
+                            <span className="text-amber-800">
+                              {" "}· подряд: {n.consec_fail} (вкл. ранее 24ч)
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              ) : (
+                <p className="mt-1">
+                  {ns.nodes === 0
+                    ? "Данных по нодам ещё нет: включи платный канал и подожди первые пробы mihomo."
+                    : nsReady === 0
+                      ? `Нестабильных нод нет, но пока мало данных: ни одна из ${ns.nodes} нод не набрала ${nsMinProbes} проб за ${ns.window_hours}ч (сейчас максимум ${nsMaxProbes}).`
+                      : `Нестабильных нод нет: из ${ns.nodes} наблюдаемых у ${nsReady} достаточно проб, сбои в пределах нормы.`}
+                </p>
+              )}
+              <p className="mt-1 text-amber-700">
+                Порог: ≥{nsMinProbes} проб и (сбоев &gt;{nsFailRate}% или {nsConsecLimit} подряд).
+                Источник: пассивные проверки ядра mihomo (/proxies), {String(ns.probe_label || "URL ядра")}.
+                Ноды не исключаются автоматически — это информация, а не действие.
+              </p>
+            </div>
+          )}
         </div>
       )}
 
@@ -314,7 +392,6 @@ export default function ChannelCard({ p }: { p: any }) {
               <Copy size={12} /> Копировать
             </button>
           </div>
-          <p className="mt-1 text-xs text-gray-600">SOCKS5 · фактический mixed listener этого канала.</p>
           {copyResult && <p className="mt-1 text-xs text-gray-500">{copyResult}</p>}
         </div>
       )}

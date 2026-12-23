@@ -6,9 +6,38 @@ import ChannelCard, { CardIcon, type Card } from "./channels/ChannelCard";
 import ProfilesSection from "./ProfilesSection";
 import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channels/TestIcons";
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
-import StabilityCapsule from "./channels/StabilityCapsule";
-import PaidProfilePicker, { paidYamlProfiles } from "./channels/PaidProfilePicker";
+import StabilityCapsule, { stabilityTitle } from "./channels/StabilityCapsule";
+import PaidSubscriptionFields from "./channels/PaidProfilePicker";
 import { useBackdropClose } from "@my-tauri-plugins/web-ui-utils/react";
+
+/// Мягкое предупреждение после выбора выхода (без confirm): группа без живых
+/// нод или с нестабильными нодами / не отвечающая прямая нода. Пустая строка —
+/// всё в порядке.
+function paidSelectionWarning(st: any, health: Record<string, any>): string {
+  const kind = String(st?.selected_kind || "");
+  const selected = String(st?.selected || "");
+  if (kind === "group") {
+    const c = ((st?.countries || []) as any[]).find((x: any) => x.name === selected);
+    const h = health[selected];
+    if (h && (h.alive === false || h.status === "dead")) {
+      return `В группе «${selected}» сейчас нет живых нод — проверь ещё раз или выбери другую.`;
+    }
+    const unst = Number(c?.stability?.unstable ?? 0);
+    const rated = Number(c?.stability?.rated ?? 0);
+    if (unst > 0) {
+      return `В группе «${selected}» нестабильных нод: ${unst} из ${rated} проверенных — если сайты тупят, выбери другую.`;
+    }
+  } else if (kind === "node") {
+    const n = ((st?.direct_nodes || []) as any[]).find((x: any) => x.name === selected);
+    if (n && n.alive === false) {
+      return `Нода «${selected}» не отвечает по последним данным ядра.`;
+    }
+    if (st?.node_stability?.unstable) {
+      return `Нода «${selected}» нестабильна: ${Number(st.node_stability.fail ?? 0)}/${Number(st.node_stability.probes ?? 0)} сбоев за 24ч.`;
+    }
+  }
+  return "";
+}
 
 /// Вкладка «Каналы» (редизайн 08.12.26): фиксированный набор типов карточками.
 ///  Канал нельзя создать/удалить — только включить. Перехват программ живёт
@@ -30,8 +59,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   // Реестр каналов (`channels.json`): 7 фиксированных карточек, выбор PAC,
   // выбранный платный профиль, живой id.
   const [chState, setChState] = useState<any>(null);
-  // Реестр профилей (paid_profiles.json) + выбранные профили winws.
-  const [registry, setRegistry] = useState<any>({ profiles: [], active: "" });
   const [config, setConfig] = useState<any>(null);
   const [profiles, setProfiles] = useState<any[]>([]);
   // Живой статус ядра: опрос 3с — мёртвый процесс ≠ зелёный бейдж (§2.2).
@@ -39,10 +66,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const [channelBusy, setChannelBusy] = useState(false);
   const [fixBusy, setFixBusy] = useState(false);
   const [listBusy, setListBusy] = useState(false);
-  // Подписка по ссылке (HAPP/URI/YAML): ввод URL, занятость, честная ошибка.
-  const [subUrl, setSubUrl] = useState("");
-  const [subBusy, setSubBusy] = useState(false);
-  const [subError, setSubError] = useState("");
   // Правила перехвата (общий файл, у каждого правила свой channel) + релей.
   const [rules, setRules] = useState<any[]>([]);
   // Старые файлы до SSOT J2: одно правило в нескольких каналах (WARN + бейдж в UI).
@@ -89,15 +112,19 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const [psiphon, setPsiphon] = useState<any>({ installed: false, running: false, ready: false });
   // Страна выхода платной ячейки: SSOT — живой REST mihomo; состояние на каждую ячейку.
   const [paidBy, setPaidBy] = useState<Record<string, any>>({});
-  const [paidSelBusy, setPaidSelBusy] = useState(false);
+  const [paidSelBusy, setPaidSelBusy] = useState<Record<string, boolean>>({});
   const [paidHealthBy, setPaidHealthBy] = useState<Record<string, Record<string, any>>>({});
-  const [paidHealthBusy, setPaidHealthBusy] = useState(false);
-  const paidHealthKeyRef = useRef("");
+  const [paidHealthBusy, setPaidHealthBusy] = useState<Record<string, boolean>>({});
+  const [paidWarnBy, setPaidWarnBy] = useState<Record<string, string>>({});
+  // Время последнего авто-чека health по id (мс): не чаще раза в 5 минут.
+  const paidHealthKeyRef = useRef<Record<string, number>>({});
   // Мульти-ячейки: мастер «+ Добавить канал», переименование и меню ячейки.
   const [wizard, setWizard] = useState<null | {
     kind: string;
     name: string;
-    paidFile: string;
+    paidInput: string;
+    paidYamlPath: string;
+    paidYamlName: string;
     credsId: string;
     busy: boolean;
     error: string;
@@ -141,6 +168,18 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const routesErrRef = useRef(false);
   const stateErrRef = useRef(false);
   useTestTick();
+  const testRunning = testCache.running;
+  const testProgress = testCache.progress;
+  const [testNow, setTestNow] = useState(() => Date.now());
+
+  // Живой таймер прогресса «Тест каналов»: прошедшее время/оценка остатка
+  // обновляются раз в секунду, не дожидаясь следующего события бэкенда.
+  useEffect(() => {
+    if (!testRunning) return;
+    setTestNow(Date.now());
+    const t = setInterval(() => setTestNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [testRunning]);
 
   useEffect(() => {
     let stop = false;
@@ -225,6 +264,19 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     const id = sc.id;
     if (!sc.running) {
       setPaidBy((m) => (m[id] ? { ...m, [id]: null } : m));
+      setPaidHealthBy((m) => {
+        if (!(id in m)) return m;
+        const n = { ...m };
+        delete n[id];
+        return n;
+      });
+      setPaidWarnBy((m) => {
+        if (!(id in m)) return m;
+        const n = { ...m };
+        delete n[id];
+        return n;
+      });
+      delete paidHealthKeyRef.current[id];
       return;
     }
     let stop = false;
@@ -239,18 +291,17 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCard?.id, selectedCard?.kind, selectedCard?.running]);
 
-  // Живость стран — живые пробы, поэтому один раз на «ячейка включена».
+  // Живость стран — разовая живая проба; повторный авто-чек не чаще 5 мин
+  // на ячейку (переключение между карточками не спамит TLS-пробами).
   useEffect(() => {
     const sc = selectedCard;
-    if (!sc || sc.kind !== "paid") return;
+    if (!sc || sc.kind !== "paid" || !sc.running) return;
     const sel = paidBy[sc.id];
-    if (!sel?.available) {
-      paidHealthKeyRef.current = "";
-      return;
-    }
-    const key = `${sc.id}:${sc.running ? "up" : "down"}`;
-    if (paidHealthKeyRef.current === key) return;
-    paidHealthKeyRef.current = key;
+    if (!sel?.available) return;
+    const now = Date.now();
+    const last = paidHealthKeyRef.current[sc.id] ?? 0;
+    if (last && now - last < 5 * 60 * 1000) return;
+    paidHealthKeyRef.current[sc.id] = now;
     void checkPaidHealth(sc.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCard?.id, selectedCard?.kind, selectedCard?.running, paidBy[selectedCard?.id || ""]?.available]);
@@ -261,7 +312,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   }
 
   function refreshRegistry() {
-    invoke("paid_profiles_list").then(setRegistry).catch((e: any) => logMsg(`Канал: список профилей недоступен: ${e}`));
     invoke("wg_creds_status").then(setCreds).catch((e: any) => logMsg(`Канал: статус WG-кредов недоступен: ${e}`));
     invoke("warp_status").then(setWarp).catch((e: any) => logMsg(`Канал: статус WARP недоступен: ${e}`));
     invoke("awg_status").then(setAwg).catch((e: any) => logMsg(`Канал: статус AWG недоступен: ${e}`));
@@ -305,18 +355,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   // Бэкенд channel_test_one/all принимает id ячейки (и легаси-токены для совместимости).
   const testKeyFor = (id: string): string => id;
-
-  // Страны платной ячейки: живые — по пингу, непроверенные — ниже, мёртвые — в конце.
-  const sortedCountries = (sel: any, health: Record<string, any>) =>
-    ((sel?.countries || []) as any[])
-      .slice()
-      .sort((a: any, b: any) => {
-        const ra = health[a.name];
-        const rb = health[b.name];
-        const pa = ra ? (ra.alive ? ra.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
-        const pb = rb ? (rb.alive ? rb.best_ms ?? 1e9 : 1e9 + 1) : 1e9 - 1;
-        return pa - pb;
-      });
 
   // ==== Действия ====
   const enableChannel = async (id: string, on: boolean) => {
@@ -427,17 +465,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const bindPaidProfile = async (id: string, file: string) => {
-    if (!file) {
-      logMsg("Канал: пустой профиль ячейке не подходит — выбери .yaml или подписку.");
-      return;
-    }
-    await bindCellConfig(
-      id, "paid_profile", file,
-      `Канал: «${titleFor(id)}» → профиль «${file}». Применится при следующем включении.`,
-    );
-  };
-
   const bindWgCreds = async (id: string, credsId: string) => {
     if (!credsId) return;
     await bindCellConfig(
@@ -448,38 +475,76 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   const selectPaidCountry = async (channelId: string, name: string) => {
     if (!channelId || !name) return;
-    setPaidSelBusy(true);
+    setPaidSelBusy((m) => ({ ...m, [channelId]: true }));
+    setPaidWarnBy((m) => {
+      if (!(channelId in m)) return m;
+      const n = { ...m };
+      delete n[channelId];
+      return n;
+    });
     try {
       const st: any = await invoke("paid_country_select", { channelId, name });
       setPaidBy((m) => ({ ...m, [channelId]: st }));
-      logMsg(`Канал: страна выхода → ${st?.node || name}`);
+      const warning = paidSelectionWarning(st, paidHealthBy[channelId] || {});
+      if (warning) {
+        setPaidWarnBy((m) => ({ ...m, [channelId]: warning }));
+      }
+      logMsg(`Канал: выход → ${st?.node || name}${warning ? ` (${warning})` : ""}`);
     } catch (e: any) {
-      logMsg(`Канал: не удалось сменить страну — ${e}`);
+      logMsg(`Канал: не удалось сменить выход — ${e}`);
     } finally {
-      setPaidSelBusy(false);
+      setPaidSelBusy((m) => ({ ...m, [channelId]: false }));
     }
   };
 
   const checkPaidHealth = async (channelId: string) => {
-    setPaidHealthBusy(true);
+    setPaidHealthBusy((m) => ({ ...m, [channelId]: true }));
     try {
       const r: any = await invoke("paid_countries_health", { channelId });
       setPaidHealthBy((m) => ({ ...m, [channelId]: r?.delays || {} }));
+      paidHealthKeyRef.current[channelId] = Date.now();
       const vals = Object.values(r?.delays || {}) as any[];
       const alive = vals.filter((v) => v?.alive).length;
-      logMsg(`Канал: страны проверены — живых ${alive} из ${vals.length}`);
+      const errors = vals.filter((v) => v?.status === "error").length;
+      logMsg(`Канал: группы проверены — живых ${alive} из ${vals.length}${errors ? `, ошибок проверки ${errors}` : ""}`);
     } catch (e: any) {
-      logMsg(`Канал: проверка стран не удалась — ${e}`);
+      logMsg(`Канал: проверка групп не удалась — ${e}`);
     } finally {
-      setPaidHealthBusy(false);
+      setPaidHealthBusy((m) => ({ ...m, [channelId]: false }));
     }
+  };
+
+  // Сброс кэша живых проб и замечаний канала (после замены/обновления подписки
+  // и при остановке): старые X/Y и предупреждения больше не актуальны.
+  const resetPaidHealth = (id: string) => {
+    setPaidHealthBy((m) => {
+      if (!(id in m)) return m;
+      const n = { ...m };
+      delete n[id];
+      return n;
+    });
+    setPaidWarnBy((m) => {
+      if (!(id in m)) return m;
+      const n = { ...m };
+      delete n[id];
+      return n;
+    });
+    delete paidHealthKeyRef.current[id];
   };
 
   const runChannelTest = async () => {
     if (testCache.running) return;
-    testCacheSet({ running: true });
-    testCacheSet({ results: {} });
-    logMsg("Канал: тестирую каналы живьём (ютуб/гео/страна/скорость, ~2–3 мин)...");
+    const now = Date.now();
+    testCacheSet({
+      running: true,
+      results: {},
+      progress: {
+        index: 0, total: 0, name: "", stage: "подготовка",
+        startedAt: now, stageStartedAt: now, channelStartedAt: now,
+        done: 0, durations: [],
+      },
+    });
+    logMsg("Канал: тестирую каналы живьём (ютуб/гео/страна/скорость; мёртвые каналы ждут таймауты — обычно 1–6 мин)...");
     try {
       const results: any[] = await invoke("channel_test_all");
       const map: Record<string, any> = {};
@@ -495,7 +560,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     } catch (e: any) {
       logMsg(`Канал: ошибка теста: ${e}`);
     } finally {
-      testCacheSet({ running: false });
+      testCacheSet({ running: false, progress: null });
     }
   };
 
@@ -543,138 +608,39 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  // B2 UX (22-ответ): добавление профиля/подписки из карточки paid без
-  // привязанного профиля — сразу привязываем новый (иначе «добавлено» и пустая
-  // карточка). Привязка идёт через SSOT-команду channel_bind_config.
-  const autoBindNewProfile = async (prevFiles: Set<string>, reg: any) => {
-    const sc = selectedCard;
-    if (!sc || sc.kind !== "paid" || String(sc.config?.paid_profile || "").trim()) return;
-    const added = ((reg?.profiles || []) as any[]).find(
-      (p) => typeof p.file === "string" && !p.file.startsWith("__") && !prevFiles.has(p.file),
-    );
-    if (!added) return;
+  // Подписка принадлежит конкретному платному каналу (paid_channels/<id>).
+  // Возвращают "" при успехе или текст ошибки (панель показывает его inline).
+  const paidRefresh = async (id: string, name: string): Promise<string> => {
     try {
-      const st: any = await invoke("channel_bind_config", { id: sc.id, key: "paid_profile", value: added.file });
-      if (st?.error) throw st.error;
-      setChState(st);
-      logMsg(`Канал: «${titleFor(sc.id)}» → профиль «${added.name || added.file}».`);
-    } catch (e: any) {
-      logMsg(`Канал: профиль добавлен, но привязать к «${titleFor(sc.id)}» не удалось: ${e}`);
-    }
-  };
-
-  const addChannelPick = async (): Promise<{ file: string; error?: string }> => {
-    if (listBusy) return { file: "", error: "идёт другая операция — повтори позже" };
-    const path = await open({
-      multiple: false,
-      filters: [{ name: "Профиль mihomo/clash (YAML)", extensions: ["yaml", "yml"] }],
-    });
-    if (!path) return { file: "" };
-    setListBusy(true);
-    logMsg("Канал: добавляю профиль (имя — канон метода)...");
-    const prevFiles = new Set(((registry?.profiles || []) as any[]).map((p) => String(p.file || "")));
-    try {
-      const reg: any = await invoke("paid_profile_add", { path: String(path) });
-      setRegistry(reg);
-      refreshRegistry();
-      const added = ((reg?.profiles || []) as any[]).find(
-        (e) => typeof e.file === "string" && !e.file.startsWith("__") && !prevFiles.has(e.file),
-      );
-      logMsg("Канал: профиль добавлен — выбери его в карточке «Платный».");
-      await autoBindNewProfile(prevFiles, reg);
-      return { file: added ? String(added.file) : "" };
-    } catch (e: any) {
-      logMsg(`Канал: не добавить профиль: ${e}`);
-      return { file: "", error: String(e) };
-    } finally {
-      setListBusy(false);
-    }
-  };
-
-  const addSubscription = async (): Promise<{ file: string; error?: string }> => {
-    const url = subUrl.trim();
-    if (!url) return { file: "" };
-    if (subBusy) return { file: "", error: "идёт другая операция — повтори позже" };
-    setSubBusy(true);
-    setSubError("");
-    logMsg("Канал: скачиваю подписку по ссылке…");
-    const prevFiles = new Set(((registry?.profiles || []) as any[]).map((p) => String(p.file || "")));
-    try {
-      const reg: any = await invoke("paid_subscription_add", { url });
-      setRegistry(reg);
-      setSubUrl("");
-      refreshRegistry();
-      const added = ((reg?.profiles || []) as any[]).find(
-        (e) => typeof e.file === "string" && !e.file.startsWith("__") && !prevFiles.has(e.file),
-      );
-      logMsg("Канал: подписка добавлена — выбери её в карточке «Платный».");
-      await autoBindNewProfile(prevFiles, reg);
-      return { file: added ? String(added.file) : "" };
+      const res: any = await invoke("paid_channel_refresh", { id });
+      if (res?.state) setChState(res.state);
+      resetPaidHealth(id);
+      logMsg(`Канал: подписка «${name}» обновлена. Если канал включён — перезапусти его, чтобы применить новый список узлов.`);
+      return "";
     } catch (e: any) {
       const msg = String(e);
-      setSubError(msg);
-      logMsg(`Канал: не добавить подписку: ${msg}`);
-      return { file: "", error: msg };
-    } finally {
-      setSubBusy(false);
+      logMsg(`Канал: не обновить подписку «${name}»: ${msg}`);
+      return msg;
     }
   };
 
-  const refreshSubscription = async (entry: any) => {
-    if (!entry || subBusy) return;
-    setSubBusy(true);
-    setSubError("");
-    logMsg(`Канал: обновляю подписку «${entry.name}»…`);
+  const paidRefreshAndRestart = async (c: Card, name: string): Promise<string> => {
+    const err = await paidRefresh(c.id, name);
+    if (err) return err;
+    if (!c.running) {
+      logMsg(`Канал: «${name}» не включён — новый список узлов применится при следующем включении.`);
+      return "";
+    }
     try {
-      const reg: any = await invoke("paid_subscription_refresh", { fileId: entry.file });
-      setRegistry(reg);
-      refreshRegistry();
-      logMsg(`Канал: подписка «${entry.name}» обновлена. Если канал уже включён — перезапусти его, чтобы применить новый список узлов.`);
+      logMsg(`Канал: перезапускаю «${name}» с новым списком узлов…`);
+      await invoke("channel_enable", { id: c.id, on: false });
+      await invoke("channel_enable", { id: c.id, on: true });
+      logMsg(`Канал: «${name}» перезапущен.`);
+      return "";
     } catch (e: any) {
       const msg = String(e);
-      setSubError(msg);
-      logMsg(`Канал: не обновить подписку «${entry.name}»: ${msg}`);
-    } finally {
-      setSubBusy(false);
-    }
-  };
-
-  // P18 (02-ответ): «Обновить и перезапустить канал» — строго по явному клику:
-  // перекачиваем подписку и перезапускаем живой платный канал с той же
-  // привязкой, чтобы новый список узлов применился сразу.
-  const refreshSubscriptionAndRestart = async (entry: any) => {
-    if (!entry || subBusy) return;
-    const target = cards.find(
-      (c) => c.kind === "paid" && c.config?.paid_profile === entry.file && c.running,
-    );
-    if (!target) {
-      logMsg("Канал: живой платный канал с этой подпиской не найден — обнови подписку кнопкой «Обновить».");
-      return;
-    }
-    setSubBusy(true);
-    setSubError("");
-    try {
-      const reg: any = await invoke("paid_subscription_refresh", { fileId: entry.file });
-      setRegistry(reg);
-      refreshRegistry();
-      logMsg(`Канал: подписка «${entry.name}» обновлена; перезапускаю «${target.title}»…`);
-      try {
-        await invoke("channel_enable", { id: target.id, on: false });
-        await invoke("channel_enable", { id: target.id, on: true });
-        logMsg(`Канал: «${target.title}» перезапущен с новым списком узлов.`);
-      } catch (e: any) {
-        const msg = String(e);
-        setSubError(msg);
-        logMsg(`Канал: подписка обновлена, но перезапустить «${target.title}» не удалось: ${msg}`);
-      }
-      const st: any = await invoke("channels_state");
-      setChState(st);
-    } catch (e: any) {
-      const msg = String(e);
-      setSubError(msg);
-      logMsg(`Канал: не обновить подписку «${entry.name}»: ${msg}`);
-    } finally {
-      setSubBusy(false);
+      logMsg(`Канал: подписка обновлена, но перезапустить «${name}» не удалось: ${msg}`);
+      return msg;
     }
   };
 
@@ -802,26 +768,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       logMsg(`AWG: ошибка: ${e}`);
     } finally {
       setAwgBusy(false);
-    }
-  };
-
-  const deleteEntry = async (p: any) => {
-    if (!p || listBusy) return;
-    if (p.type === "warp" || p.file === "__warp__") { void warpAction("reset"); return; }
-    if (p.type === "wg" || p.file === "__wg__") { void wgReset(); return; }
-    if (p.type === "awg" || p.type === "pawg" || p.file === "__awg__" || p.file === "__pawg__") { void awgAction("reset"); return; }
-    if (p.type === "psiphon" || p.file === "__psiphon__") return;
-    if (!await safeConfirm(`Удалить профиль «${p.name}» из списка? Файл профиля будет удалён с диска.`)) return;
-    setListBusy(true);
-    try {
-      const reg: any = await invoke("paid_profile_delete", { fileId: p.file });
-      setRegistry(reg);
-      refreshRegistry();
-      logMsg(`Канал: профиль «${p.name}» удалён.`);
-    } catch (e: any) {
-      logMsg(`Канал: не удалить профиль: ${e}`);
-    } finally {
-      setListBusy(false);
     }
   };
 
@@ -1010,7 +956,10 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
   const deleteCell = async (c: Card) => {
     setMenuId(null);
-    if (!await safeConfirm(`Удалить ячейку «${c.title}»? Настройки и привязка ячейки удалятся; файлы профиля и кредов останутся.`)) return;
+    const tail = c.kind === "paid"
+      ? "подписка и её файлы удалятся"
+      : "файлы профиля и кредов останутся";
+    if (!await safeConfirm(`Удалить ячейку «${c.title}»? Настройки и привязка ячейки удалятся; ${tail}.`)) return;
     try {
       const st: any = await invoke("channel_delete", { id: c.id });
       if (st?.error) throw st.error;
@@ -1025,27 +974,21 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   };
 
   const openWizard = () =>
-    setWizard({ kind: "", name: "", paidFile: "", credsId: "", busy: false, error: "" });
+    setWizard({
+      kind: "", name: "", paidInput: "", paidYamlPath: "", paidYamlName: "",
+      credsId: "", busy: false, error: "",
+    });
 
-  // Этап 5 (спец): добавление профиля/подписки прямо из мастера шага 3/3 —
-  // раньше без единого .yaml это был тупик. Новый файл авто-выбирается
-  // в wizard.paidFile, ошибка — в wizard.error.
-  const wizardAddYaml = async () => {
-    const r = await addChannelPick();
-    if (r.error) {
-      setWizard((w) => w ? { ...w, error: r.error! } : w);
-    } else if (r.file) {
-      setWizard((w) => w ? { ...w, paidFile: r.file, error: "" } : w);
-    }
-  };
-
-  const wizardAddSubscription = async () => {
-    const r = await addSubscription();
-    if (r.error) {
-      setWizard((w) => w ? { ...w, error: r.error! } : w);
-    } else if (r.file) {
-      setWizard((w) => w ? { ...w, paidFile: r.file, error: "" } : w);
-    }
+  const wizardPickYaml = async () => {
+    if (!wizard || wizard.busy) return;
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "Профиль mihomo/clash (YAML)", extensions: ["yaml", "yml"] }],
+    });
+    if (!path) return;
+    const full = String(path);
+    const base = full.split(/[\\/]/).pop() || full;
+    setWizard((w) => w ? { ...w, paidYamlPath: full, paidYamlName: base, error: "" } : w);
   };
 
   const wizardImportWg = async () => {
@@ -1063,23 +1006,44 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     const kind = wizard.kind;
     const name = wizard.name.trim();
     if (!kind || !name) {
-      setWizard((w) => w ? { ...w, error: "Укажи тип и имя ячейки." } : w);
+      setWizard((w) => w ? { ...w, error: "Укажи тип и имя канала." } : w);
       return;
     }
-    if (kind === "paid" && !wizard.paidFile) {
-      setWizard((w) => w ? { ...w, error: "Выбери профиль .yaml или подписку." } : w);
+    if (kind === "paid") {
+      if (!wizard.paidInput.trim() && !wizard.paidYamlPath) {
+        setWizard((w) => w ? { ...w, error: "Вставь ссылку/содержимое подписки или выбери .yaml-файл." } : w);
+        return;
+      }
+      setWizard((w) => w ? { ...w, busy: true, error: "" } : w);
+      try {
+        const res: any = await invoke("paid_channel_create", {
+          name,
+          input: wizard.paidInput.trim() || null,
+          path: wizard.paidYamlPath || null,
+        });
+        const id = String(res?.id || "");
+        if (!id) throw "бэкенд не вернул id канала";
+        if (res?.state) setChState(res.state);
+        setWizard(null);
+        pickChannel(id);
+        refreshRegistry();
+        logMsg(`Канал: платный канал «${name}» создан с подпиской.`);
+      } catch (e: any) {
+        setWizard((w) => w ? { ...w, busy: false, error: String(e) } : w);
+      }
       return;
     }
-    if (kind !== "paid" && !wizard.credsId) {
+    if (!wizard.credsId) {
       setWizard((w) => w ? { ...w, error: "Импортируй .conf или выбери креды." } : w);
       return;
     }
-    const config = kind === "paid"
-      ? { paid_profile: wizard.paidFile }
-      : { wg_creds: wizard.credsId };
     setWizard((w) => w ? { ...w, busy: true, error: "" } : w);
     try {
-      const id: string = await invoke("channel_add", { kind, name, config });
+      const id: string = await invoke("channel_add", {
+        kind,
+        name,
+        config: { wg_creds: wizard.credsId },
+      });
       setWizard(null);
       pickChannel(id);
       refreshRegistry();
@@ -1135,17 +1099,19 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
       myRules, ruleDrafts,
 
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
-      onPaidProfile: bindPaidProfile, onAddYaml: addChannelPick, onDeleteEntry: deleteEntry,
-      onAddSubscription: addSubscription, onRefreshSubscription: refreshSubscription,
-      onRefreshRestartSubscription: refreshSubscriptionAndRestart,
-      subUrl, onSubUrl: setSubUrl, subBusy, subError,
+      onRefreshSubscription: paidRefresh,
+      onRefreshRestartSubscription: paidRefreshAndRestart,
+      confirm: safeConfirm,
       onImportWg: importWgPick, onBindWg: bindWgCreds, onWgReset: wgReset, onWarp: warpAction, onAwg: awgAction,
       onPaidCountry: selectPaidCountry, onPaidHealth: checkPaidHealth, onSaveDpi: saveDpiProfile,
       onDraft, onAddRule: addRule, onRemoveRule: removeRule, onToggleRule: toggleRule,
       onResolveConflict: resolveConflict, channelTitle: titleFor,
-      chState, registry, config, profiles, creds, hasCreds, warp, hasWarpAccount, awg, awgBusy,
-      hasAwgAccount, psiphon, listBusy, paidSel: paidSelFor, paidSelBusy, paidHealth: paidHealthFor, paidHealthBusy,
-      paidCountriesSorted: sortedCountries(paidSelFor, paidHealthFor),
+      chState, config, profiles, creds, hasCreds, warp, hasWarpAccount, awg, awgBusy,
+      hasAwgAccount, psiphon, listBusy, paidSel: paidSelFor,
+      paidSelBusy: Boolean(paidSelBusy[c.id]),
+      paidHealth: paidHealthFor,
+      paidHealthBusy: Boolean(paidHealthBusy[c.id]),
+      paidWarn: paidWarnBy[c.id] ?? "",
     };
   };
 
@@ -1154,7 +1120,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const relayActiveCh = (relay?.channels ?? []).filter((x: any) => x.running);
 
   const testResults = testCache.results;
-  const testRunning = testCache.running;
   const legacyRules = rules.filter((r: any) => !r.channel).length;
 
   return (
@@ -1294,8 +1259,6 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
               // пробы уже есть (иначе не рисуем фиктивные цифры).
               const st = (c as any).stability;
               const stProbes = Number(st?.probes ?? 0);
-              const stPercent = Number(st?.percent ?? 0);
-              const stSufficient = Boolean(st?.sufficient);
               const openMenu = menuId === c.id;
               return (
                 <div
@@ -1396,7 +1359,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                             st={st}
                             size="xs"
                             showLabel={false}
-                            title={`Стабильность: ${stPercent}% (успешных ${st?.ok ?? 0} из ${stProbes} проб за ${st?.window_hours ?? 24}ч, покрытие ${st?.covered_hours ?? 0}ч)${stSufficient ? "" : " — данных мало для вердикта"}`}
+                            title={stabilityTitle(st)}
                           />
                         )}
                         {c.has_socks_port && !p.interceptRunning && p.interceptOn && (
@@ -1496,7 +1459,64 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         </p>
       </div>
 
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end gap-2">
+        {testRunning && (() => {
+          const p = testProgress;
+          const total = p?.total || 0;
+          const done = p?.done || 0;
+          const idx = p ? Math.max(1, p.index || done + 1) : 0;
+          const stage = p?.stage || "подготовка";
+          const weights: Record<string, number> = {
+            "подготовка": 0.01,
+            "старт": 0.03,
+            "подготовка стенда": 0.08,
+            "прогрев": 0.22,
+            "страна выхода": 0.38,
+            "ютуб/медиа": 0.58,
+            "гео": 0.78,
+            "скорость": 0.92,
+            "вердикт": 0.98,
+            "готово": 1,
+            "не запущен": 1,
+          };
+          const processed = Math.min(total || 0, done + (weights[stage] ?? 0.05));
+          const pct = total > 0 ? Math.max(4, Math.min(100, (processed / total) * 100)) : 0;
+          const elapsedSec = p ? Math.max(0, Math.floor((testNow - p.startedAt) / 1000)) : 0;
+          const avg = p && p.durations.length > 0
+            ? p.durations.reduce((a, b) => a + b, 0) / p.durations.length
+            : 45;
+          const curElapsed = p ? Math.max(0, (testNow - p.channelStartedAt) / 1000) : 0;
+          const remainChannels = p && total > 0 ? Math.max(0, total - idx) : 0;
+          const eta = p && total > 0
+            ? Math.max(1, Math.round(Math.max(0, avg - curElapsed) + remainChannels * avg))
+            : 0;
+          const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+          return (
+            <div className="w-full max-w-2xl rounded-lg border border-purple-200 bg-purple-50 px-3 py-2">
+              <div className="flex items-center gap-2 flex-wrap text-sm text-purple-900">
+                <Loader2 size={14} className="animate-spin text-purple-600" />
+                <span className="font-semibold">
+                  {total > 0 ? `Тест каналов: ${idx} из ${total}` : "Тест каналов: подготовка…"}
+                </span>
+                {p?.name && <span className="truncate max-w-[240px]">· «{p.name}»</span>}
+                {p?.stage && <span className="text-purple-700">· {p.stage}</span>}
+                <span className="ml-auto text-xs text-purple-800/80">
+                  прошло {fmt(elapsedSec)}
+                  {total > 0 ? ` · осталось ~${fmt(eta)}` : ""}
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 rounded-full bg-purple-100 overflow-hidden">
+                <div
+                  className="h-full bg-purple-600 transition-all duration-500"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] text-purple-800/70">
+                Каналы идут по очереди. Мёртвые каналы ждут таймауты проб — оценка остатка грубая.
+              </p>
+            </div>
+          );
+        })()}
         <button
           onClick={runChannelTest}
           disabled={testRunning}
@@ -1504,12 +1524,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
           className="flex items-center gap-2 bg-purple-600 hover:bg-purple-700 disabled:bg-gray-300 text-white px-4 py-2 rounded-md font-bold text-sm transition-colors"
         >
           {testRunning ? <Loader2 size={14} className="animate-spin" /> : <FlaskConical size={14} />}
-          Тест каналов
+          {testRunning ? "Тест идёт…" : "Тест каналов"}
         </button>
       </div>
 
       {wizard && (() => {
-        const yaml = paidYamlProfiles(registry);
         const wgList = (creds?.creds || []) as any[];
         const types = [
           { kind: "paid", title: "Платный", hint: "профиль .yaml или подписка" },
@@ -1560,7 +1579,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
 
               <div className="mt-3 flex flex-col gap-1">
                 <label className="text-xs text-gray-600 font-semibold">
-                  Имя ячейки (видно в списке слева; должно быть уникальным)
+                  {wizard.kind === "paid"
+                    ? "Имя платного канала (оно же имя подписки; должно быть уникальным)"
+                    : "Имя ячейки (видно в списке слева; должно быть уникальным)"}
                 </label>
                 <input
                   value={wizard.name}
@@ -1576,17 +1597,14 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                     Выбери тип канала — ниже появится его конфигурация.
                   </p>
                 ) : wizard.kind === "paid" ? (
-                  <PaidProfilePicker
-                    yaml={yaml}
-                    value={wizard.paidFile}
-                    onChange={(file) => setWizard((w) => w ? { ...w, paidFile: file, error: "" } : w)}
-                    onAddYaml={() => void wizardAddYaml()}
-                    listBusy={listBusy}
-                    subUrl={subUrl}
-                    onSubUrl={setSubUrl}
-                    onAddSubscription={() => void wizardAddSubscription()}
-                    subBusy={subBusy}
-                    subError={""}
+                  <PaidSubscriptionFields
+                    input={wizard.paidInput}
+                    onInput={(v) => setWizard((w) => w ? { ...w, paidInput: v, error: "" } : w)}
+                    yamlPath={wizard.paidYamlPath}
+                    yamlName={wizard.paidYamlName}
+                    onPickYaml={() => void wizardPickYaml()}
+                    onClearYaml={() => setWizard((w) => w ? { ...w, paidYamlPath: "", paidYamlName: "", error: "" } : w)}
+                    busy={wizard.busy}
                   />
                 ) : (
                   <div className="flex flex-col gap-2 text-sm border border-sky-200 bg-sky-50 rounded-lg p-3">
@@ -1631,7 +1649,8 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                   disabled={wizard.busy}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-sm font-semibold"
                 >
-                  {wizard.busy && <Loader2 size={12} className="animate-spin" />} Создать
+                  {wizard.busy && <Loader2 size={12} className="animate-spin" />}
+                  {wizard.kind === "paid" ? "Создать канал" : "Создать"}
                 </button>
               </div>
             </div>

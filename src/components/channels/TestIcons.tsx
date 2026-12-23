@@ -6,9 +6,25 @@ import { Globe, Skull, Youtube } from "lucide-react";
 // Вкладку размонтирует при смене — useState умирал и стирал все результаты.
 // Кеш живёт вне компонента: события бэкенда пишутся в него, даже когда юзер
 // на другой вкладке; компонент при монтировании подписывается на перерисовку.
-export const testCache: { results: Record<string, any>; running: boolean } = {
+export type TestProgress = {
+  index: number;
+  total: number;
+  name: string;
+  stage: string;
+  startedAt: number;
+  stageStartedAt: number;
+  channelStartedAt: number;
+  done: number;
+  durations: number[];
+};
+export const testCache: {
+  results: Record<string, any>;
+  running: boolean;
+  progress: TestProgress | null;
+} = {
   results: {},
   running: false,
+  progress: null,
 };
 const testCacheSubs = new Set<() => void>();
 export const testCacheSet = (patch: Partial<typeof testCache>) => {
@@ -22,13 +38,73 @@ export const bindTestListener = async () => {
   if (testListenerBound) return;
   testListenerBound = true;
   await listen("channel-test-progress", (ev: any) => {
-    const { id, state, result } = ev.payload;
-    testCacheSet({
-      results: {
-        ...testCache.results,
-        [id]: state === "running" ? { running: true } : { ...testCache.results[id], ...result },
-      },
-    });
+    const {
+      id, state, result, index, total, name, stage, elapsed, started_at_ms,
+    } = ev.payload || {};
+    const now = Date.now();
+    if (state === "start") {
+      testCacheSet({
+        running: true,
+        progress: {
+          index: 0,
+          total: Number(total) || 0,
+          name: "",
+          stage: "подготовка",
+          startedAt: Number(started_at_ms) || now,
+          stageStartedAt: now,
+          channelStartedAt: now,
+          done: 0,
+          durations: [],
+        },
+      });
+      return;
+    }
+    if (state === "finished") {
+      return;
+    }
+    if (state === "running" || state === "stage") {
+      const prev = testCache.progress;
+      const nextIdx = Number(index) || prev?.index || 0;
+      const nextTotal = Number(total) || prev?.total || 0;
+      const newChannel = state === "running" || !prev || nextIdx !== prev.index;
+      const nextStage = stage || prev?.stage || "старт";
+      const prog: TestProgress = {
+        index: nextIdx,
+        total: nextTotal,
+        name: name || prev?.name || "",
+        stage: nextStage,
+        startedAt: prev?.startedAt || Number(started_at_ms) || now,
+        stageStartedAt: newChannel || nextStage !== prev?.stage ? now : (prev?.stageStartedAt || now),
+        channelStartedAt: newChannel ? now : (prev?.channelStartedAt || now),
+        done: prev?.done || 0,
+        durations: prev?.durations || [],
+      };
+      if (state === "running") {
+        testCacheSet({
+          running: true,
+          progress: prog,
+          results: { ...testCache.results, [id]: { running: true } },
+        });
+      } else {
+        testCacheSet({ progress: prog });
+      }
+      return;
+    }
+    if (state === "done") {
+      const prev = testCache.progress;
+      const durations = prev ? [...prev.durations] : [];
+      const secs = Number(elapsed) || 0;
+      if (secs > 0) durations.push(secs);
+      testCacheSet({
+        progress: prev
+          ? { ...prev, done: prev.done + 1, durations, stage: "готово", stageStartedAt: now }
+          : null,
+        results: {
+          ...testCache.results,
+          [id]: { ...(testCache.results[id] || {}), ...(result || {}), running: false },
+        },
+      });
+    }
   });
 };
 

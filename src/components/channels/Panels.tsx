@@ -1,9 +1,9 @@
+import { useState } from "react";
 import {
   Loader2, Plus, FileUp, KeyRound, RotateCcw, Cloud, Shield, Radio,
   RefreshCw,
 } from "lucide-react";
-import StabilityCapsule from "./StabilityCapsule";
-import PaidProfilePicker, { paidYamlProfiles } from "./PaidProfilePicker";
+import ExitPicker from "./ExitPicker";
 
 /** Панели, специфичные для ТИПА канала (редизайн 08.12.26).
  *  Всё состояние/действия приходят сверху одним объектом `p` (CardCtx):
@@ -29,162 +29,180 @@ export default function TypePanel({ p }: { p: any }) {
   );
 }
 
-/** Строка стабильности (Этап 4): пробы/сбои/последняя ошибка из карточки.
- *  Процент — доля УСПЕШНЫХ ПРОБ через сам канал, не «доля запросов юзера». */
+/** Строка стабильности: человеческая расшифровка без второй капсулы
+ *  (капсула канала уже в шапке карточки). Три честных уровня:
+ *  «сейчас» (последние 10 проб с атрибуцией выхода), «за 24ч» (ок/сбои +
+ *  покрытие + топ выходов-виновников), и подпись URL/каденции пробы. */
 function StabilityLine({ p }: { p: any }) {
   const st = p.card?.stability;
   const probes = Number(st?.probes ?? 0);
   if (probes <= 0) return null;
+  const recent = st?.recent || {};
+  const recentTotal = Number(recent.total ?? 0);
+  const recentFail = Number(recent.fail ?? 0);
+  const recentConsec = Number(recent.consec_fail ?? 0);
+  const exits = Array.isArray(st?.exit_breakdown) ? st.exit_breakdown : [];
+  const probeLabel = String(st?.probe_label || "YouTube/204");
+  const probeUrl = String(st?.probe_url || "redirector.googlevideo.com/generate_204");
+  const windowHours = Number(st?.window_hours ?? 24);
+  const minProbes = Number(st?.min_probes ?? 20);
   const source = st?.source === "prober"
     ? "собственный пробер канала (1/мин)"
     : "гард канала";
+  const pluralFails = (n: number) => {
+    const a = Math.abs(n) % 100;
+    const b = a % 10;
+    if (a > 10 && a < 20) return "сбоев";
+    if (b === 1) return "сбой";
+    if (b >= 2 && b <= 4) return "сбоя";
+    return "сбоев";
+  };
+  const lastExit = String(recent.last_exit_node || recent.last_exit_group || "");
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-gray-600">
-      <span>Стабильность:</span>
-      <StabilityCapsule st={st} size="xs" />
-      <span>
-        проб {probes} (успешных {st?.ok ?? 0}, сбоев {st?.fail ?? 0}) за {st?.window_hours ?? 24}ч,
-        покрытие {st?.covered_hours ?? 0}ч; источник: {source}.
-        {!st?.sufficient && " Данных мало для вердикта (нужно ≥20 проб и ≥1ч наблюдения)."}
-        {st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : ""}
-        {p.card?.kind === "dpi" && " DPI: только TCP через SOCKS-порт ячейки; UDP/QUIC-стабильность не измеряется."}
-      </span>
+    <div className="mt-2 space-y-0.5 text-xs text-gray-600">
+      <div>
+        <span className="font-semibold text-gray-700">Сейчас ({probeLabel}): </span>
+        {recentTotal > 0 ? (
+          recentConsec > 0 ? (
+            <span className="text-amber-700 font-semibold">
+              ⚠ {recentConsec} {pluralFails(recentConsec)} подряд
+              {recent.exit_group || lastExit ? ` на ${recent.last_exit_group || lastExit}` : ""}
+              {recent.last_exit_node && recent.last_exit_group && recent.last_exit_node !== recent.last_exit_group
+                ? ` → ${recent.last_exit_node}`
+                : ""}
+              {recent.last_error ? ` (${recent.last_error})` : ""}
+            </span>
+          ) : (
+            <span className="text-green-700 font-semibold">
+              OK {Number(recent.ok ?? 0)}/{recentTotal}
+              {recentFail > 0 ? ` · ${recentFail} ${pluralFails(recentFail)} в последних 10` : ""}
+            </span>
+          )
+        ) : (
+          <span>проб пока нет</span>
+        )}
+      </div>
+      <div>
+        <span className="font-semibold text-gray-700">За {windowHours}ч: </span>
+        {Number(st?.ok ?? 0)}/{probes} ок · покрытие {Number(st?.covered_hours ?? 0)}ч
+        {exits.length > 0
+          ? ` · сбои: ${exits.map((e: any) => `${e.exit} (${e.fail})`).join(", ")}`
+          : Number(st?.fail ?? 0) === 0
+            ? " · сбоев нет"
+            : ""}
+      </div>
+      <div className="text-[11px] text-gray-500">
+        Проба: {probeUrl}, 1/мин; источник: {source}.
+        {!st?.sufficient && ` Данных мало для вердикта (нужно ≥${minProbes} проб и ≥1ч наблюдения).`}
+        {recentTotal === 0 && st?.last_error ? ` Последняя ошибка: ${st.last_error}.` : ""}
+        {p.card?.kind === "dpi" &&
+          " DPI: TCP-ряд — проба через SOCKS-порт ячейки; UDP-ряд (STUN через живой пул) считается отдельно; QUIC/голос конкретной программы не гарантируется."}
+      </div>
     </div>
   );
 }
 
-/** Платный канал: профиль подписки (.yaml), страна выхода, живые пробы стран. */
+/** Платный канал: его собственная подписка, страна выхода, живые пробы стран. */
 function PaidPanel({ p }: { p: any }) {
   const {
-    card, registry, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy,
-    paidCountriesSorted, onPaidProfile, onAddYaml, onDeleteEntry, onPaidCountry, onPaidHealth,
-    onAddSubscription, onRefreshSubscription, onRefreshRestartSubscription,
-    subUrl, onSubUrl, subBusy, subError,
+    card, listBusy, paidSel, paidSelBusy, paidHealth, paidHealthBusy, paidWarn,
+    onPaidCountry, onPaidHealth,
+    onRefreshSubscription, onRefreshRestartSubscription,
   } = p;
-  const yaml = paidYamlProfiles(registry);
-  const boundProfile = card?.config?.paid_profile || "";
-  const selected = yaml.find((e) => e.file === boundProfile);
+  const sub = card?.subscription || {};
+  const [opBusy, setOpBusy] = useState(false);
+  const [opError, setOpError] = useState("");
+  const runOp = async (fn: () => Promise<string>) => {
+    if (opBusy) return;
+    setOpBusy(true);
+    setOpError("");
+    try {
+      const err = await fn();
+      if (err) setOpError(err);
+    } finally {
+      setOpBusy(false);
+    }
+  };
+
+  const subTypeLabel = sub.type === "subscription"
+    ? "Подписка"
+    : sub.type === "uri" ? "URI-канал" : "YAML-файл";
+  const busy = opBusy || Boolean(listBusy);
+
   return (
     <div className="mt-3 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm">
-      <PaidProfilePicker
-        yaml={yaml}
-        value={boundProfile}
-        onChange={onPaidProfile}
-        onAddYaml={onAddYaml}
-        onDeleteEntry={onDeleteEntry}
-        showDelete
-        listBusy={listBusy}
-        subUrl={subUrl || ""}
-        onSubUrl={onSubUrl}
-        onAddSubscription={onAddSubscription}
-        subBusy={subBusy}
-        subError={subError}
-        framed={false}
-      />
-
-      {selected && (selected.type === "subscription" || selected.type === "uri") && (
-        <div className="mt-2 flex items-center gap-2 flex-wrap text-xs text-sky-900/80">
-          <span>
-            {selected.type === "uri" ? "URI-канал" : "Подписка"}:{" "}
-            <b>{selected.source || "ссылка скрыта"}</b>
-          </span>
-          {typeof selected.nodes === "number" && <span>· узлов: <b>{selected.nodes}</b></span>}
-          {selected.updated && <span>· обновлена {selected.updated}</span>}
-          {selected.can_refresh && (
-            <button
-              onClick={() => onRefreshSubscription(selected)}
-              disabled={subBusy || listBusy}
-              title="Перекачать подписку по сохранённой ссылке и заменить профиль"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sky-300 text-sky-800 font-semibold hover:bg-sky-100 disabled:opacity-60"
-            >
-              {subBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-              Обновить
-            </button>
-          )}
-          {selected.can_refresh && (
-            <button
-              onClick={() => onRefreshRestartSubscription(selected)}
-              disabled={subBusy || listBusy || !p.isLive}
-              title={p.isLive
-                ? "Перекачать подписку и перезапустить этот живой платный канал, чтобы новый список узлов применился сразу"
-                : "Доступно для включённого канала: сначала включи этот платный канал"}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 text-amber-800 font-semibold hover:bg-amber-50 disabled:opacity-50"
-            >
-              {subBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-              Обновить и перезапустить канал
-            </button>
-          )}
-          {Array.isArray(selected.warnings) && selected.warnings.length > 0 && (
-            <details className="w-full">
+      {!sub.present ? (
+        <div className="text-xs text-amber-800">
+          У канала нет подписки — удали канал и создай новый с подпиской.
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center gap-2 flex-wrap text-xs text-sky-900/80">
+            <span>
+              {subTypeLabel}: <b>{sub.source || "источник скрыт"}</b>
+            </span>
+            {typeof sub.nodes === "number" && sub.nodes > 0 && (
+              <span>· узлов: <b>{sub.nodes}</b></span>
+            )}
+            {sub.updated && <span>· обновлена {sub.updated}</span>}
+            {sub.can_refresh && (
+              <button
+                onClick={() => void runOp(() => onRefreshSubscription(card.id, card.title))}
+                disabled={busy}
+                title="Перекачать подписку по сохранённой ссылке и заменить профиль канала"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-sky-300 text-sky-800 font-semibold hover:bg-sky-100 disabled:opacity-60"
+              >
+                {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                Обновить
+              </button>
+            )}
+            {sub.can_refresh && (
+              <button
+                onClick={() => void runOp(() => onRefreshRestartSubscription(card, card.title))}
+                disabled={busy || !p.isLive}
+                title={p.isLive
+                  ? "Перекачать подписку и перезапустить этот живой платный канал, чтобы новый список узлов применился сразу"
+                  : "Доступно для включённого канала: сначала включи этот платный канал"}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 text-amber-800 font-semibold hover:bg-amber-50 disabled:opacity-50"
+              >
+                {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                Обновить и перезапустить канал
+              </button>
+            )}
+          </div>
+          {Array.isArray(sub.warnings) && sub.warnings.length > 0 && (
+            <details className="mt-1 w-full text-xs">
               <summary className="cursor-pointer text-amber-700">
-                пропущено строк: {selected.warnings.length}
+                пропущено строк: {sub.warnings.length}
               </summary>
               <ul className="mt-1 list-disc pl-5 text-amber-800 space-y-0.5">
-                {selected.warnings.map((w: string, i: number) => <li key={i}>{w}</li>)}
+                {sub.warnings.map((w: string, i: number) => <li key={i}>{w}</li>)}
               </ul>
             </details>
           )}
-        </div>
+        </>
+      )}
+
+      {opError && (
+        <p className="mt-1.5 text-xs text-red-600 break-words whitespace-pre-wrap">{opError}</p>
       )}
 
       {paidSel?.available && (
         <div className="mt-3 border-t border-sky-200 pt-3">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-semibold text-sky-800">Страна выхода:</span>
-            <select
-              value={paidSel.selected || ""}
-              onChange={(e) => onPaidCountry(e.target.value)}
-              disabled={paidSelBusy}
-              title="Выбор страны меняет верхнюю группу канала; конкретную живую ноду внутри страны держит fallback ядра"
-              className="border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 max-w-[300px] disabled:opacity-60"
-            >
-              {!paidSel.selected && <option value="">—</option>}
-              {paidSel.auto && (
-                <option value={paidSel.auto}>
-                  {`⚡ Авто (быстрейшая)${
-                    paidHealth[paidSel.auto]?.alive ? ` · ${paidHealth[paidSel.auto].best_ms} мс` : ""
-                  }`}
-                </option>
-              )}
-              {paidSel.extra && (
-                <option value={paidSel.extra.name}>{`${paidSel.extra.name} · текущий узел`}</option>
-              )}
-              {(paidCountriesSorted || []).map((c: any) => {
-                const h = paidHealth[c.name];
-                const dead = Boolean(h && h.alive === false);
-                const label = dead
-                  ? `${c.name} · нет живых`
-                  : h && h.alive
-                    ? `${c.name} · ${h.best_ms} мс`
-                    : c.name;
-                return (
-                  <option key={c.name} value={c.name} disabled={dead}>{label}</option>
-                );
-              })}
-            </select>
-            {paidSelBusy && <Loader2 size={14} className="animate-spin text-gray-500" />}
-            {paidSel.node && <span className="text-gray-600">· сейчас <b>{paidSel.node}</b></span>}
-            <button
-              onClick={onPaidHealth}
-              disabled={paidHealthBusy}
-              title="Живые пробы по каждой стране: пинг лучшей ноды. Мёртвые страны блокируются в списке"
-              className="ml-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-sky-300 text-sky-800 font-semibold hover:bg-sky-100 disabled:opacity-60"
-            >
-              {paidHealthBusy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
-              Проверить
-            </button>
+          <div className="flex items-start gap-2 flex-wrap">
+            <span className="font-semibold text-sky-800 pt-1.5">Выход:</span>
+            <ExitPicker
+              sel={paidSel}
+              health={paidHealth || {}}
+              busy={Boolean(paidSelBusy)}
+              healthBusy={Boolean(paidHealthBusy)}
+              warn={paidWarn || ""}
+              onSelect={(name: string) => onPaidCountry(card.id, name)}
+              onHealth={() => onPaidHealth(card.id)}
+            />
           </div>
-          <p className="mt-1 text-xs text-sky-900/70">
-            Страна — группа нод; конкретную живую ноду внутри страны ядро держит само.
-            Пинг — задержка лучшей ноды страны (не скорость скачивания).
-            «⚡ Авто» = ядро само меняет страну по скорости. Выбор хранится в ядре.
-          </p>
         </div>
       )}
-      <p className="mt-2 text-xs text-sky-900/70">
-        Платный канал — единственный, чья стабильность подтверждена суточным прогоном (§9).
-        Остальные каналы в списке — резерв с честной меткой.
-      </p>
     </div>
   );
 }

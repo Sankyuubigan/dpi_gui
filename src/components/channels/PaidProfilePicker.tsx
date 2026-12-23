@@ -1,109 +1,70 @@
-import { Link2, Loader2, Plus, Trash2 } from "lucide-react";
+import { FileUp, Link2, Loader2, X } from "lucide-react";
 
-/** Список платных .yaml-профилей (включая подписки/URI, которые хранят
- *  YAML-файл на диске). SSOT-хелпер для PaidPanel и шага 3/3 мастера канала:
- *  legacy-записи могут не иметь type — платность определяется по .yaml имени. */
-export function paidYamlProfiles(registry: any): any[] {
-  return ((registry?.profiles || []) as any[]).filter(
-    (e) => e.type === "yaml"
-      || (typeof e.file === "string" && !e.file.startsWith("__") && /\.ya?ml$/i.test(e.file)),
-  );
-}
-
-/** Общий блок «Профиль подписки + Добавить .yaml + ссылка + Добавить по
- *  ссылке» (спец 22.12.26, Этап 5). Один и тот же контрол в панели
- *  существующей платной ячейки и в мастере «+ Добавить канал» шаг 3/3 —
- *  раньше в мастере был только select и тупиковое предупреждение «добавь
- *  в панели существующей ячейки» при нуле профилей. */
-export default function PaidProfilePicker({
-  yaml,
-  value,
-  onChange,
-  onAddYaml,
-  onDeleteEntry,
-  showDelete,
-  listBusy,
-  subUrl,
-  onSubUrl,
-  onAddSubscription,
-  subBusy,
-  subError,
-  framed = true,
+/** Поля подписки платного канала (ссылка/оффлайн-содержимое или .yaml).
+ *  Без select «профиль подписки»: платный канал и есть подписка. */
+export default function PaidSubscriptionFields({
+  input,
+  onInput,
+  yamlPath,
+  yamlName,
+  onPickYaml,
+  onClearYaml,
+  busy = false,
+  error = "",
+  rows = 4,
 }: {
-  yaml: any[];
-  value: string;
-  onChange: (file: string) => void;
-  onAddYaml: () => void;
-  onDeleteEntry?: (entry: any) => void;
-  showDelete?: boolean;
-  listBusy: boolean;
-  subUrl: string;
-  onSubUrl: (v: string) => void;
-  onAddSubscription: () => void;
-  subBusy: boolean;
-  subError: string;
-  /// Внутри уже оформленной sky-панели (PaidPanel) — без второй рамки.
-  framed?: boolean;
+  input: string;
+  onInput: (v: string) => void;
+  yamlPath?: string;
+  yamlName?: string;
+  onPickYaml: () => void;
+  onClearYaml?: () => void;
+  busy?: boolean;
+  error?: string;
+  rows?: number;
 }) {
-  const selected = yaml.find((e) => e.file === value);
   return (
-    <div className={framed ? "mt-3 border border-sky-200 bg-sky-50 rounded-lg p-3 text-sm" : "text-sm"}>
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="font-semibold text-sky-800">Профиль подписки:</span>
-        <select
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          disabled={listBusy}
-          title="Какой .yaml-профиль привязан к этой ячейке канала"
-          className="border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 max-w-[280px]"
-        >
-          <option value="">— не выбран —</option>
-          {yaml.map((e) => (
-            <option key={e.file} value={e.file}>{e.name}</option>
-          ))}
-        </select>
-        <button
-          onClick={onAddYaml}
-          disabled={listBusy}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white font-semibold"
-        >
-          {listBusy ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
-          Добавить .yaml
-        </button>
-        {showDelete && selected && onDeleteEntry && (
-          <button
-            onClick={() => onDeleteEntry(selected)}
-            disabled={listBusy}
-            title="Удалить профиль и его файл с диска"
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-red-200 text-red-500 hover:bg-red-50 font-semibold"
-          >
-            <Trash2 size={12} /> Удалить профиль
-          </button>
-        )}
-      </div>
-
+    <div className="mt-2 text-sm">
+      <label className="text-xs text-gray-600 font-semibold">
+        Ссылка подписки или оффлайн-содержимое
+      </label>
+      <textarea
+        rows={rows}
+        value={input}
+        onChange={(e) => onInput(e.target.value)}
+        disabled={busy || Boolean(yamlPath)}
+        placeholder="https://… / happ://crypt…, либо YAML mihomo, base64 или список vless://…"
+        title="Ссылка подписки (https://…, happ://add/…, happ://crypt…) либо готовое содержимое без сети: YAML mihomo, base64-тело подписки или список proxy-URI"
+        className="mt-1 w-full border border-sky-300 rounded-md px-2 py-1.5 bg-white text-gray-800 text-xs font-mono resize-y disabled:opacity-60"
+      />
       <div className="mt-2 flex items-center gap-2 flex-wrap">
-        <input
-          type="text"
-          value={subUrl || ""}
-          onChange={(e) => onSubUrl(e.target.value)}
-          placeholder="https://…, happ://crypt… или vless://… (одиночный URI)"
-          disabled={subBusy || listBusy}
-          title="Ссылка подписки: https://…, happ://add/…, зашифрованная happ://crypt… (base64-список URI), готовый YAML mihomo или одиночный proxy-URI (vless/vmess/trojan/ss/hysteria2/tuic) — URI принимается без сети"
-          className="flex-1 min-w-[240px] border border-sky-300 rounded-md px-2 py-1 bg-white text-gray-800 text-xs disabled:opacity-60"
-        />
         <button
-          onClick={onAddSubscription}
-          disabled={subBusy || listBusy || !(subUrl || "").trim()}
-          title="Скачать подписку (happ://crypt… расшифруется автоматически), сконвертировать в профиль mihomo и добавить в список"
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white font-semibold"
+          type="button"
+          onClick={onPickYaml}
+          disabled={busy || Boolean(yamlPath)}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-sky-300 text-sky-800 hover:bg-sky-100 disabled:opacity-50 font-semibold text-xs"
         >
-          {subBusy ? <Loader2 size={12} className="animate-spin" /> : <Link2 size={12} />}
-          Добавить по ссылке
+          <FileUp size={12} /> Выбрать .yaml
         </button>
+        {yamlPath && (
+          <span className="inline-flex items-center gap-1 text-xs text-gray-700 bg-white border border-sky-200 rounded px-2 py-1">
+            <Link2 size={11} /> {yamlName || yamlPath}
+            {onClearYaml && !busy && (
+              <button
+                type="button"
+                onClick={onClearYaml}
+                title="Убрать выбранный файл"
+                className="ml-1 text-gray-400 hover:text-red-600"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </span>
+        )}
+        {busy && <Loader2 size={13} className="animate-spin text-sky-600" />}
       </div>
-      {subError && (
-        <p className="mt-1 text-xs text-red-600 break-words">Не удалось: {subError}</p>
+      {error && (
+        <p className="mt-1.5 text-xs text-red-600 break-words whitespace-pre-wrap">{error}</p>
       )}
     </div>
   );

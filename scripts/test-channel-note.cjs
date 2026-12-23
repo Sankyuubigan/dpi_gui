@@ -137,6 +137,7 @@ const cardModule = { exports: {} };
 const cardRequire = (id) => {
   if (id === "./Panels") return { __esModule: true, default: () => null, InterceptBlock: () => null };
   if (id === "./TestIcons") return { TestStatusIcons: () => null };
+  if (id === "./StabilityCapsule") return { __esModule: true, default: () => null, stabilityTitle: () => "" };
   if (id === "./channelNote") return loaded.exports;
   return require(id);
 };
@@ -199,10 +200,11 @@ test("dpi отличает ошибку выключения от ошибки �
     },
     isLive: false, isDead: true,
   });
-  assert.ok(stoppedWithError.includes("ОШИБКА ВЫКЛЮЧЕНИЯ"), stoppedWithError);
+  assert.ok(stoppedWithError.includes("Ошибка выключения DPI"), stoppedWithError);
   assert.ok(stoppedWithError.includes("Повторить выключение"), stoppedWithError);
   assert.ok(stoppedWithError.includes("обход не запущен, часть ресурсов ещё занята"), stoppedWithError);
   assert.ok(!stoppedWithError.includes("ОШИБКА ЗАПУСКА"), stoppedWithError);
+  assert.ok(!stoppedWithError.includes("ОШИБКА ВЫКЛЮЧЕНИЯ"), "правый дубль статуса убран", stoppedWithError);
   // Одна кнопка (14.12.26): отдельной второй кнопки «Отключить» нет ни в
   // stop_failed, ни в обычном off-состоянии; главная кнопка — единственный тоггл.
   assert.ok(!stoppedWithError.includes("Отключить"), stoppedWithError);
@@ -230,7 +232,8 @@ test("dpi отличает ошибку выключения от ошибки �
     },
     isLive: false, isDead: true,
   });
-  assert.ok(startError.includes("ОШИБКА ЗАПУСКА"), startError);
+  assert.ok(startError.includes("Ошибка DPI: bind failed"), startError);
+  assert.ok(!startError.includes("ОШИБКА ЗАПУСКА"), startError);
   assert.ok(!startError.includes("ОШИБКА ВЫКЛЮЧЕНИЯ"), startError);
   const channelTab = readSource("src/components/ChannelTab.tsx");
   assert.ok(channelTab.includes("Канал: выключение не удалось"));
