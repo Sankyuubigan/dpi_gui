@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "Mobile (Android) capabilities for Hydra: core + proxy-channels plugin only; desktop commands/plugins live in default.json (desktop platforms only).",
+  "windows": ["*"],
+  "platforms": ["android", "iOS"],
+  "permissions": [
+    "core:default",
+    "proxy-channels:default"
+  ]
+}

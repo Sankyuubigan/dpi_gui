@@ -641,7 +641,9 @@ pub fn snapshot(id: &str) -> Value {
 /// Источник событий ячейки: гард (WG/warp-типы) или собственный пробер.
 fn source_for(id: &str) -> &'static str {
     match crate::channels::instance_kind(id).as_deref() {
-        Some(crate::channels::PAID) | Some(crate::channels::DPI) => "prober",
+        Some(crate::channels::PAID)
+        | Some(crate::channels::DPI)
+        | Some(crate::channels::COMBO) => "prober",
         Some(crate::channels::WG)
         | Some(crate::channels::WARP)
         | Some(crate::channels::AWG)
@@ -738,7 +740,10 @@ pub fn prober_running(id: &str) -> bool {
 /// Старт лёгкого пробера для PAID/DPI (идемпотентно: старая генерация умирает).
 pub fn start_prober(app: &tauri::AppHandle, id: &str) {
     let kind = crate::channels::instance_kind(id).unwrap_or_default();
-    if kind != crate::channels::PAID && kind != crate::channels::DPI {
+    if kind != crate::channels::PAID
+        && kind != crate::channels::DPI
+        && kind != crate::channels::COMBO
+    {
         return;
     }
     let generation = prober_register(id);
@@ -819,6 +824,11 @@ fn probe_once(id: &str) -> (bool, String) {
         match crate::dpi_channel::live_endpoint() {
             Ok(addr) => format!("socks5h://{}", addr),
             Err(e) => return (false, format!("SOCKS5-listener: {}", e)),
+        }
+    } else if kind == crate::channels::COMBO {
+        match crate::proxy_core::instance_port(id) {
+            Some(port) => format!("socks5h://127.0.0.1:{}", port),
+            None => return (false, "combo-listener не поднят".to_string()),
         }
     } else {
         match crate::proxy_core::instance_port(id) {

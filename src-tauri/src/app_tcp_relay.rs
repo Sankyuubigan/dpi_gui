@@ -393,7 +393,24 @@ fn handle_connection(
             }
         }
     } else {
-        let upstream_port = crate::proxy_core::port_for_channel_id(&flow.channel);
+        let upstream_port = if crate::channels::instance_kind(&flow.channel).as_deref()
+            == Some(crate::channels::COMBO)
+        {
+            match crate::proxy_core::instance_port(&flow.channel) {
+                Some(p) => p,
+                None => {
+                    log::warn!(
+                        "[AppRouting] combo-канал «{}» не поднят — CONNECT {} отклонён",
+                        flow.channel, target
+                    );
+                    state.bump_stat(|s| { s.errors += 1; s.upstream_errors += 1; });
+                    guard.close_stream();
+                    return;
+                }
+            }
+        } else {
+            crate::proxy_core::port_for_channel_id(&flow.channel)
+        };
         match app_socks::connect_with_port_cancellable(target, upstream_port, &cancel) {
             Ok(s) => RelayUpstream::Socks(app_socks::SharedTcp::new(s)),
             Err(e) => {

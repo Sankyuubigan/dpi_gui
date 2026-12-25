@@ -58,6 +58,11 @@ static CHANNEL: std::sync::LazyLock<Mutex<ChannelTable>> =
         })
     });
 
+/// Combo-каналы: in-process SOCKS5-listener'ы (без mihomo-процесса и API).
+/// Отдельный реестр, чтобы не подменять combo мнимым InstanceState/OwnedProcess.
+static COMBOS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::sync::Arc<crate::combo_socks::ComboServer>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 /// Наблюдение за внешним завершением живых mihomo при открытой GUI (B3,
 /// 20.12.26). Ключ — id канала; значение — (pid, creation_time, уже_залогирован).
 /// Штатный стоп (stop_instance/stop_channel/kill_mihomo_any) сначала убирает
@@ -170,7 +175,12 @@ pub fn guard_owner_id() -> String {
 
 /// Порт инстанса канала по id (None = инстанс не поднят).
 pub fn instance_port(id: &str) -> Option<u16> {
-    CHANNEL.lock().ok().and_then(|g| g.instances.get(id).map(|i| i.port))
+    if let Ok(g) = CHANNEL.lock() {
+        if let Some(i) = g.instances.get(id) {
+            return Some(i.port);
+        }
+    }
+    COMBOS.lock().ok().and_then(|g| g.get(id).map(|s| s.bound_port()))
 }
 
 /// API-порт инстанса канала по id (None = не поднят).
@@ -194,6 +204,11 @@ pub fn live_service_ports() -> Vec<u16> {
         for i in g.instances.values() {
             v.push(i.port);
             v.push(i.api_port);
+        }
+    }
+    if let Ok(g) = COMBOS.lock() {
+        for s in g.values() {
+            v.push(s.bound_port());
         }
     }
     v
@@ -2027,6 +2042,18 @@ pub fn status() -> serde_json::Value {
             .collect(),
         Err(_) => Vec::new(),
     };
+    let mut rows = rows;
+    if let Ok(g) = COMBOS.lock() {
+        for (id, s) in g.iter() {
+            rows.push((
+                id.clone(),
+                format!("inst:{}", id),
+                s.bound_port(),
+                0,
+                s.is_alive(),
+            ));
+        }
+    }
     let instances: Vec<Value> = rows
         .into_iter()
         .map(|(id, mode, port, api_port, alive)| {
@@ -2121,15 +2148,63 @@ pub fn channel_mode() -> String {
 /// Живые каналы сейчас: id-шники инстансов (мульти-инстанс, этап 2).
 /// Релей и фильтр правил сверяются с этим набором, а не с одним primary.
 pub fn live_instance_ids() -> Vec<String> {
-    CHANNEL
+    let mut ids: Vec<String> = CHANNEL
         .lock()
         .map(|g| g.instances.keys().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(g) = COMBOS.lock() {
+        for id in g.keys() {
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
 }
 
 /// Есть ли живой ПРОКСИ-инстанс (DPI-канал инстанс не создаёт — он не proxy).
 pub fn has_live_proxy_instance() -> bool {
-    CHANNEL.lock().map(|g| !g.instances.is_empty()).unwrap_or(false)
+    let has_mihomo = CHANNEL.lock().map(|g| !g.instances.is_empty()).unwrap_or(false);
+    let has_combo = COMBOS.lock().map(|g| !g.is_empty()).unwrap_or(false);
+    has_mihomo || has_combo
+}
+
+/// Публичный снимок состояния live combo-канала (для карточки UI/диагностики).
+pub fn combo_status(id: &str) -> Value {
+    let Ok(g) = COMBOS.lock() else {
+        return Value::Null;
+    };
+    let Some(server) = g.get(id) else {
+        return Value::Null;
+    };
+    let stats = server.stats();
+    json!({
+        "running": server.is_alive(),
+        "port": server.bound_port(),
+        "members": server.members(),
+        "last_active_member": server.last_active_member(),
+        "unavailable": server.unavailable_details(),
+        "fatal_error": server.fatal_error(),
+        "active_sessions": stats.active_sessions,
+        "tcp_connections": stats.tcp_connections,
+        "udp_associations": stats.udp_associations,
+        "udp_frag_dropped": stats.udp_frag_dropped,
+        "udp_malformed_dropped": stats.udp_malformed_dropped,
+        "dropped_over_limit": stats.dropped_over_limit,
+    })
+}
+
+/// Hot-update состава участников живого combo (без рестарта listener'а и
+/// разрыва существующих сессий). Если канал не поднят — тихо Ok: новый состав
+/// уже сохранён в channels.json и применится при следующем включении.
+pub fn combo_update_members(id: &str, members: &[String]) -> Result<(), String> {
+    let Ok(g) = COMBOS.lock() else {
+        return Err("реестр combo повреждён".into());
+    };
+    if let Some(server) = g.get(id) {
+        server.set_members(members.to_vec());
+    }
+    Ok(())
 }
 
 /// API-порт платного инстанса (paid_countries/reserve): если платный не поднят —
@@ -2400,6 +2475,15 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     guard_owner_clear();
     crate::psiphon::stop_sidecar(); // sidecar Psiphon умирает вместе с каналом
+    let combos: Vec<(String, std::sync::Arc<crate::combo_socks::ComboServer>)> = COMBOS
+        .lock()
+        .map(|mut g| g.drain().collect())
+        .unwrap_or_default();
+    for (id, server) in combos {
+        if let Err(e) = server.stop() {
+            log::warn!("[combo] stop «{}»: {}", id, e);
+        }
+    }
     let had_child = if let Ok(mut g) = CHANNEL.lock() {
         let had = !g.instances.is_empty();
         for (id, mut inst) in g.instances.drain() {
@@ -2451,6 +2535,17 @@ pub fn shutdown_for_exit() {
     }
     if stopped_psiphon {
         crate::psiphon::stop_sidecar();
+    }
+    // Combo-listener'ы живут только внутри GUI: закрытие окна их гасит
+    // (участники-mihomo при этом НЕ трогаются и усыновляются следующей GUI).
+    let combos: Vec<(String, std::sync::Arc<crate::combo_socks::ComboServer>)> = COMBOS
+        .lock()
+        .map(|mut g| g.drain().collect())
+        .unwrap_or_default();
+    for (id, server) in combos {
+        if let Err(e) = server.stop() {
+            log::warn!("[combo] shutdown stop «{}»: {}", id, e);
+        }
     }
     save_live_state_from_table();
 }
@@ -3060,6 +3155,17 @@ pub fn adopt_live_instances(app: &AppHandle) {
             if iid == crate::channels::DPI {
                 continue;
             }
+            // Combo — in-process listener, его нельзя «усыновить» после рестарта:
+            // флаг enabled сохраняем, чтобы restore_enabled_combos поднял его заново.
+            let kind = st
+                .get("instances")
+                .and_then(|m| m.get(&iid))
+                .and_then(|i| i.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if kind == crate::channels::COMBO {
+                continue;
+            }
             let on = adopted.iter().any(|a| *a == iid);
             if let Some(entry) = st.get_mut("instances").and_then(|m| m.get_mut(&iid)) {
                 entry["enabled"] = json!(on);
@@ -3166,6 +3272,15 @@ fn refresh_channel_exclude_from(fresh_nodes: &[String]) -> Result<usize, String>
         return crate::channel_endpoints::write_channel_exclude(&[]);
     }
     let mut nodes = fresh_nodes.to_vec();
+    // Основной источник по плагину — демон `/api/endpoints`; если он ещё не
+    // запущен/недоступен, остаётся прежний фолбэк по живым instance.yaml.
+    if let Ok(daemon_domains) = crate::channel_endpoints::daemon_node_domains() {
+        for d in daemon_domains {
+            if !nodes.contains(&d) {
+                nodes.push(d);
+            }
+        }
+    }
     for id in &live {
         // У каждой ячейки (включая WG) рабочий конфиг — instance.yaml в её
         // каталоге (start_mihomo пишет его перед спавном). Фолбэк — источник
@@ -3248,6 +3363,10 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
         .ok_or_else(|| format!("инстанс «{}» не поднят — рестарт невозможен", id))?;
     let kind = crate::channels::instance_kind(id)
         .ok_or_else(|| format!("неизвестный канал «{}»", id))?;
+    if kind == crate::channels::COMBO {
+        stop_instance(app, id)?;
+        return channel_enable_id(app, id, true);
+    }
     // Вид решает генератор (мульти-ячейки: у каждой свои креды/профиль).
     let st = crate::channels::load_state();
     let config_path = match kind.as_str() {
@@ -3294,6 +3413,31 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
 pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     // Пробер стабильности не должен крутиться на выключенной ячейке.
     crate::stability::stop_prober(id);
+    if crate::channels::instance_kind(id).as_deref() == Some(crate::channels::COMBO) {
+        let server = COMBOS.lock().ok().and_then(|mut g| g.remove(id));
+        let mut stop_error: Option<String> = None;
+        if let Some(server) = server {
+            if let Err(e) = server.stop() {
+                stop_error = Some(e);
+            }
+        }
+        if let Err(e) = crate::app_capture::stop_channel(id) {
+            emit_log(
+                app,
+                format!("[ROUTING] перехват combo «{}» не остановлен полностью: {}", id, e),
+            );
+        }
+        let _ = refresh_channel_exclude();
+        return match stop_error {
+            Some(e) => Ok(format!(
+                "Combo-канал «{}» выключен, но сессии не завершились за {}с: {}",
+                id,
+                crate::combo_socks::SHUTDOWN_WAIT.as_secs(),
+                e
+            )),
+            None => Ok(format!("Combo-канал «{}» выключен.", id)),
+        };
+    }
     if id == crate::channels::DPI {
         crate::dpi_channel::stop(app)?;
         if let Ok(mut g) = CHANNEL.lock() {
@@ -3359,6 +3503,30 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
         message.push_str(&format!(" Перехват остановлен не полностью: {}", e));
     }
     Ok(message)
+}
+
+/// Поднять combo-каналы, которые были включены до перезапуска GUI.
+/// In-process listener не переживает закрытие процесса, в отличие от mihomo.
+pub fn restore_enabled_combos(app: &AppHandle) {
+    let st = crate::channels::load_state();
+    for id in crate::channels::instance_ids(&st) {
+        if crate::channels::instance_kind(&id).as_deref() != Some(crate::channels::COMBO) {
+            continue;
+        }
+        let enabled = st
+            .get("instances")
+            .and_then(|m| m.get(&id))
+            .and_then(|i| i.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        match channel_enable_id(app, &id, true) {
+            Ok(msg) => emit_log(app, format!("[combo] автозапуск «{}»: {}", id, msg)),
+            Err(e) => emit_log(app, format!("[combo] автозапуск «{}» не удался: {}", id, e)),
+        }
+    }
 }
 
 /// Включение/выключение канала по ID (этап 2): мульти-инстанс.
@@ -3430,6 +3598,19 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
             }
         }
     }
+    if let Ok(g) = COMBOS.lock() {
+        for (other_id, server) in g.iter() {
+            let other_port = server.bound_port();
+            let proxy_collision = other_id != id && other_port == port;
+            let api_collision = other_id != id && api_port != 0 && other_port == api_port;
+            if proxy_collision || api_collision {
+                return Err(format!(
+                    "порт {} занят живым combo-каналом «{}» — выключи его или смени порт в карточке",
+                    port, other_id
+                ));
+            }
+        }
+    }
 
     // Идемпотентность (09 Блок 1): канал уже жив — НЕ перезапускаем ядро
     // (усыновлённый после рестарта GUI или повторное включение из UI).
@@ -3479,6 +3660,43 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         crate::stability::start_prober(app, id);
         emit_log(app, format!("[DPI] Канал «{}» включён (профиль «{}»). {}", crate::dpi_channel::DPI_CHANNEL_NAME, profile, crate::dpi_channel::DPI_STATUS_NOTE));
         return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
+    }
+
+    // Combo — отдельная ветка без mihomo: in-process SOCKS5-listener поверх
+    // живых портов участников (резолвер читает instance_port на каждую попытку).
+    if kind == crate::channels::COMBO {
+        let members = crate::channels::validate_combo_config_in(&st_cfg, Some(id), &inst_cfg)?;
+        let existing = COMBOS.lock().ok().and_then(|g| g.get(id).cloned());
+        if let Some(server) = existing {
+            if server.is_alive() && server.bound_port() == port {
+                emit_log(
+                    app,
+                    format!("[combo] «{}» уже жив на порту {} — перезапуск не нужен.", id, port),
+                );
+                return Ok(format!("Канал «{}» уже включён (порт {}).", id, port));
+            }
+            let _ = COMBOS.lock().map(|mut g| g.remove(id));
+            if let Err(e) = server.stop() {
+                log::warn!("[combo] остановка прежнего listener «{}»: {}", id, e);
+            }
+        }
+        let resolver: std::sync::Arc<dyn crate::combo_socks::MemberPortResolver> =
+            std::sync::Arc::new(|member: &str| instance_port(member));
+        let member_count = members.len();
+        let server = crate::combo_socks::ComboServer::bind(port, members, resolver)?;
+        server.start()?;
+        if let Ok(mut g) = COMBOS.lock() {
+            g.insert(id.to_string(), server);
+        } else {
+            let _ = server.stop();
+            return Err("реестр combo повреждён — listener остановлен".into());
+        }
+        crate::stability::start_prober(app, id);
+        emit_log(
+            app,
+            format!("[combo] «{}» включён на 127.0.0.1:{} (участников: {}).", id, port, member_count),
+        );
+        return Ok(format!("Combo-канал «{}» включён (порт {}).", id, port));
     }
 
     // Наш инстанс уже поднят — рестарт только его (kill только своего процесса).

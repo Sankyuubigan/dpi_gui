@@ -6,6 +6,8 @@ import SettingsTab from "./components/SettingsTab";
 import SiteFixTab from "./components/SiteFixTab";
 import LogsPanel from "./components/LogsPanel";
 import { logFront, onLogMessage, readLogTail, initFrontendErrorCapture } from "@my-tauri-plugins/plugin-logs";
+import { useTheme } from "@my-tauri-plugins/web-ui-utils/theme/react";
+import { Moon, Sun } from "lucide-react";
 
 const MAX_LOG_LINES = 5000; // лог живёт ВСЮ сессию приложения (PRP §7.1)
 const MAX_SUSPICIONS = 200; // список подозрений — рабочая память (PRP §7.2)
@@ -74,6 +76,7 @@ export interface AnalysisStatus {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("channel");
+  const { isDark, toggle: toggleTheme } = useTheme();
   // init_app() создаёт config.json и запускает merge-миграцию профилей.
   // ChannelTab не должен читать get_config/get_profiles раньше него (гонка
   // холодного старта), поэтому загрузка данных каналов ждёт appReady.
@@ -278,6 +281,14 @@ export default function App() {
           onClick={() => setActiveTab("logs")}
         >
           Логи
+        </button>
+        <button
+          className="ml-auto mr-3 my-auto p-2 rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+          onClick={toggleTheme}
+          title={isDark ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
+          aria-label={isDark ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
+        >
+          {isDark ? <Sun size={18} /> : <Moon size={18} />}
         </button>
       </div>
 

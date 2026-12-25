@@ -8,6 +8,11 @@ import { HOSTS_MARKER } from "../brand";
 /// файлами списков (General / Exclude / DoH / hosts) и режимом наблюдения.
 export default function SettingsTab() {
   const [config, setConfig] = useState<any>(null);
+  // Автозапуск: SSOT — задача планировщика Windows. Состояние читаем live с
+  // бэкенда (не из config.json), после toggle показываем ФАКТИЧЕСКОЕ состояние.
+  const [autostart, setAutostart] = useState<any>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -18,7 +23,34 @@ export default function SettingsTab() {
         console.error("get_config:", e);
       }
     })();
+    (async () => {
+      try {
+        setAutostart(await invoke("autostart_get"));
+      } catch (e) {
+        console.error("autostart_get:", e);
+        setAutostartError(String(e));
+      }
+    })();
   }, []);
+
+  const toggleAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    setAutostartError(null);
+    try {
+      setAutostart(await invoke("autostart_set", { enabled }));
+    } catch (e) {
+      console.error("autostart_set:", e);
+      setAutostartError(String(e));
+      // Перечитываем фактическое состояние задачи (SSOT), а не оптимистичное.
+      try {
+        setAutostart(await invoke("autostart_get"));
+      } catch (e2) {
+        console.error("autostart_get:", e2);
+      }
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
 
   const saveMode = async (mode: string) => {
     if (!config) return;
@@ -144,6 +176,33 @@ export default function SettingsTab() {
             </span>
           </span>
         </label>
+      </div>
+
+      <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+        <h2 className="text-xl font-bold text-gray-800 mb-4">Автозапуск</h2>
+        <label className="flex items-start gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={!!autostart?.enabled}
+            onChange={(e) => toggleAutostart(e.target.checked)}
+            disabled={!autostart || autostartBusy}
+            className="mt-0.5 h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500"
+          />
+          <span>
+            <span className="block text-sm font-medium text-gray-700">
+              Запускать {autostart?.app_name || "ProxyHydra"} при входе в систему
+            </span>
+            <span className="block text-xs text-gray-500">
+              Создаёт задачу планировщика Windows «{autostart?.task_name || "ProxyHydra Autostart"}»
+              с полными правами (без запроса UAC при входе в систему). Путь к программе
+              фиксируется на момент включения; установка в Program Files переживает обновления.
+              При удалении приложения задача удаляется автоматически.
+            </span>
+          </span>
+        </label>
+        {autostartError && (
+          <p className="mt-3 text-sm text-red-600">Не удалось изменить автозапуск: {autostartError}</p>
+        )}
       </div>
     </div>
   );

@@ -659,14 +659,20 @@ fn assemble_warp_config(
 /// (образец — validate_reserve_config): порты SSOT, masque-outbound на месте,
 /// учётка подставлена (нет плейсхолдеров), транспортные маркеры спеца живы.
 pub fn validate_warp_config() -> Result<PathBuf, String> {
+    validate_warp_config_with_port(crate::proxy_core::PROXY_PORT)
+}
+
+/// Та же проверка с явным ожидаемым mixed-port (для ядра с динамическими
+/// портами: Android/plugin-proxy-channels не обязан сидеть на 7897).
+pub fn validate_warp_config_with_port(expected_port: u16) -> Result<PathBuf, String> {
     let path = warp_profile_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|_| format!("Нет warp-профиля {} — включи канал после регистрации", path.display()))?;
-    if !text.contains(&format!("mixed-port: {}", crate::proxy_core::PROXY_PORT)) {
+    if !text.contains(&format!("mixed-port: {}", expected_port)) {
         return Err(format!(
             "{}: ожидался mixed-port: {} — файл не тот?",
             path.display(),
-            crate::proxy_core::PROXY_PORT
+            expected_port
         ));
     }
     if !text.contains("type: masque") {

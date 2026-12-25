@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Hydra",
+  "identifier": "org.hydrachannels.app",
+  "build": {
+    "beforeDevCommand": "",
+    "beforeBuildCommand": "npm run android:frontend",
+    "frontendDist": "../mobile"
+  },
+  "bundle": {
+    "resources": null,
+    "icon": ["../mobile/icons/icon.png"],
+    "android": {
+      "versionCode": 26012010
+    }
+  }
+}

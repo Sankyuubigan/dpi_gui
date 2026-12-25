@@ -85,6 +85,20 @@ mod tests {
         let state = json!({"pac_channel": "paid"});
         assert_eq!(selected_port(&state, "paid", true, |_| None), None);
         assert_eq!(script(None), all_direct_reference());
+        // combo v1 не поддерживает PAC: ни явный выбор, ни active не дают PROXY.
+        let combo_state = json!({
+            "pac_instance": "combo",
+            "instances": { "combo": { "kind": "combo" } },
+        });
+        assert_eq!(
+            selected_port(&combo_state, "paid", true, |_| Some(7904)),
+            None,
+            "combo не должен попадать в PAC даже живым"
+        );
+        assert_eq!(
+            selected_port(&combo_state, "combo", true, |_| Some(7904)),
+            None
+        );
     }
 
     #[test]

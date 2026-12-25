@@ -8,6 +8,7 @@ import TypePanel, { InterceptBlock } from "./Panels";
 import { TestStatusIcons } from "./TestIcons";
 import { localSocksAddress } from "./channelNote";
 import StabilityCapsule from "./StabilityCapsule";
+import ComboMembersEditor, { type ComboMemberOption } from "./ComboMembersEditor";
 
 export type Card = {
   id: string;
@@ -18,6 +19,8 @@ export type Card = {
   supports_pac: boolean;
   supports_intercept: boolean;
   needs: string;
+  egress_scope?: string;
+  combo?: any;
   port: number;
   api_port: number;
   enabled: boolean;
@@ -30,7 +33,7 @@ export type Card = {
   configured?: boolean;
   ready?: boolean;
   ready_error?: string;
-  config?: { paid_profile?: string; wg_creds?: string };
+  config?: { paid_profile?: string; wg_creds?: string; members?: string[] };
   slot?: number;
   reserve?: any;
   // Стабильность (Этап 4): доля успешных проб через сам канал за 24ч.
@@ -139,6 +142,41 @@ export default function ChannelCard({ p }: { p: any }) {
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voice, setVoice] = useState<any>(null);
   const [nodeStabilityOpen, setNodeStabilityOpen] = useState(false);
+  // Комбо (25.12.26): черновик приоритета участников выбранного комбо.
+  // Начальный порядок — живой c.combo.members (совпадает с config.members),
+  // fallback — config. ChannelCard монтируется с key={selectedCard.id}, поэтому
+  // useState-инициализация валидна до смены самой карточки.
+  const comboInitial: string[] = c.kind === "combo"
+    ? Array.isArray(c.combo?.members) && c.combo.members.length
+      ? [...c.combo.members]
+      : [...(c.config?.members ?? [])]
+    : [];
+  const [comboDraft, setComboDraft] = useState<string[]>(comboInitial);
+  const [comboBusy, setComboBusy] = useState(false);
+  const [comboSaveErr, setComboSaveErr] = useState("");
+  const comboOriginal: string[] = c.kind === "combo"
+    ? Array.isArray(c.combo?.members) && c.combo.members.length
+      ? c.combo.members
+      : (c.config?.members ?? [])
+    : [];
+  const comboDirty = comboDraft.join("\u0000") !== comboOriginal.join("\u0000");
+  const comboAvailable: ComboMemberOption[] = ((p.cards as Card[]) ?? [])
+    .filter((x) => x.kind !== "combo" && x.egress_scope === "tunnel")
+    .map((x) => ({ id: x.id, title: x.title, kind: x.kind, port: x.port, running: x.running }));
+
+  async function saveComboMembers() {
+    if (comboBusy || channelBusy) return;
+    setComboBusy(true);
+    setComboSaveErr("");
+    try {
+      const err = await p.onComboMembers(c.id, comboDraft);
+      if (err) setComboSaveErr(String(err));
+    } catch (e: any) {
+      setComboSaveErr(String(e));
+    } finally {
+      setComboBusy(false);
+    }
+  }
   async function runVoiceProbe() {
     setVoiceBusy(true);
     setVoice(null);
@@ -458,6 +496,37 @@ export default function ChannelCard({ p }: { p: any }) {
                 : isLive ? "Последняя ошибка конфигурации: " : "Ошибка DPI: "}{c.dpi.last_error}
             </p>
           )}
+        </div>
+      )}
+
+      {c.kind === "combo" && (
+        <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <label className="text-xs text-gray-600 font-semibold">
+              Участники комбо (порядок = приоритет failover, тащи за ⠿):
+            </label>
+            <button
+              onClick={() => void saveComboMembers()}
+              disabled={comboBusy || channelBusy || !comboDirty || comboDraft.length === 0}
+              title="Сохранить порядок участников; живой listener обновляется без рестарта"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-xs font-semibold"
+            >
+              {comboBusy && <Loader2 size={12} className="animate-spin" />}
+              Сохранить состав
+            </button>
+          </div>
+          <div className="mt-2">
+            <ComboMembersEditor
+              members={comboDraft}
+              available={comboAvailable}
+              onChange={setComboDraft}
+              disabled={comboBusy || channelBusy}
+            />
+          </div>
+          {comboSaveErr && <p className="mt-1 text-xs text-red-600 break-words">{comboSaveErr}</p>}
+          <p className="mt-1 text-xs text-gray-500">
+            Сохранение применяет приоритет к живому listener'у сразу — без рестарта и разрыва активных сессий.
+          </p>
         </div>
       )}
 

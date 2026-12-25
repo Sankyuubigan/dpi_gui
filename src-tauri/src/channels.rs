@@ -1,7 +1,7 @@
 //! Реестр каналов v2 — ЯЧЕЙКИ (мульти-инстанс, 21.12.26).
 //!
-//! Типов каналов по-прежнему семь (`CHANNELS`), но множественные типы
-//! (`paid`, `wg`, `pawg`) могут иметь несколько именованных ячеек-профилей:
+//! Типов каналов восемь (`CHANNELS`), а множественные типы
+//! (`paid`, `wg`, `pawg`, `combo`) могут иметь несколько именованных ячеек-профилей:
 //! у каждой свой id, имя, порт/API, relay-слот, флаги enabled/intercept и
 //! привязка к своему конфигу (платный профиль / WG-креды). Одиночные типы
 //! (`dpi`, `warp`, `awg`, `psiphon`) живут одной ячейкой с id == kind.
@@ -24,14 +24,16 @@ pub const WARP: &str = "warp";
 pub const AWG: &str = "awg";
 pub const PAWG: &str = "pawg";
 pub const PSIPHON: &str = "psiphon";
+pub const COMBO: &str = "combo";
 
 /// Множественные типы: ячеек может быть сколько угодно (в пределах слотов).
-pub const MULTI: [&str; 3] = [PAID, WG, PAWG];
+pub const MULTI: [&str; 4] = [PAID, WG, PAWG, COMBO];
 
 /// Слоты relay-портов перехвата: слот 0..MAX_SLOTS-1 → RELAY_PORT + slot.
 /// Мигрированные каналы сохраняют канонические слоты 0..6 (прежние индексы
-/// CHANNELS), новые ячейки получают первый свободный слот из 7..31.
+/// CHANNELS), новые ячейки (включая combo) получают первый свободный слот из 7..31.
 pub const MAX_SLOTS: u16 = 32;
+pub const LEGACY_CANONICAL_SLOTS: u16 = 7;
 
 /// Область выхода канала: полноценный туннель для любого домена или
 /// hostlist-обход, который нельзя считать универсальным транспортом.
@@ -71,7 +73,7 @@ pub struct Descriptor {
 }
 
 /// Порядок типов/канонических ячеек в UI = порядок массива.
-pub const CHANNELS: [Descriptor; 7] = [
+pub const CHANNELS: [Descriptor; 8] = [
     Descriptor { id: PAID, title: "Платный", kind: "paid", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "profile", egress_scope: EgressScope::UniversalTunnel },
     Descriptor { id: DPI, title: "DPI-обход", kind: "dpi", has_socks_port: true, has_mihomo_api: false, supports_pac: false, supports_intercept: true, needs: "dpi_profile", egress_scope: EgressScope::HostlistDesync },
     Descriptor { id: WG, title: "WG через WARP MASQUE", kind: "wg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "wg_creds", egress_scope: EgressScope::UniversalTunnel },
@@ -79,6 +81,7 @@ pub const CHANNELS: [Descriptor; 7] = [
     Descriptor { id: AWG, title: "WARP AWG", kind: "awg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "awg_account", egress_scope: EgressScope::UniversalTunnel },
     Descriptor { id: PAWG, title: "AWG Proton WARP", kind: "pawg", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "pawg", egress_scope: EgressScope::UniversalTunnel },
     Descriptor { id: PSIPHON, title: "Psiphon", kind: "psiphon", has_socks_port: true, has_mihomo_api: true, supports_pac: true, supports_intercept: true, needs: "psiphon", egress_scope: EgressScope::UniversalTunnel },
+    Descriptor { id: COMBO, title: "Комбо", kind: "combo", has_socks_port: true, has_mihomo_api: false, supports_pac: false, supports_intercept: true, needs: "combo_members", egress_scope: EgressScope::UniversalTunnel },
 ];
 
 /// Тип по id (только id типа, не ячейки).
@@ -132,14 +135,23 @@ fn backup_path() -> PathBuf {
 pub const DPI_DEFAULT_SOCKS_PORT: u16 = 7903;
 
 /// Канонический слот прежнего CHANNELS-порядка: paid=0, dpi=1, wg=2, ... psiphon=6.
+/// Combo (индекс 7 в CHANNELS) не имеет канонического слота — он получает
+/// первый свободный слот из 7..MAX_SLOTS-1, не конфликтуя с paid-2 и т.п.
 pub fn canonical_slot(kind: &str) -> Option<u16> {
-    CHANNELS.iter().position(|d| d.id == kind).map(|i| i as u16)
+    CHANNELS
+        .iter()
+        .take(LEGACY_CANONICAL_SLOTS as usize)
+        .position(|d| d.id == kind)
+        .map(|i| i as u16)
 }
 
 /// Порты mihomo-каналов по типу (для миграции/дефолтов).
 pub fn default_port(id: &str) -> u16 {
     if id == DPI {
         return DPI_DEFAULT_SOCKS_PORT;
+    }
+    if id == COMBO {
+        return 7904;
     }
     const ORDER: [&str; 6] = [PAID, WARP, AWG, PAWG, WG, PSIPHON];
     ORDER
@@ -174,6 +186,9 @@ fn validate_port_kind(desc: &Descriptor, port: u16) -> Result<(), String> {
     }
     if port == crate::pac_server::PAC_PORT {
         return Err(format!("порт {} занят PAC-сервером", port));
+    }
+    if SERVICE_PORTS.contains(&port) {
+        return Err(format!("порт {} зарезервирован служебным стендом/бутстрапом", port));
     }
     let relay_first = crate::app_capture::relay_port_for_slot(0);
     let relay_last = crate::app_capture::relay_port_for_slot(MAX_SLOTS - 1);
@@ -529,6 +544,95 @@ pub fn instances_using_creds(creds_id: &str) -> Vec<String> {
 
 // ===================== Готовность и привязки =====================
 
+// ===================== Комбо: состав участников =====================
+
+fn combo_member_kind_in(st: &Value, id: &str) -> Option<crate::combo_policy::MemberKind> {
+    use crate::combo_policy::MemberKind;
+    let kind = instance_kind_in(st, id)?;
+    match kind.as_str() {
+        COMBO => Some(MemberKind::Combo),
+        DPI => Some(MemberKind::Dpi),
+        _ => match descriptor(&kind)?.egress_scope {
+            EgressScope::UniversalTunnel => Some(MemberKind::Universal),
+            EgressScope::HostlistDesync => Some(MemberKind::Dpi),
+        },
+    }
+}
+
+/// Достать строковый список `config.members` (без валидации состава).
+pub fn combo_members_from_config(config: &Value) -> Result<Vec<String>, String> {
+    let arr = config
+        .get("members")
+        .ok_or_else(|| "комбо: в config нет списка members".to_string())?
+        .as_array()
+        .ok_or_else(|| "комбо: config.members должен быть массивом id каналов".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "комбо: каждый элемент members должен быть строкой id".to_string())?;
+        out.push(s.trim().to_string());
+    }
+    Ok(out)
+}
+
+/// Строгая проверка состава комбо по состоянию реестра (чистая, для тестов).
+/// Участники — только существующие ячейки с UniversalTunnel; DPI и вложенный
+/// combo запрещены, дубли/пустые/самоссылка отклоняются.
+pub fn validate_combo_config_in(
+    st: &Value,
+    owner_id: Option<&str>,
+    config: &Value,
+) -> Result<Vec<String>, String> {
+    let members = combo_members_from_config(config)?;
+    if let Some(owner) = owner_id {
+        if members.iter().any(|m| m == owner) {
+            return Err("комбо: канал не может быть участником самого себя".into());
+        }
+    }
+    crate::combo_policy::validate_combo_members(&members, |id| combo_member_kind_in(st, id))?;
+    Ok(members)
+}
+
+fn normalize_combo_config_in(
+    st: &Value,
+    owner_id: Option<&str>,
+    config: &Value,
+) -> Result<Value, String> {
+    let members = validate_combo_config_in(st, owner_id, config)?;
+    Ok(json!({ "members": members }))
+}
+
+/// Валидные для combo участники из config: существуют, UniversalTunnel,
+/// не combo, не сам канал, без дублей. Не требует, чтобы участник был готов
+/// или запущен — combo сам выбирает из живых.
+fn combo_valid_universal_members_in(st: &Value, owner_id: &str, config: &Value) -> Vec<String> {
+    use crate::combo_policy::MemberKind;
+    let Some(arr) = config.get("members").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for m in arr.iter().filter_map(|v| v.as_str().map(str::trim)) {
+        if m.is_empty() || m == owner_id || out.iter().any(|x| x == m) {
+            continue;
+        }
+        if combo_member_kind_in(st, m) == Some(MemberKind::Universal) {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
+fn combo_readiness_in(st: &Value, owner_id: &str, config: &Value) -> Result<(), String> {
+    if combo_valid_universal_members_in(st, owner_id, config).is_empty() {
+        return Err(
+            "комбо: в составе нет ни одного универсального участника — добавь существующий платный/WG/WARP/AWG/Psiphon-канал"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Существует ли привязанный конфиг (без проверки глобальных пререквизитов).
 pub fn binding_exists(id: &str, kind: &str, config: &Value) -> bool {
     match kind {
@@ -536,6 +640,10 @@ pub fn binding_exists(id: &str, kind: &str, config: &Value) -> bool {
         WG | PAWG => {
             let c = config.get("wg_creds").and_then(|v| v.as_str()).unwrap_or("").trim();
             !c.is_empty() && crate::reserve::has_wg_creds_id(c)
+        }
+        COMBO => {
+            let st = load_state();
+            !combo_valid_universal_members_in(&st, id, config).is_empty()
         }
         _ => true,
     }
@@ -590,6 +698,10 @@ pub fn readiness(id: &str, kind: &str, config: &Value) -> Result<(), String> {
             Ok(())
         }
         DPI => crate::dpi_channel::selected_profile().map(|_| ()),
+        COMBO => {
+            let st = load_state();
+            combo_readiness_in(&st, id, config)
+        }
         _ => Err(format!("неизвестный канал «{}»", kind)),
     }
 }
@@ -609,6 +721,10 @@ pub fn normalize_config(kind: &str, config: &Value) -> Result<Value, String> {
                 return Err(format!("WG-креды «{}» не найдены в реестре", creds));
             }
             Ok(json!({ "wg_creds": creds }))
+        }
+        COMBO => {
+            let st = load_state();
+            normalize_combo_config_in(&st, None, config)
         }
         _ => Err(format!(
             "тип «{}» не принимает профиль-привязку — он одиночный",
@@ -672,7 +788,7 @@ fn allocate_slot(st: &Value, kind: &str, id: &str) -> Result<u16, String> {
     }
     // Слоты 0..6 закреплены за каноническими ячейками типов (миграция v1);
     // новые именованные ячейки занимают свободные слоты 7..MAX_SLOTS-1.
-    for s in CHANNELS.len() as u16..MAX_SLOTS {
+    for s in LEGACY_CANONICAL_SLOTS..MAX_SLOTS {
         if !used.contains(&s) {
             return Ok(s);
         }
@@ -801,11 +917,52 @@ where
 pub fn replace_instance_config(id: &str, config: Value) -> Result<(), String> {
     let _tx = channel_config_tx()?;
     let mut st = load_state();
+    let kind = instance_kind_in(&st, id).ok_or_else(|| format!("канал «{}» не найден", id))?;
+    let config = if kind == COMBO {
+        normalize_combo_config_in(&st, Some(id), &config)?
+    } else {
+        config
+    };
     let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
         return Err(format!("канал «{}» не найден", id));
     };
     inst["config"] = config;
     save_state(&st)
+}
+
+/// Обновить состав живого комбо: валидирует, пишет config.members в
+/// channels.json и (в Шаге 5) пушит состав в живой ComboServer без перезапуска
+/// listener и разрыва существующих сессий.
+pub fn set_combo_members(id: &str, members: &[String]) -> Result<Value, String> {
+    let _tx = channel_config_tx()?;
+    let mut st = load_state();
+    let Some(kind) = instance_kind_in(&st, id) else {
+        return Err(format!("канал «{}» не найден", id));
+    };
+    if kind != COMBO {
+        return Err(format!(
+            "канал «{}» не комбо — состав участников применим только к combo",
+            title_of(&kind)
+        ));
+    }
+    let config = normalize_combo_config_in(&st, Some(id), &json!({ "members": members }))?;
+    let next_members: Vec<String> = config["members"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
+        return Err(format!("канал «{}» не найден", id));
+    };
+    inst["config"] = config;
+    save_state(&st)?;
+    // Hot-update живого listener'а: без рестарта и разрыва существующих сессий;
+    // карантин снятых участников сбрасывается в ComboPolicy::set_members.
+    crate::proxy_core::combo_update_members(id, &next_members)?;
+    Ok(state())
 }
 
 pub fn rename_instance(id: &str, name: &str) -> Result<(), String> {
@@ -886,6 +1043,29 @@ fn instance_delete_guard(st: &Value, id: &str, referenced: bool) -> Result<(), S
     }
     if pac_instance(st) == id {
         return Err("канал выбран для браузеров (PAC) — сначала смени выбор в PAC".into());
+    }
+    if let Some(map) = st.get("instances").and_then(|v| v.as_object()) {
+        for (cid, inst) in map {
+            if inst.get("kind").and_then(|v| v.as_str()) != Some(COMBO) {
+                continue;
+            }
+            let in_combo = inst
+                .get("config")
+                .and_then(|c| c.get("members"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|m| m.as_str().map(str::trim) == Some(id)))
+                .unwrap_or(false);
+            if in_combo {
+                let name = inst
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(cid.as_str());
+                return Err(format!(
+                    "канал используется в комбо «{}» — сначала убери его из состава комбо",
+                    name
+                ));
+            }
+        }
     }
     if referenced {
         return Err("канал используется в правилах перехвата программ — сначала переназначь или удали правила".into());
@@ -1035,6 +1215,9 @@ pub fn state() -> Value {
         });
         if kind == WG {
             card["reserve"] = crate::reserve::guard_status_for(&id);
+        }
+        if kind == COMBO {
+            card["combo"] = crate::proxy_core::combo_status(&id);
         }
         // Стабильность (Этап 4): снимок из in-memory кэша, без диска на poll.
         card["stability"] = crate::stability::snapshot(&id);
@@ -1348,6 +1531,146 @@ mod tests {
         assert!(!is_multi(WARP));
         assert!(!is_multi(AWG));
         assert!(!is_multi(PSIPHON));
+        assert!(is_multi(COMBO));
+    }
+
+    #[test]
+    fn combo_descriptor_and_port_defaults() {
+        let d = descriptor(COMBO).expect("combo descriptor");
+        assert_eq!(d.title, "Комбо");
+        assert_eq!(d.kind, "combo");
+        assert!(d.has_socks_port);
+        assert!(!d.has_mihomo_api);
+        assert!(!d.supports_pac, "combo v1 не поддерживает PAC");
+        assert!(d.supports_intercept);
+        assert_eq!(d.needs, "combo_members");
+        assert_eq!(d.egress_scope, EgressScope::UniversalTunnel);
+        assert_eq!(default_port(COMBO), 7904);
+        assert_eq!(canonical_slot(COMBO), None, "у combo нет канонического слота");
+        assert_eq!(CHANNELS.len(), 8);
+        assert!(MULTI.contains(&COMBO));
+    }
+
+    #[test]
+    fn combo_slot_avoids_legacy_canonical_and_paid2() {
+        let mut st = migrate_v1_with(&json!({"channels": {}}), false, false, "");
+        assert_eq!(allocate_slot(&st, COMBO, "combo").unwrap(), 7);
+        st["instances"]["paid-2"] =
+            base_instance(PAID, "Платный 2", 7, 7925, json!({"paid_profile": "x.yaml"}));
+        assert_eq!(slot_of("paid-2", &st), 7);
+        assert_eq!(
+            allocate_slot(&st, COMBO, "combo").unwrap(),
+            8,
+            "combo обязан обойти слот 7, занятый paid-2"
+        );
+    }
+
+    #[test]
+    fn service_ports_are_rejected_for_combo() {
+        for p in SERVICE_PORTS {
+            let err = validate_port(COMBO, p).unwrap_err();
+            assert!(err.contains("служеб"), "порт {}: {}", p, err);
+        }
+        assert!(validate_port(COMBO, 7904).is_ok());
+    }
+
+    #[test]
+    fn combo_config_validation_is_strict() {
+        let mut st = migrate_v1_with(
+            &json!({"channels": {}, "paid_profile": "p.yaml", "pac_channel": ""}),
+            true,
+            true,
+            "wg",
+        );
+        st["instances"]["combo-2"] =
+            base_instance(COMBO, "Комбо 2", 8, 7905, json!({"members": ["paid"]}));
+        let ok = validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["paid", "wg", "warp"]}),
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["paid", "wg", "warp"]);
+
+        assert!(validate_combo_config_in(&st, Some("combo"), &json!({})).is_err());
+        assert!(validate_combo_config_in(&st, Some("combo"), &json!({"members": "paid"})).is_err());
+        assert!(validate_combo_config_in(&st, Some("combo"), &json!({"members": []})).is_err());
+        assert!(validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["paid", "paid"]})
+        )
+        .unwrap_err()
+        .contains("дважды"));
+        assert!(validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["nope"]})
+        )
+        .unwrap_err()
+        .contains("неизвестный"));
+        assert!(validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["dpi"]})
+        )
+        .unwrap_err()
+        .contains("DPI"));
+        assert!(validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["combo-2"]})
+        )
+        .unwrap_err()
+        .contains("вложенный"));
+        assert!(validate_combo_config_in(
+            &st,
+            Some("combo"),
+            &json!({"members": ["combo"]})
+        )
+        .unwrap_err()
+        .contains("самого себя"));
+    }
+
+    #[test]
+    fn combo_readiness_needs_at_least_one_valid_member() {
+        let st = migrate_v1_with(
+            &json!({"channels": {}, "paid_profile": "p.yaml", "pac_channel": ""}),
+            true,
+            true,
+            "wg",
+        );
+        // paid достаточно, даже если его подписка локально не готова;
+        // неизвестный и DPI-участники просто не считаются валидными.
+        assert!(combo_readiness_in(
+            &st,
+            "combo",
+            &json!({"members": ["paid", "nope", "dpi"]})
+        )
+        .is_ok());
+        assert!(combo_readiness_in(&st, "combo", &json!({"members": []})).is_err());
+        assert!(combo_readiness_in(&st, "combo", &json!({"members": ["dpi", "nope"]})).is_err());
+        assert!(
+            combo_readiness_in(&st, "combo", &json!({"members": ["combo"]})).is_err(),
+            "самоссылка не валидный участник"
+        );
+    }
+
+    #[test]
+    fn delete_guard_blocks_member_of_combo() {
+        let st = json!({
+            "instances": {
+                "combo": {"kind": "combo", "name": "Моё комбо", "enabled": false,
+                          "config": {"members": ["paid", "wg"]}},
+                "paid": {"kind": "paid", "name": "Платный", "enabled": false, "config": {}},
+                "dpi": {"kind": "dpi", "name": "DPI", "enabled": false, "config": {}}
+            },
+            "pac_instance": ""
+        });
+        let err = instance_delete_guard(&st, "paid", false).unwrap_err();
+        assert!(err.contains("используется в комбо"), "{}", err);
+        assert!(err.contains("Моё комбо"), "{}", err);
+        assert!(instance_delete_guard(&st, "dpi", false).is_ok());
     }
 
     #[test]

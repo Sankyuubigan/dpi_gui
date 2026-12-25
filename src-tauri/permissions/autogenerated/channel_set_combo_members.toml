@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-channel-set-combo-members"
+description = "Enables the channel_set_combo_members command without any pre-configured scope."
+commands.allow = ["channel_set_combo_members"]
+
+[[permission]]
+identifier = "deny-channel-set-combo-members"
+description = "Denies the channel_set_combo_members command without any pre-configured scope."
+commands.deny = ["channel_set_combo_members"]

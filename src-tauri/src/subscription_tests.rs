@@ -371,9 +371,17 @@ fn only_one_country_still_has_auto_and_top() {
 
 #[test]
 fn generated_profile_passes_mihomo_check() {
-    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("bin")
-        .join("mihomo.exe");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bundled = manifest.join("bin").join("mihomo.exe");
+    let exe = if bundled.exists() {
+        bundled
+    } else {
+        manifest
+            .parent()
+            .expect("project root")
+            .join("bin")
+            .join("mihomo.exe")
+    };
     if !exe.exists() {
         eprintln!(
             "SKIP: {} отсутствует — проверка mihomo -t пропущена",
@@ -385,6 +393,7 @@ fn generated_profile_passes_mihomo_check() {
 vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=reality&sni=www.microsoft.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&fp=chrome&flow=xtls-rprx-vision#NL%201
 vless://22222222-2222-2222-2222-222222222222@b.example.com:443?security=tls&type=ws&path=%2Fws&host=b.example.com&sni=b.example.com#DE%201
 trojan://pass@c.example.com:443?sni=c.example.com#FI%201
+vless://44444444-4444-4444-4444-444444444444@g.example.com:443?security=tls&type=xhttp&path=%2Fcf&host=cdn.example.net&mode=auto&extra=%7B%22noGRPCHeader%22%3Atrue%2C%22xPaddingBytes%22%3A%22100-1000%22%2C%22scMaxEachPostBytes%22%3A%221000000%22%2C%22xmux%22%3A%7B%22maxConcurrency%22%3A%228-16%22%2C%22maxConnections%22%3A%220%22%2C%22cMaxReuseTimes%22%3A%220%22%2C%22hMaxRequestTimes%22%3A%22800-900%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%2C%22hKeepAlivePeriod%22%3A0%7D%2C%22downloadSettings%22%3A%7B%22address%22%3A%22cdn.example.net%22%2C%22port%22%3A443%2C%22security%22%3A%22tls%22%2C%22tlsSettings%22%3A%7B%22serverName%22%3A%22cdn.example.net%22%7D%2C%22xhttpSettings%22%3A%7B%22path%22%3A%22%2Fdl%22%2C%22host%22%3A%22cdn.example.net%22%7D%7D%7D#KZ%201
 ss://YWVzLTI1Ni1nY206c2VjcmV0@d.example.com:8388#US%201
 hysteria2://pass@e.example.com:443?sni=e.example.com&obfs=salamander&obfs-password=op#SG%201
 tuic://33333333-3333-3333-3333-333333333333:pass@f.example.com:443?sni=f.example.com&alpn=h3#JP%201

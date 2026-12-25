@@ -13,7 +13,10 @@ pub const MAX_UDP_PAYLOAD: usize = 65_507;
 pub const REP_OK: u8 = 0;
 pub const REP_GENERAL_FAILURE: u8 = 1;
 pub const REP_NOT_ALLOWED: u8 = 2;
+pub const REP_NETWORK_UNREACHABLE: u8 = 3;
 pub const REP_HOST_UNREACHABLE: u8 = 4;
+pub const REP_CONNECTION_REFUSED: u8 = 5;
+pub const REP_TTL_EXPIRED: u8 = 6;
 pub const REP_COMMAND_NOT_SUPPORTED: u8 = 7;
 pub const REP_ADDRESS_NOT_SUPPORTED: u8 = 8;
 
@@ -26,6 +29,21 @@ pub enum Target {
 impl Target {
     pub fn ipv4_loopback(port: u16) -> Self {
         Self::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            Target::Address(addr) => addr.port(),
+            Target::Domain(_, port) => *port,
+        }
+    }
+
+    /// Ключ цели для скользящих окон политики (без локального DNS).
+    pub fn host_key(&self) -> String {
+        match self {
+            Target::Address(addr) => addr.ip().to_string(),
+            Target::Domain(host, _) => host.to_ascii_lowercase(),
+        }
     }
 }
 
@@ -136,21 +154,50 @@ pub fn parse_udp_request(packet: &[u8]) -> Result<(Target, &[u8]), ParseError> {
 }
 
 pub fn encode_udp_reply(sender: SocketAddr, payload: &[u8]) -> Result<Vec<u8>, ParseError> {
-    if payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD { return Err(ParseError::Malformed); }
+    encode_udp_reply_target(&Target::Address(sender), payload)
+}
+
+/// SOCKS5 UDP request/response с произвольным Target (IPv4, IPv6, Domain).
+/// Домен не резолвится: ATYP=0x03 уходит байтами как есть.
+pub fn encode_udp_reply_target(sender: &Target, payload: &[u8]) -> Result<Vec<u8>, ParseError> {
+    if payload.is_empty() {
+        return Err(ParseError::Malformed);
+    }
     let mut output = vec![0, 0, 0];
-    match sender {
-        SocketAddr::V4(ip) => {
+    append_target(&mut output, sender)?;
+    output.extend_from_slice(payload);
+    if output.len() > MAX_UDP_PAYLOAD {
+        return Err(ParseError::Malformed);
+    }
+    Ok(output)
+}
+
+/// Дописать ATYP + адрес + порт (без RSV/FRAG) в буфер запроса CONNECT или
+/// UDP-заголовка. Domain длиной 1..=253 байт, без локального DNS.
+pub fn append_target(output: &mut Vec<u8>, target: &Target) -> Result<(), ParseError> {
+    match target {
+        Target::Address(SocketAddr::V4(addr)) => {
             output.push(1);
-            output.extend_from_slice(&ip.ip().octets());
+            output.extend_from_slice(&addr.ip().octets());
+            output.extend_from_slice(&addr.port().to_be_bytes());
         }
-        SocketAddr::V6(ip) => {
+        Target::Address(SocketAddr::V6(addr)) => {
             output.push(4);
-            output.extend_from_slice(&ip.ip().octets());
+            output.extend_from_slice(&addr.ip().octets());
+            output.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        Target::Domain(host, port) => {
+            let bytes = host.as_bytes();
+            if bytes.is_empty() || bytes.len() > 253 {
+                return Err(ParseError::Malformed);
+            }
+            output.push(3);
+            output.push(bytes.len() as u8);
+            output.extend_from_slice(bytes);
+            output.extend_from_slice(&port.to_be_bytes());
         }
     }
-    output.extend_from_slice(&sender.port().to_be_bytes());
-    output.extend_from_slice(payload);
-    Ok(output)
+    Ok(())
 }
 
 /// start указывает на ATYP: сам адрес начинается только со следующего байта.
@@ -238,5 +285,37 @@ mod tests {
         packet.push(b'x');
         let (target, _) = parse_udp_request(&packet).expect("valid ATYP=4");
         assert!(matches!(target, Target::Address(SocketAddr::V6(_))));
+    }
+
+    #[test]
+    fn udp_reply_target_roundtrips_domain_ipv4_and_ipv6_without_dns() {
+        for (target, payload) in [
+            (Target::Domain("example.org".into(), 443), b"a".as_slice()),
+            (
+                Target::Address("198.51.100.8:42000".parse().expect("ipv4")),
+                b"voice".as_slice(),
+            ),
+            (
+                Target::Address("[2001:db8::1]:53".parse().expect("ipv6")),
+                b"dns".as_slice(),
+            ),
+        ] {
+            let encoded = encode_udp_reply_target(&target, payload).expect("encode target");
+            let (parsed, got_payload) = parse_udp_request(&encoded).expect("parse target");
+            assert_eq!(parsed, target);
+            assert_eq!(got_payload, payload);
+        }
+    }
+
+    #[test]
+    fn udp_reply_target_rejects_overhead_overflow_and_empty_payload() {
+        let domain = Target::Domain("a".repeat(253), 443);
+        // header 3 + atyp/len 2 + 253 + port 2 = 260 байт; payload влезает в 65_507
+        let max_payload = MAX_UDP_PAYLOAD - 260;
+        assert!(encode_udp_reply_target(&domain, &vec![1u8; max_payload]).is_ok());
+        assert!(encode_udp_reply_target(&domain, &vec![1u8; max_payload + 1]).is_err());
+        assert!(encode_udp_reply_target(&domain, &[]).is_err());
+        let too_long = Target::Domain("a".repeat(254), 443);
+        assert_eq!(encode_udp_reply_target(&too_long, b"x"), Err(ParseError::Malformed));
     }
 }

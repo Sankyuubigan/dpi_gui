@@ -25,6 +25,8 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro StopDpiGui
+  DetailPrint "Удаляем задачу автозапуска ProxyHydra (если есть)..."
+  nsExec::Exec 'schtasks /Delete /TN "ProxyHydra Autostart" /F'
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

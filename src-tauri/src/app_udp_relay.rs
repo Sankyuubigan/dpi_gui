@@ -205,7 +205,14 @@ impl Outbound {
             // bind_udp() сам отключает SIO_UDP_CONNRESET и держит source-port lease.
             Ok(Self::Direct(crate::dpi_direct::bind_udp()?))
         } else {
-            let port = crate::proxy_core::port_for_channel_id(channel);
+            let port = if crate::channels::instance_kind(channel).as_deref()
+                == Some(crate::channels::COMBO)
+            {
+                crate::proxy_core::instance_port(channel)
+                    .ok_or_else(|| format!("combo-канал «{}» не поднят", channel))?
+            } else {
+                crate::proxy_core::port_for_channel_id(channel)
+            };
             Ok(Self::Socks(UdpAssociate::open_with_port(
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), port,
             )?))

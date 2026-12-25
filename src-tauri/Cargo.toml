@@ -1,16 +1,46 @@
 [package]
 name = "dpi_gui"
-version = "26.12.10"
+version = "26.12.12"
 description = "ProxyHydra — DPI bypass & proxy channels GUI"
 authors = ["Sankyuubigan"]
 edition = "2021"
 
+# Разделение lib/main (Фаза 3 Android-порта ProxyHydra):
+# desktop-бинарь `dpi_gui` живёт в main.rs (Windows-only, без изменений логики);
+# мобильная точка входа `mobile_entry_point` обязана находиться в lib-крейте.
+# staticlib = iOS-линковка, cdylib = Android (.so), rlib = обычная линковка.
+[lib]
+name = "hydra_lib"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2.0.0", features = [] }
 
+[features]
+# Tauri v2 CLI: `tauri build` сам добавляет `tauri/custom-protocol`, а
+# `tauri dev` запускает cargo с `--no-default-features` (devUrl остаётся).
+# Делаем фичу дефолтной, чтобы ручной `cargo build --release` тоже встраивал
+# dist и никогда не открывал localhost:1420 (ERR_CONNECTION_REFUSED, 25.12.26).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
-# "unstable" — Window::add_child (embedded webview вкладки «Браузер», 08.11.26)
+# Кросс-платформенный минимум: мобильный entrypoint + общий плагин каналов.
+# "unstable" — Window::add_child (embedded webview вкладки «Браузер», 08.11.26).
 tauri = { version = "2.0.0", features = ["unstable"] }
+# Каналы Hydra (общий владелец с King Orch): тонкий фасад к proxy-channels-daemon
+# на desktop и честный статус supported:false на мобильном + Android-модуль
+# (build.rs плагина подключает `.android_path("android")`).
+plugin-proxy-channels = { path = "../../cross-app-plugins/plugin-proxy-channels" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+
+# Desktop-зависимости (Windows): на Android/iOS не компилируются, чтобы
+# `cargo check --lib --target aarch64-linux-android` не тянул Windows-only стек
+# (winreg/windows-sys/headless_chrome/native-tls/WinDivert-движки и т.п.).
+[target.'cfg(windows)'.dependencies]
 tauri-plugin-shell = "2.0.0"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 tauri-plugin-process = "2"
@@ -19,11 +49,8 @@ tauri-plugin-dialog = "2"
 # Единый конвейер логов (08.11.26): log::Log → exe-файл + событие logs:message
 # для общей лог-области на всех вкладках; SSOT подключения — docs/README.md плагина.
 plugin-log-collector = { path = "../../cross-app-plugins/plugin-log-collector" }
-log = "0.4"
 # Модуль «О приложении / Обновления»: история релизов GitHub + откат (общий репозиторий cross-app-plugins).
 plugin-about-updates = { path = "../../cross-app-plugins/plugin-about-updates" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 # Структурный патчер платного профиля (Этап A 19.11.26): якоря/алиасы и любые
 # вложенности переживает парсер — построчный патч на них хрупок (инцидент 19.11).
 serde_yaml = "0.9"

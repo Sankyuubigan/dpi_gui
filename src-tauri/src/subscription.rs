@@ -56,6 +56,10 @@ pub struct Node {
     pub ws_path: String,
     pub ws_host: String,
     pub grpc_service: String,
+    pub xhttp_path: String,
+    pub xhttp_host: String,
+    pub xhttp_mode: String,
+    pub xhttp_extra: Option<serde_json::Value>,
     pub reality_pbk: String,
     pub reality_sid: String,
     pub fingerprint: String,
@@ -112,10 +116,10 @@ pub fn parse_uri_list(text: &str) -> (Vec<Node>, Vec<String>) {
         }
         match parse_uri(line) {
             Ok(mut node) => {
-                // Неизвестный транспорт (xhttp/httpupgrade/…) render_profile
+                // Неизвестный транспорт (httpupgrade/kcp/…) render_profile
                 // молча отрисует как TCP — честно предупреждаем (22-ответ, B1).
                 if !node.network.is_empty()
-                    && !matches!(node.network.as_str(), "tcp" | "ws" | "grpc")
+                    && !matches!(node.network.as_str(), "tcp" | "ws" | "grpc" | "xhttp")
                 {
                     warnings.push(format!(
                         "строка {}: сеть «{}» не поддерживается — узел пойдёт как TCP",
@@ -300,6 +304,150 @@ fn seq(items: &[&str]) -> Value {
     Value::Sequence(items.iter().map(|x| Value::String((*x).to_string())).collect())
 }
 
+fn json_scalar_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn json_headers_to_yaml(v: &serde_json::Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let mut h = Mapping::new();
+    for (k, val) in obj {
+        if let Some(sv) = json_scalar_to_string(val) {
+            h.insert(s(k), s(&sv));
+        }
+    }
+    if h.is_empty() { None } else { Some(Value::Mapping(h)) }
+}
+
+/// Xray `extra.xmux` → mihomo `reuse-settings` (поля сверены с mihomo v1.19.34).
+fn xmux_to_yaml(v: &serde_json::Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    const FIELDS: [(&str, &str); 6] = [
+        ("maxConnections", "max-connections"),
+        ("maxConcurrency", "max-concurrency"),
+        ("cMaxReuseTimes", "c-max-reuse-times"),
+        ("hMaxRequestTimes", "h-max-request-times"),
+        ("hMaxReusableSecs", "h-max-reusable-secs"),
+        ("hKeepAlivePeriod", "h-keep-alive-period"),
+    ];
+    let mut out = Mapping::new();
+    for (src, dst) in FIELDS {
+        let Some(val) = obj.get(src) else { continue };
+        if dst == "h-keep-alive-period" {
+            let n = val.as_i64().or_else(|| {
+                val.as_str().and_then(|x| x.trim().parse::<i64>().ok())
+            });
+            if let Some(n) = n {
+                out.insert(s(dst), Value::from(n));
+            }
+        } else if let Some(sv) = json_scalar_to_string(val) {
+            if !sv.is_empty() {
+                out.insert(s(dst), s(&sv));
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(Value::Mapping(out)) }
+}
+
+/// Xray `extra.downloadSettings` → mihomo `download-settings`.
+fn download_settings_to_yaml(v: &serde_json::Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let mut out = Mapping::new();
+    if let Some(server) = obj
+        .get("address")
+        .or_else(|| obj.get("server"))
+        .and_then(json_scalar_to_string)
+    {
+        if !server.is_empty() {
+            out.insert(s("server"), s(&server));
+        }
+    }
+    if let Some(port) = obj.get("port").and_then(|x| {
+        x.as_u64()
+            .or_else(|| x.as_str().and_then(|y| y.trim().parse::<u64>().ok()))
+    }) {
+        out.insert(s("port"), Value::from(port));
+    }
+    if let Some(sec) = obj.get("security").and_then(|x| x.as_str()) {
+        out.insert(s("tls"), Value::Bool(sec.eq_ignore_ascii_case("tls")));
+    }
+    if let Some(ts) = obj.get("tlsSettings").and_then(|x| x.as_object()) {
+        if let Some(sni) = ts
+            .get("serverName")
+            .or_else(|| ts.get("sni"))
+            .and_then(json_scalar_to_string)
+        {
+            if !sni.is_empty() {
+                out.insert(s("sni"), s(&sni));
+            }
+        }
+    }
+    if let Some(xs) = obj
+        .get("xhttpSettings")
+        .or_else(|| obj.get("xhttpOptions"))
+        .and_then(|x| x.as_object())
+    {
+        if let Some(path) = xs.get("path").and_then(json_scalar_to_string) {
+            if !path.is_empty() {
+                out.insert(s("path"), s(&path));
+            }
+        }
+        if let Some(host) = xs.get("host").and_then(json_scalar_to_string) {
+            if !host.is_empty() {
+                out.insert(s("host"), s(&host));
+            }
+        }
+        if let Some(hdrs) = xs.get("headers").and_then(json_headers_to_yaml) {
+            out.insert(s("headers"), hdrs);
+        }
+        if let Some(rs) = xs.get("extra").and_then(|e| e.get("xmux")).and_then(xmux_to_yaml) {
+            out.insert(s("reuse-settings"), rs);
+        }
+    }
+    if out.is_empty() { None } else { Some(Value::Mapping(out)) }
+}
+
+/// Перенести поля Xray `extra` в `xhttp-opts` mihomo (только реально
+/// поддерживаемые mihomo v1.19.34 ключи; неизвестные не выдумываем).
+fn apply_xhttp_extra(xo: &mut Mapping, extra: &serde_json::Value) {
+    let Some(obj) = extra.as_object() else { return };
+    const STRING_FIELDS: [(&str, &str); 9] = [
+        ("xPaddingBytes", "x-padding-bytes"),
+        ("xPaddingHeader", "x-padding-header"),
+        ("xPaddingMethod", "x-padding-method"),
+        ("xPaddingPlacement", "x-padding-placement"),
+        ("xPaddingKey", "x-padding-key"),
+        ("scMaxEachPostBytes", "sc-max-each-post-bytes"),
+        ("sessionPlacement", "session-placement"),
+        ("uplinkChunkSize", "uplink-chunk-size"),
+        ("sessionLength", "session-length"),
+    ];
+    for (src, dst) in STRING_FIELDS {
+        if let Some(val) = obj.get(src).and_then(json_scalar_to_string) {
+            if !val.is_empty() {
+                xo.insert(s(dst), s(&val));
+            }
+        }
+    }
+    if let Some(b) = obj.get("noGRPCHeader").and_then(|x| x.as_bool()) {
+        xo.insert(s("no-grpc-header"), Value::Bool(b));
+    }
+    if let Some(hdrs) = obj.get("headers").and_then(json_headers_to_yaml) {
+        xo.insert(s("headers"), hdrs);
+    }
+    if let Some(rs) = obj.get("xmux").and_then(xmux_to_yaml) {
+        xo.insert(s("reuse-settings"), rs);
+    }
+    if let Some(ds) = obj.get("downloadSettings").and_then(download_settings_to_yaml) {
+        xo.insert(s("download-settings"), ds);
+    }
+}
+
 /// Сериализация узла в словарь proxy mihomo (только применимые к типу поля).
 pub fn node_to_yaml(n: &Node) -> Value {
     let mut m = Mapping::new();
@@ -405,6 +553,24 @@ pub fn node_to_yaml(n: &Node) -> Value {
         }
         m.insert(s("grpc-opts"), Value::Mapping(g));
         m.insert(s("network"), s("grpc"));
+    } else if n.network == "xhttp" {
+        let mut xo = Mapping::new();
+        if !n.xhttp_path.is_empty() {
+            xo.insert(s("path"), s(&n.xhttp_path));
+        }
+        if !n.xhttp_host.is_empty() {
+            xo.insert(s("host"), s(&n.xhttp_host));
+        }
+        if !n.xhttp_mode.is_empty() {
+            xo.insert(s("mode"), s(&n.xhttp_mode));
+        }
+        if let Some(extra) = &n.xhttp_extra {
+            apply_xhttp_extra(&mut xo, extra);
+        }
+        if !xo.is_empty() {
+            m.insert(s("xhttp-opts"), Value::Mapping(xo));
+        }
+        m.insert(s("network"), s("xhttp"));
     }
     Value::Mapping(m)
 }
@@ -612,6 +778,16 @@ fn parse_vless(rest: &str) -> Result<Node, String> {
     n.ws_host = qget("host").unwrap_or("").to_string();
     n.grpc_service = qget("serviceName").unwrap_or("").to_string();
     n.fingerprint = qget("fp").unwrap_or("").to_string();
+    if n.network == "xhttp" {
+        n.xhttp_path = n.ws_path.clone();
+        n.xhttp_host = n.ws_host.clone();
+        n.xhttp_mode = qget("mode").unwrap_or("").to_string();
+        if let Some(raw) = qget("extra").filter(|v| !v.trim().is_empty()) {
+            let extra: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| format!("vless xhttp: extra не JSON: {}", e))?;
+            n.xhttp_extra = Some(extra);
+        }
+    }
     if security == "reality" {
         n.reality_pbk = qget("pbk").unwrap_or("").to_string();
         n.reality_sid = qget("sid").unwrap_or("").to_string();
@@ -681,6 +857,17 @@ fn parse_vmess(rest: &str) -> Result<Node, String> {
     n.ws_path = get_str("path");
     n.ws_host = get_str("host");
     n.fingerprint = get_str("fp");
+    if n.network == "xhttp" {
+        n.xhttp_path = n.ws_path.clone();
+        n.xhttp_host = n.ws_host.clone();
+        n.xhttp_mode = get_str("mode");
+        let raw = get_str("extra");
+        if !raw.trim().is_empty() {
+            let extra: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("vmess xhttp: extra не JSON: {}", e))?;
+            n.xhttp_extra = Some(extra);
+        }
+    }
     let alpn = get_str("alpn");
     if !alpn.is_empty() {
         n.alpn = alpn.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
@@ -715,6 +902,16 @@ fn parse_trojan(rest: &str) -> Result<Node, String> {
     n.ws_host = qget("host").unwrap_or("").to_string();
     n.grpc_service = qget("serviceName").unwrap_or("").to_string();
     n.fingerprint = qget("fp").unwrap_or("").to_string();
+    if n.network == "xhttp" {
+        n.xhttp_path = n.ws_path.clone();
+        n.xhttp_host = n.ws_host.clone();
+        n.xhttp_mode = qget("mode").unwrap_or("").to_string();
+        if let Some(raw) = qget("extra").filter(|v| !v.trim().is_empty()) {
+            let extra: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| format!("trojan xhttp: extra не JSON: {}", e))?;
+            n.xhttp_extra = Some(extra);
+        }
+    }
     n.alpn = qget("alpn")
         .map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
         .unwrap_or_default();
@@ -924,18 +1121,104 @@ mod tests {
         assert_eq!(node.port, 443);
     }
 
-    /// B1: неизвестный транспорт (xhttp) — честное предупреждение, а не
+    /// B1: неизвестный транспорт (httpupgrade) — честное предупреждение, а не
     /// молчаливый TCP.
     #[test]
     fn unknown_network_is_reported_as_warning() {
         let uri = vmess_uri(serde_json::json!({
             "add": "example.com", "port": 443,
-            "id": "11111111-2222-3333-4444-555555555555", "net": "xhttp"
+            "id": "11111111-2222-3333-4444-555555555555", "net": "httpupgrade"
         }));
         let (nodes, warnings) = parse_uri_list(&uri);
         assert_eq!(nodes.len(), 1);
         assert!(
-            warnings.iter().any(|w| w.contains("xhttp")),
+            warnings.iter().any(|w| w.contains("httpupgrade")),
+            "warnings={:?}",
+            warnings
+        );
+    }
+
+    /// XHTTP поддержан: vless-URI с path/host/mode/extra конвертируется в
+    /// mihomo `network: xhttp` + `xhttp-opts` без предупреждений.
+    #[test]
+    fn xhttp_vless_converts_to_mihomo_opts() {
+        let extra = serde_json::json!({
+            "noGRPCHeader": true,
+            "xPaddingBytes": "100-1000",
+            "scMaxEachPostBytes": "1000000",
+            "xmux": {
+                "maxConcurrency": "8-16",
+                "hMaxRequestTimes": "800-900",
+                "hKeepAlivePeriod": 0
+            },
+            "downloadSettings": {
+                "address": "cdn.example.net",
+                "port": 443,
+                "security": "tls",
+                "tlsSettings": { "serverName": "cdn.example.net" },
+                "xhttpSettings": { "path": "/dl", "host": "cdn.example.net" }
+            }
+        });
+        let enc = extra.to_string()
+            .replace('"', "%22")
+            .replace(' ', "%20");
+        let uri = format!(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com&type=xhttp&path=%2Fcf&host=cdn.example.net&mode=auto&extra={}#XHTTP%20NL",
+            enc
+        );
+        let (nodes, warnings) = parse_uri_list(&uri);
+        assert!(warnings.is_empty(), "warnings={:?}", warnings);
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        assert_eq!(n.network, "xhttp");
+        assert_eq!(n.xhttp_path, "/cf");
+        assert_eq!(n.xhttp_host, "cdn.example.net");
+        assert_eq!(n.xhttp_mode, "auto");
+
+        let yaml = serde_yaml::to_string(&node_to_yaml(n)).expect("yaml");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parse yaml");
+        assert_eq!(parsed["name"], "XHTTP NL");
+        assert_eq!(parsed["network"], "xhttp");
+        let xo = &parsed["xhttp-opts"];
+        assert_eq!(xo["path"], "/cf");
+        assert_eq!(xo["host"], "cdn.example.net");
+        assert_eq!(xo["mode"], "auto");
+        assert_eq!(xo["no-grpc-header"], true);
+        assert_eq!(xo["x-padding-bytes"], "100-1000");
+        assert_eq!(xo["sc-max-each-post-bytes"], "1000000");
+        assert_eq!(xo["reuse-settings"]["max-concurrency"], "8-16");
+        assert_eq!(xo["reuse-settings"]["h-max-request-times"], "800-900");
+        assert_eq!(xo["reuse-settings"]["h-keep-alive-period"], 0);
+        let ds = &xo["download-settings"];
+        assert_eq!(ds["server"], "cdn.example.net");
+        assert_eq!(ds["port"], 443);
+        assert_eq!(ds["tls"], true);
+        assert_eq!(ds["sni"], "cdn.example.net");
+        assert_eq!(ds["path"], "/dl");
+        assert_eq!(ds["host"], "cdn.example.net");
+    }
+
+    /// XHTTP для vmess и битый extra: без молчаливого TCP и с честной ошибкой.
+    #[test]
+    fn xhttp_vmess_and_bad_extra_are_honest() {
+        let uri = vmess_uri(serde_json::json!({
+            "add": "example.com", "port": 443,
+            "id": "11111111-2222-3333-4444-555555555555",
+            "net": "xhttp", "path": "/vm", "host": "example.com", "mode": "stream-up"
+        }));
+        let (nodes, warnings) = parse_uri_list(&uri);
+        assert!(warnings.is_empty(), "warnings={:?}", warnings);
+        assert_eq!(nodes[0].network, "xhttp");
+        assert_eq!(nodes[0].xhttp_mode, "stream-up");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&serde_yaml::to_string(&node_to_yaml(&nodes[0])).unwrap()).unwrap();
+        assert_eq!(parsed["xhttp-opts"]["path"], "/vm");
+
+        let bad = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=xhttp&extra=%7Bbad";
+        let (nodes, warnings) = parse_uri_list(bad);
+        assert!(nodes.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("extra не JSON")),
             "warnings={:?}",
             warnings
         );

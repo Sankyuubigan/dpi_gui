@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod branding;
+mod autostart;
 mod config;
 mod atomic_file;
 // ACL-страховка: main.rs ↔ build.rs ↔ capabilities сверяются тестом
@@ -13,6 +14,10 @@ mod mihomo_api;
 mod metrics_contract;
 mod app_packet;
 mod packet_filter;
+mod combo_policy;
+mod combo_socks;
+#[cfg(test)]
+mod combo_socks_tests;
 mod app_socks;
 mod app_capture;
 mod app_capture_loop;
@@ -169,6 +174,9 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // DPI-восстановление (09): enabled(DPI) → поднять 7903/pool поверх
     // усыновлённого scoped winws без пересоздания процесса обхода.
     dpi_channel::restore_on_startup(&app);
+    // Combo — in-process listener поверх участников; после рестарта GUI
+    // поднимаем заново те, что были включены (иначе gateway теряет порт).
+    proxy_core::restore_enabled_combos(&app);
     // Перехват программ усыновлённых живых каналов (except DPI — он поднят
     // внутри restore_on_startup при intercept).
     app_capture::start_persisted_except(channels::DPI);
@@ -216,6 +224,25 @@ fn save_config(config: serde_json::Value) -> Result<(), String> {
         stability::reset_on_config_change(channels::DPI);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn autostart_get() -> Result<serde_json::Value, String> {
+    autostart::status_json()
+}
+
+/// Включить/выключить автозапуск при входе в систему. SSOT — сама задача
+/// планировщика: возвращаем фактическое состояние после операции, а не то,
+/// что просил UI. Честная ошибка (без админа, отказ schtasks) — как есть.
+#[tauri::command]
+fn autostart_set(enabled: bool) -> Result<serde_json::Value, String> {
+    let actual = autostart::set_enabled(enabled)?;
+    autostart::status_json().map(|mut v| {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("enabled".into(), serde_json::Value::Bool(actual));
+        }
+        v
+    })
 }
 
 /// Pre-flight профиля DPI-канала по ответу спеца 05 (этап 4.2):
@@ -461,6 +488,17 @@ async fn channel_bind_config(
     })
     .await
     .map_err(|e| format!("привязка конфига: {}", e))?
+}
+
+/// Обновить состав участников combo-ячейки (hot-update живого listener'а).
+#[tauri::command]
+async fn channel_set_combo_members(
+    id: String,
+    members: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || channels::set_combo_members(&id, &members))
+        .await
+        .map_err(|e| format!("состав комбо: {}", e))?
 }
 
 /// Ручной сброс истории стабильности (одной ячейки или всей).
@@ -1263,6 +1301,8 @@ fn main() {
             init_app,
             get_config,
             save_config,
+            autostart_get,
+            autostart_set,
             get_profiles,
             open_file,
             start_bypass,
@@ -1278,6 +1318,7 @@ fn main() {
             channel_rename,
             channel_delete,
             channel_bind_config,
+            channel_set_combo_members,
             channel_set_intercept,
             stability_reset,
             profile_voice_quick,

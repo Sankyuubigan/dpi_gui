@@ -1,4 +1,17 @@
 fn main() {
+    // Fail-closed: release-бинарник без встроенного фронтенда Tauri открывает
+    // devUrl (`http://localhost:1420`) — без Vite это экран ERR_CONNECTION_REFUSED.
+    // `tauri dev` идёт в debug-профиле с `--no-default-features`, поэтому
+    // проверка release-профиля dev-режим не задевает.
+    if std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_none()
+    {
+        panic!(
+            "release build requires feature `custom-protocol` (tauri/custom-protocol): \
+             иначе окно откроет devUrl localhost:1420 вместо встроенного dist; \
+             собирайте через `npx tauri build` или обычным `cargo build --release` с default-фичами"
+        );
+    }
     let mut windows = tauri_build::WindowsAttributes::new();
     // Вшиваем манифест для запроса прав Администратора (необходимо для WinDivert)
     // ВАЖНО: Мы также обязаны добавить зависимость Common-Controls v6, 
@@ -49,6 +62,8 @@ fn main() {
                 "init_app",
                 "get_config",
                 "save_config",
+                "autostart_get",
+                "autostart_set",
                 "get_profiles",
                 "open_file",
                 "start_bypass",
@@ -119,6 +134,7 @@ fn main() {
                 "channel_rename",
                 "channel_delete",
                 "channel_bind_config",
+                "channel_set_combo_members",
                 "dpi_probe_tcp",
                 "paid_countries_list",
                 "paid_country_select",

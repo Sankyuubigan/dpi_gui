@@ -52,17 +52,26 @@ pub(crate) fn parse_endpoints(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Один AWG-outbound (формат — точная копия проверенного awg_hel.yaml).
-fn awg_outbound(idx: usize, ep: &str, account: &AwgAccount) -> Option<String> {
-    let (server, port) = ep.rsplit_once(':')?;
-    Some(format!(
-        "  - name: \"AWG {idx}\"\n    type: wireguard\n    private-key: {pk}\n    ip: {ip}\n    peers:\n      - server: {server}\n        port: {port}\n        public-key: {peer}\n        allowed-ips: ['0.0.0.0/0']\n        persistent-keepalive: 25\n    amnezia-wg-option:\n      jc: {jc}\n      jmin: {jmin}\n      jmax: {jmax}\n      s1: {s1}\n      s2: {s2}\n      h1: {h1}\n      h2: {h2}\n      h3: {h3}\n      h4: {h4}\n      i1: {i1}\n    udp: true\n",
-        idx = idx,
-        pk = account.private_key,
-        ip = account.ipv4,
-        server = server,
-        port = port,
-        peer = account.peer_public_key,
+/// Параметры AmneziaWG v3 / v3.1 (поля `amnezia-wg-option` mihomo v1.19.34,
+/// типы сверены через `mihomo -t`). Пустой/None — legacy v1/v1.5, как раньше.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AwgV3Options {
+    pub s3: u32,
+    pub s4: u32,
+    pub header_protection_key: String,
+    pub content_padding_addition: String,
+    pub random_trailers: bool,
+    pub disable_cookies: bool,
+}
+
+fn yaml_double_quoted(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
+fn awg_amnezia_option_block(v3: Option<&AwgV3Options>) -> String {
+    let mut b = format!(
+        "    amnezia-wg-option:\n      jc: {jc}\n      jmin: {jmin}\n      jmax: {jmax}\n      s1: {s1}\n      s2: {s2}\n      h1: {h1}\n      h2: {h2}\n      h3: {h3}\n      h4: {h4}\n      i1: {i1}\n",
         jc = AWG_JC,
         jmin = AWG_JMIN,
         jmax = AWG_JMAX,
@@ -73,7 +82,66 @@ fn awg_outbound(idx: usize, ep: &str, account: &AwgAccount) -> Option<String> {
         h3 = AWG_H3,
         h4 = AWG_H4,
         i1 = I1_QUIC,
+    );
+    if let Some(v3) = v3 {
+        b.push_str("      version: 3\n");
+        b.push_str(&format!("      s3: {}\n", v3.s3));
+        b.push_str(&format!("      s4: {}\n", v3.s4));
+        if !v3.header_protection_key.is_empty() {
+            b.push_str(&format!(
+                "      header-protection-key: {}\n",
+                yaml_double_quoted(&v3.header_protection_key)
+            ));
+        }
+        if !v3.content_padding_addition.is_empty() {
+            b.push_str(&format!(
+                "      content-padding-addition: {}\n",
+                yaml_double_quoted(&v3.content_padding_addition)
+            ));
+        }
+        if v3.random_trailers {
+            b.push_str("      random-trailers: true\n");
+        }
+        if v3.disable_cookies {
+            b.push_str("      disable-cookies: true\n");
+        }
+    }
+    b
+}
+
+fn awg_outbound_with_v3(
+    idx: usize,
+    ep: &str,
+    account: &AwgAccount,
+    v3: Option<&AwgV3Options>,
+) -> Option<String> {
+    let (server, port) = ep.rsplit_once(':')?;
+    Some(format!(
+        "  - name: \"AWG {idx}\"\n    type: wireguard\n    private-key: {pk}\n    ip: {ip}\n    peers:\n      - server: {server}\n        port: {port}\n        public-key: {peer}\n        allowed-ips: ['0.0.0.0/0']\n        persistent-keepalive: 25\n{opt}    udp: true\n",
+        idx = idx,
+        pk = account.private_key,
+        ip = account.ipv4,
+        server = server,
+        port = port,
+        peer = account.peer_public_key,
+        opt = awg_amnezia_option_block(v3),
     ))
+}
+
+/// Один AWG-outbound (формат — точная копия проверенного awg_hel.yaml).
+fn awg_outbound(idx: usize, ep: &str, account: &AwgAccount) -> Option<String> {
+    awg_outbound_with_v3(idx, ep, account, None)
+}
+
+/// Публичный рендер AWG-outbound с опциональным AmneziaWG v3-блоком —
+/// заготовка для `proxy-channels-core` (случайные порты/параметры снаружи).
+pub fn render_awg_outbound(
+    idx: usize,
+    ep: &str,
+    account: &AwgAccount,
+    v3: Option<&AwgV3Options>,
+) -> Option<String> {
+    awg_outbound_with_v3(idx, ep, account, v3)
 }
 
 /// PROTON-outbound (формат — точная копия проверенного proton_over_awg.yaml):
@@ -215,7 +283,12 @@ pub fn validate_awg_config() -> Result<PathBuf, String> {
     let path = proxy_core::proxy_dir().join("awg_profile.yaml");
     let text = std::fs::read_to_string(&path)
         .map_err(|_| format!("Нет awg-профиля {} — сгенерируй конфиг канала", path.display()))?;
-    check_awg_text(&path.display().to_string(), &text, false)?;
+    check_awg_text(
+        &path.display().to_string(),
+        &text,
+        false,
+        proxy_core::PROXY_PORT,
+    )?;
     Ok(path)
 }
 
@@ -229,11 +302,21 @@ pub fn validate_pawg_config_at(path: &std::path::Path) -> Result<PathBuf, String
     let path = path.to_path_buf();
     let text = std::fs::read_to_string(&path)
         .map_err(|_| format!("Нет pawg-профиля {} — сгенерируй конфиг канала", path.display()))?;
-    check_awg_text(&path.display().to_string(), &text, true)?;
+    check_awg_text(
+        &path.display().to_string(),
+        &text,
+        true,
+        proxy_core::PROXY_PORT,
+    )?;
     Ok(path)
 }
 
-fn check_awg_text(display: &str, text: &str, with_proton: bool) -> Result<(), String> {
+fn check_awg_text(
+    display: &str,
+    text: &str,
+    with_proton: bool,
+    expected_port: u16,
+) -> Result<(), String> {
     // Все проверки — только по реальному YAML: полные строки-комментарии
     // отрезаются перед contains. Шаблон сам несёт доку-комментарий «НЕ
     // добавлять remote-dns-resolve…» и «плейсхолдеры __...__» — contains по
@@ -244,11 +327,10 @@ fn check_awg_text(display: &str, text: &str, with_proton: bool) -> Result<(), St
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    if !code.contains(&format!("mixed-port: {}", proxy_core::PROXY_PORT)) {
+    if !code.contains(&format!("mixed-port: {}", expected_port)) {
         return Err(format!(
             "{}: ожидался mixed-port: {} — файл не тот?",
-            display,
-            proxy_core::PROXY_PORT
+            display, expected_port
         ));
     }
     for marker in ["type: wireguard", "amnezia-wg-option:", "i1: <b 0x"] {
@@ -438,21 +520,78 @@ mod tests {
     #[test]
     fn test_check_awg_text_template_comments_do_not_fail() {
         let text = assemble_pawg_like("");
-        check_awg_text("тест", &text, true)
+        check_awg_text("тест", &text, true, proxy_core::PROXY_PORT)
             .expect("дока-комментарии шаблона не должны валить валидацию awg/pawg");
     }
 
     #[test]
     fn test_check_awg_text_catches_real_remote_dns_resolve() {
         let text = assemble_pawg_like("\n    remote-dns-resolve: true");
-        let err = check_awg_text("тест", &text, true).unwrap_err();
+        let err = check_awg_text("тест", &text, true, proxy_core::PROXY_PORT).unwrap_err();
         assert!(err.contains("remote-dns-resolve"), "ловим только РЕАЛЬНЫЙ ключ, не комментарий: {}", err);
     }
 
     #[test]
     fn test_check_awg_text_catches_placeholder_in_code() {
         let text = assemble_pawg_like("\n    private-key: __PRIVATE_KEY__");
-        let err = check_awg_text("тест", &text, true).unwrap_err();
+        let err = check_awg_text("тест", &text, true, proxy_core::PROXY_PORT).unwrap_err();
         assert!(err.contains("плейсхолдеры"), "{}", err);
+    }
+
+    #[test]
+    fn test_check_awg_text_expected_port_is_parameterized() {
+        let text = assemble_pawg_like("");
+        // Тот же профиль с чужим mixed-port обязан быть отклонён.
+        let err = check_awg_text("тест", &text, true, 17897).unwrap_err();
+        assert!(err.contains("17897"), "{}", err);
+        let custom = text.replace(
+            &format!("mixed-port: {}", proxy_core::PROXY_PORT),
+            "mixed-port: 17897",
+        );
+        check_awg_text("тест", &custom, true, 17897)
+            .expect("проверка должна смотреть переданный expected_port");
+    }
+
+    #[test]
+    fn test_awg_v3_option_rendered_only_when_requested() {
+        let eps = vec![String::from("8.39.125.77:4500")];
+        let legacy = build_proxies_block(&eps, &dummy_account(), None).unwrap();
+        assert!(!legacy.contains("version: 3"));
+        assert!(!legacy.contains("random-trailers"));
+        assert!(!legacy.contains("header-protection-key"));
+
+        let v3 = AwgV3Options {
+            s3: 7,
+            s4: 9,
+            header_protection_key: String::from(
+                // base64-ключ (32 байта): mihomo валидирует его формат при старте.
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            ),
+            content_padding_addition: String::from("<b 0x00><r 4>"),
+            random_trailers: true,
+            disable_cookies: true,
+        };
+        let block = render_awg_outbound(1, &eps[0], &dummy_account(), Some(&v3))
+            .expect("v3 outbound");
+        assert!(block.contains("      version: 3\n"));
+        assert!(block.contains("      s3: 7\n"));
+        assert!(block.contains("      s4: 9\n"));
+        assert!(block.contains("      header-protection-key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n"));
+        assert!(block.contains("      content-padding-addition: \"<b 0x00><r 4>\"\n"));
+        assert!(block.contains("      random-trailers: true\n"));
+        assert!(block.contains("      disable-cookies: true\n"));
+        // YAML обязан быть валидным и содержать v3-поля в amnezia-wg-option.
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&block).expect("yaml v3");
+        let opt = &parsed[0]["amnezia-wg-option"];
+        assert_eq!(opt["version"], 3);
+        assert_eq!(opt["s3"], 7);
+        assert_eq!(opt["s4"], 9);
+        assert_eq!(opt["header-protection-key"], "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        assert_eq!(opt["content-padding-addition"], "<b 0x00><r 4>");
+        assert_eq!(opt["random-trailers"], true);
+        assert_eq!(opt["disable-cookies"], true);
+        // i1 и legacy-поля не потеряны.
+        assert!(opt["i1"].as_str().unwrap_or("").starts_with("<b 0x"));
+        assert_eq!(opt["jc"], AWG_JC);
     }
 }

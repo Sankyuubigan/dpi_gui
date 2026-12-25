@@ -8,6 +8,7 @@ import { testCache, testCacheSet, useTestTick, TestStatusIcons } from "./channel
 import { channelLiveNote, channelRuntimePort } from "./channels/channelNote";
 import StabilityCapsule, { stabilityTitle } from "./channels/StabilityCapsule";
 import PaidSubscriptionFields from "./channels/PaidProfilePicker";
+import ComboMembersEditor, { type ComboMemberOption } from "./channels/ComboMembersEditor";
 import { useBackdropClose } from "@my-tauri-plugins/web-ui-utils/react";
 
 /// Мягкое предупреждение после выбора выхода (без confirm): группа без живых
@@ -97,6 +98,11 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   // v2: список видимых ячеек — одиночные всегда (иначе не зарегистрировать WARP/AWG),
   // мульти-ячейка видна, если настроена/включена/работает. Незнакомый id → live/первая.
   const cards: Card[] = chState?.channels || [];
+  // Универсальные туннельные каналы — кандидаты в участники комбо (валидация
+  // в channels::validate_combo_config_in: без DPI/комбо; здесь только список).
+  const comboAvailable: ComboMemberOption[] = cards
+    .filter((c) => c.kind !== "combo" && c.egress_scope === "tunnel")
+    .map((c) => ({ id: c.id, title: c.title, kind: c.kind, port: c.port, running: c.running }));
   const visibleCards = cards.filter((c) => !c.multi || Boolean(c.configured || c.enabled || c.running || c.ready));
   const liveId: string = chState?.live_id || "";
   const liveCard: Card | undefined = cards.find((c) => c.id === liveId);
@@ -127,6 +133,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     paidYamlPath: string;
     paidYamlName: string;
     credsId: string;
+    members: string[];
     busy: boolean;
     error: string;
     /// Янтарное замечание частичного успеха (креды сохранены, конфиг не собран).
@@ -466,8 +473,31 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     }
   };
 
-  const bindWgCreds = async (id: string, credsId: string) => {
-    if (!credsId) return;
+  // Состав/приоритет участников комбо (25.12.26): порядок = приоритет
+  // sticky-failover. Бэкенд валидирует и hot-update'ит живой listener без
+  // рестарта и разрыва сессий (channels::set_combo_members).
+  const saveComboMembers = async (id: string, members: string[]): Promise<string | null> => {
+    if (listBusy) return "идёт другая операция — повтори";
+    setListBusy(true);
+    try {
+      const st: any = await invoke("channel_set_combo_members", { id, members });
+      if (st?.error) throw st.error;
+      setChState(st);
+      clearCellError(id);
+      setCellNoticeMsg(id, `Состав комбо сохранён: ${members.map((m) => titleFor(m)).join(" → ")}.`);
+      invoke("channel_status").then(setCh).catch(() => {});
+      logMsg(`Канал: комбо «${titleFor(id)}» — приоритет участников обновлён (${members.length}).`);
+      return null;
+    } catch (e: any) {
+      setCellError(id, String(e));
+      logMsg(`Канал: состав комбо не сохранён — ${e}`);
+      return String(e);
+    } finally {
+      setListBusy(false);
+    }
+  };
+
+  const bindWgCreds = async (id: string, credsId: string) => {    if (!credsId) return;
     await bindCellConfig(
       id, "wg_creds", credsId,
       `Канал: «${titleFor(id)}» → WG-креды «${credsId}». Применится при следующем включении.`,
@@ -1037,7 +1067,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
   const openWizard = () =>
     setWizard({
       kind: "", name: "", paidInput: "", paidYamlPath: "", paidYamlName: "",
-      credsId: "", busy: false, error: "",
+      credsId: "", members: [], busy: false, error: "",
     });
 
   const wizardPickYaml = async () => {
@@ -1068,6 +1098,29 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
     const name = wizard.name.trim();
     if (!kind || !name) {
       setWizard((w) => w ? { ...w, error: "Укажи тип и имя канала." } : w);
+      return;
+    }
+    if (kind === "combo") {
+      if (wizard.members.length === 0) {
+        setWizard((w) => w ? { ...w, error: "Выбери хотя бы один универсальный канал-участник." } : w);
+        return;
+      }
+      setWizard((w) => w ? { ...w, busy: true, error: "" } : w);
+      try {
+        const id: string = await invoke("channel_add", {
+          kind,
+          name,
+          config: { members: wizard.members },
+        });
+        setWizard(null);
+        pickChannel(id);
+        refreshRegistry();
+        const st: any = await invoke("channels_state");
+        setChState(st);
+        logMsg(`Канал: комбо «${name}» создано (${wizard.members.length} уч.).`);
+      } catch (e: any) {
+        setWizard((w) => w ? { ...w, busy: false, error: String(e) } : w);
+      }
       return;
     }
     if (kind === "paid") {
@@ -1159,6 +1212,9 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         setDpiProbeTarget((target) => ({ ...target, [field]: value })),
       myRules, ruleDrafts,
 
+      // Комбо (25.12.26): список карточек для выбора участников + сохранение
+      // приоритета. Доступные участники фильтрует ComboMembersEditor/ChannelCard.
+      cards, onComboMembers: saveComboMembers,
       onEnable: enableChannel, onRetest: retestOne, onPortDraft, onSavePort: savePort,
       onRefreshSubscription: paidRefresh,
       onRefreshRestartSubscription: paidRefreshAndRestart,
@@ -1599,6 +1655,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
         const wgList = (creds?.creds || []) as any[];
         const types = [
           { kind: "paid", title: "Платный", hint: "профиль .yaml или подписка" },
+          { kind: "combo", title: "Комбо", hint: "sticky-failover по универсальным каналам" },
           { kind: "wg", title: "WG через WARP MASQUE", hint: "WireGuard .conf + WARP-учётка" },
           { kind: "pawg", title: "AWG Proton WARP", hint: "WireGuard .conf + AWG-учётка" },
         ];
@@ -1673,6 +1730,24 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                     onClearYaml={() => setWizard((w) => w ? { ...w, paidYamlPath: "", paidYamlName: "", error: "" } : w)}
                     busy={wizard.busy}
                   />
+                ) : wizard.kind === "combo" ? (
+                  <div className="flex flex-col gap-2 text-sm border border-sky-200 bg-sky-50 rounded-lg p-3">
+                    <label className="text-xs text-gray-600 font-semibold">
+                      Участники комбо (порядок = приоритет failover, тащи за ⠿):
+                    </label>
+                    {comboAvailable.length === 0 ? (
+                      <p className="text-xs text-amber-700">
+                        Нет универсальных каналов. Сначала создай платный/WG/AWG-канал.
+                      </p>
+                    ) : (
+                      <ComboMembersEditor
+                        members={wizard.members}
+                        available={comboAvailable}
+                        onChange={(next) => setWizard((w) => w ? { ...w, members: next, error: "" } : w)}
+                        disabled={wizard.busy}
+                      />
+                    )}
+                  </div>
                 ) : (
                   <div className="flex flex-col gap-2 text-sm border border-sky-200 bg-sky-50 rounded-lg p-3">
                     <label className="text-xs text-gray-600 font-semibold">
@@ -1717,7 +1792,7 @@ export default function ChannelTab({ appReady, logMsg, url, setUrl, isTesting, s
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-sky-600 hover:bg-sky-700 disabled:bg-gray-300 text-white text-sm font-semibold"
                 >
                   {wizard.busy && <Loader2 size={12} className="animate-spin" />}
-                  {wizard.kind === "paid" ? "Создать канал" : "Создать"}
+                  {wizard.kind === "paid" || wizard.kind === "combo" ? "Создать канал" : "Создать"}
                 </button>
               </div>
             </div>

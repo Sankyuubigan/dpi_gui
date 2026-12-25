@@ -4,6 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ProxyHydra</title>
+    <script>
+      // No-flash: тема применяется до первой отрисовки (контракт — SSOT
+      // web-ui-utils/theme.js: явный выбор в localStorage 'web-ui-theme',
+      // иначе системная prefers-color-scheme; дальше управление берёт useTheme).
+      try {
+        var t = localStorage.getItem("web-ui-theme");
+        var dark =
+          t === "dark" ||
+          (t !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (dark) {
+          document.documentElement.classList.add("dark");
+          document.documentElement.style.colorScheme = "dark";
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body class="bg-gray-100 text-gray-900 h-screen overflow-hidden">
     <div id="root" class="h-full"></div>

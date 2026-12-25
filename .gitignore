@@ -32,3 +32,4 @@
 
 # Служебное состояние agent-tools consult (не коммитить)
 /.consult_state.json
+.codemap/

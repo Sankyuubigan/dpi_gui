@@ -3,12 +3,71 @@
 //! v1: только CONNECT (TCP); UDP ASSOCIATE — отдельная итерация.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::dpi_socks_framing::{append_target, encode_udp_reply_target, parse_udp_request, Target};
+
 const SOCKS5_PORT: u16 = 7897;
+
+/// Бюджеты connect-фазы combo-канала (согласованы с `CONNECT_TIMEOUT=10с`
+/// gateway): TCP до локального участника 500–800 мс, handshake SOCKS5
+/// 2.5–3 с на участника.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectTimeouts {
+    pub tcp_connect: Duration,
+    pub handshake: Duration,
+}
+
+impl ConnectTimeouts {
+    pub const fn new(tcp_connect: Duration, handshake: Duration) -> Self {
+        Self { tcp_connect, handshake }
+    }
+
+    /// Дефолт combo: 600 мс на TCP-connect + 2.5 с на SOCKS5 handshake.
+    pub const fn combo() -> Self {
+        Self {
+            tcp_connect: Duration::from_millis(600),
+            handshake: Duration::from_millis(2_500),
+        }
+    }
+}
+
+impl Default for ConnectTimeouts {
+    fn default() -> Self {
+        Self::combo()
+    }
+}
+
+/// Структурированная ошибка SOCKS5-клиента: combo-политика различает
+/// MemberDown (LoopbackConnect/Handshake/Timeout/Protocol) и отказ цели
+/// (Reply(rep)), не разбирая текст ошибки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocksConnectError {
+    Cancelled,
+    LoopbackConnect(String),
+    Handshake(String),
+    Reply(u8),
+    Timeout,
+    Protocol(String),
+}
+
+impl std::fmt::Display for SocksConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SocksConnectError::Cancelled => f.write_str("cancelled"),
+            SocksConnectError::LoopbackConnect(e) => write!(f, "connect: {e}"),
+            SocksConnectError::Handshake(e) => write!(f, "handshake: {e}"),
+            SocksConnectError::Reply(rep) => write!(f, "SOCKS5 отклонён (REP={rep})"),
+            SocksConnectError::Timeout => f.write_str("timeout"),
+            SocksConnectError::Protocol(e) => write!(f, "protocol: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SocksConnectError {}
 
 /// Результат подключения к SOCKS5: готовый туннель к исходному destination.
 pub fn connect(target: SocketAddr) -> Result<TcpStream, String> {
@@ -148,6 +207,158 @@ pub fn connect_with_port_cancellable(
     read_exact_cancellable(&mut stream, &mut tail, cancel, deadline, "CONNECT-bind")?;
     // Тоннель живёт долго: таймаут handshake снимаем, иначе idle-пауза >30с
     // рвала бы YouTube/Discord-соединения. Pump ставит свои polling-таймауты.
+    stream.set_read_timeout(None).ok();
+    stream.set_write_timeout(None).ok();
+    Ok(stream)
+}
+
+fn read_exact_typed(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), SocksConnectError> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SocksConnectError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(SocksConnectError::Timeout);
+        }
+        match stream.read(buf) {
+            Ok(0) => return Err(SocksConnectError::Handshake("unexpected EOF".into())),
+            Ok(n) => {
+                let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+                buf = rest;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(SocksConnectError::Handshake(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_typed(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), SocksConnectError> {
+    while !buf.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(SocksConnectError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(SocksConnectError::Timeout);
+        }
+        match stream.write(buf) {
+            Ok(0) => return Err(SocksConnectError::Handshake("write returned 0".into())),
+            Ok(n) => buf = &buf[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(SocksConnectError::Handshake(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+/// TCP connect + SOCKS5 greeting (NO_AUTH). Возвращает control-сокет и
+/// дедлайн оставшегося handshake (CONNECT/UDP ASSOCIATE).
+fn connect_control(
+    port: u16,
+    timeouts: ConnectTimeouts,
+    cancel: &AtomicBool,
+) -> Result<(TcpStream, Instant), SocksConnectError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SocksConnectError::Cancelled);
+    }
+    let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let tcp_timeout = timeouts.tcp_connect.max(Duration::from_millis(1));
+    let mut stream = TcpStream::connect_timeout(&proxy, tcp_timeout).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            SocksConnectError::Timeout
+        } else {
+            SocksConnectError::LoopbackConnect(e.to_string())
+        }
+    })?;
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(HANDSHAKE_POLL)).ok();
+    stream.set_write_timeout(Some(HANDSHAKE_POLL)).ok();
+    let deadline = Instant::now() + timeouts.handshake;
+
+    write_all_typed(&mut stream, &[0x05, 0x01, 0x00], cancel, deadline)?;
+    let mut reply = [0u8; 2];
+    read_exact_typed(&mut stream, &mut reply, cancel, deadline)?;
+    if reply[0] != 0x05 || reply[1] != 0x00 {
+        return Err(SocksConnectError::Handshake(format!(
+            "метод не принят ({reply:?})"
+        )));
+    }
+    Ok((stream, deadline))
+}
+
+/// SOCKS5 CONNECT к произвольному `Target` (IPv4/IPv6/Domain). Домен уходит
+/// в ATYP=0x03 без локального DNS. После REP=0 таймауты handshake снимаются.
+pub fn connect_target_cancellable(
+    target: &Target,
+    port: u16,
+    timeouts: ConnectTimeouts,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, SocksConnectError> {
+    if target.port() == 0 {
+        return Err(SocksConnectError::Protocol("target port = 0".into()));
+    }
+    let (mut stream, deadline) = connect_control(port, timeouts, cancel)?;
+
+    let mut req = vec![0x05, 0x01, 0x00];
+    append_target(&mut req, target)
+        .map_err(|e| SocksConnectError::Protocol(format!("target: {e:?}")))?;
+    write_all_typed(&mut stream, &req, cancel, deadline)?;
+
+    let mut head = [0u8; 4];
+    read_exact_typed(&mut stream, &mut head, cancel, deadline)?;
+    if head[0] != 0x05 {
+        return Err(SocksConnectError::Handshake(format!(
+            "неверная версия ответа {}",
+            head[0]
+        )));
+    }
+    if head[1] != 0 {
+        return Err(SocksConnectError::Reply(head[1]));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut len = [0u8; 1];
+            read_exact_typed(&mut stream, &mut len, cancel, deadline)?;
+            len[0] as usize
+        }
+        other => {
+            return Err(SocksConnectError::Handshake(format!(
+                "ATYP={other} неизвестен"
+            )))
+        }
+    };
+    let mut tail = vec![0u8; addr_len + 2];
+    read_exact_typed(&mut stream, &mut tail, cancel, deadline)?;
     stream.set_read_timeout(None).ok();
     stream.set_write_timeout(None).ok();
     Ok(stream)
@@ -558,19 +769,123 @@ impl UdpAssociate {
         Ok(Self { socket: Arc::new(socket), relay, _control: Arc::new(control) })
     }
 
-    /// Совместное владение тем же сокетом/control без OS-дублирования хэндла.
+    /// UDP ASSOCIATE для combo: локальный UDP-сокет биндится ДО запроса и
+    /// передаётся в ATYP как фактический `127.0.0.1:<bound>`. BND.ADDR=0.0.0.0
+    /// заменяется на 127.0.0.1 (RFC 1928). Домен в BND не резолвится локально.
+    pub fn open_bound_cancellable(
+        port: u16,
+        timeouts: ConnectTimeouts,
+        cancel: &AtomicBool,
+    ) -> Result<Self, SocksConnectError> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| SocksConnectError::Protocol(format!("UDP bind: {e}")))?;
+        let local = socket
+            .local_addr()
+            .map_err(|e| SocksConnectError::Protocol(format!("UDP local_addr: {e}")))?;
+        let (mut control, deadline) = connect_control(port, timeouts, cancel)?;
+        let mut req = vec![0x05, 0x03, 0x00];
+        append_target(&mut req, &Target::Address(local))
+            .map_err(|e| SocksConnectError::Protocol(format!("UDP client addr: {e:?}")))?;
+        write_all_typed(&mut control, &req, cancel, deadline)?;
+
+        let mut head = [0u8; 4];
+        read_exact_typed(&mut control, &mut head, cancel, deadline)?;
+        if head[0] != 0x05 {
+            return Err(SocksConnectError::Handshake(format!(
+                "неверная версия ответа {}",
+                head[0]
+            )));
+        }
+        if head[1] != 0 {
+            return Err(SocksConnectError::Reply(head[1]));
+        }
+        let ip = match head[3] {
+            0x01 => {
+                let mut b = [0u8; 4];
+                read_exact_typed(&mut control, &mut b, cancel, deadline)?;
+                let ip = IpAddr::from(b);
+                if ip.is_unspecified() {
+                    IpAddr::from(Ipv4Addr::LOCALHOST)
+                } else {
+                    ip
+                }
+            }
+            0x04 => {
+                let mut b = [0u8; 16];
+                read_exact_typed(&mut control, &mut b, cancel, deadline)?;
+                let ip = IpAddr::from(b);
+                if ip.is_unspecified() {
+                    IpAddr::from(Ipv4Addr::LOCALHOST)
+                } else {
+                    ip
+                }
+            }
+            0x03 => {
+                let mut l = [0u8; 1];
+                read_exact_typed(&mut control, &mut l, cancel, deadline)?;
+                let mut b = vec![0u8; l[0] as usize];
+                read_exact_typed(&mut control, &mut b, cancel, deadline)?;
+                return Err(SocksConnectError::Protocol(
+                    "BND.ADDR задан доменом: локальный DNS запрещён".into(),
+                ));
+            }
+            other => {
+                return Err(SocksConnectError::Handshake(format!(
+                    "BND.ATYP={other} неизвестен"
+                )))
+            }
+        };
+        let mut port_bytes = [0u8; 2];
+        read_exact_typed(&mut control, &mut port_bytes, cancel, deadline)?;
+        let relay = SocketAddr::new(ip, u16::from_be_bytes(port_bytes));
+        // Control остаётся с polling-таймаутом: combo следит за EOF/отменой.
+        socket.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        Ok(Self {
+            socket: Arc::new(socket),
+            relay,
+            _control: Arc::new(control),
+        })
+    }
+
+    pub fn control_arc(&self) -> Arc<TcpStream> {
+        Arc::clone(&self._control)
+    }
+
+    /// Отправка датаграммы с произвольным Target без локального DNS.
+    pub fn send_payload_target(&self, payload: &[u8], target: &Target) -> Result<(), String> {
+        let datagram = Self::wrap_target(payload, target)?;
+        let sent = self
+            .socket
+            .send_to(&datagram, self.relay)
+            .map_err(|e| format!("SOCKS5 UDP send: {e}"))?;
+        if sent != datagram.len() {
+            return Err(format!(
+                "SOCKS5 UDP отправлено {} из {} байт",
+                sent,
+                datagram.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Приём датаграммы с сохранением ATYP=0x03 (Domain) от upstream.
+    pub fn recv_payload_target(
+        &self,
+        buf: &mut [u8],
+    ) -> io::Result<Option<(Vec<u8>, Target)>> {
+        let (n, _) = self.socket.recv_from(buf)?;
+        Self::unwrap_target(&buf[..n])
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Общий владелец тем же сокетом/control без OS-дублирования хэндла.
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(self.clone())
     }
 
     pub fn send_payload(&self, payload: &[u8], target: SocketAddr) -> Result<(), String> {
-        let datagram = Self::wrap(payload, target)?;
-        let sent = self.socket.send_to(&datagram, self.relay)
-            .map_err(|e| format!("SOCKS5 UDP send: {}", e))?;
-        if sent != datagram.len() {
-            return Err(format!("SOCKS5 UDP отправлено {} из {} байт", sent, datagram.len()));
-        }
-        Ok(())
+        self.send_payload_target(payload, &Target::Address(target))
     }
 
     pub fn recv_payload(&self, buf: &mut [u8]) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
@@ -582,24 +897,20 @@ impl UdpAssociate {
 
     /// Инкапсулировать датаграмму в SOCKS5 UDP Request header.
     pub fn wrap(payload: &[u8], target: SocketAddr) -> Result<Vec<u8>, String> {
-        let mut out = vec![0u8, 0, 0]; // RSV, FRAG
-        match target.ip() {
-            IpAddr::V4(ip) => {
-                out.push(0x01);
-                out.extend_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                out.push(0x04);
-                out.extend_from_slice(&ip.octets());
-            }
-        }
-        out.extend_from_slice(&target.port().to_be_bytes());
-        out.extend_from_slice(payload);
-        // v1: проверка длины (SOCKS5 UDP — максимум 65507 полезных байт).
-        if out.len() > 65535 {
-            return Err("UDP-пакет слишком большой для SOCKS5".into());
-        }
-        Ok(out)
+        Self::wrap_target(payload, &Target::Address(target))
+    }
+
+    pub fn wrap_target(payload: &[u8], target: &Target) -> Result<Vec<u8>, String> {
+        encode_udp_reply_target(target, payload)
+            .map_err(|e| format!("UDP-пакет не помещается в SOCKS5 (65_507): {e:?}"))
+    }
+
+    /// Распаковать SOCKS5 UDP Response с полным Target (включая Domain),
+    /// не выполняя локальный DNS.
+    pub fn unwrap_target(datagram: &[u8]) -> Result<(Vec<u8>, Target), String> {
+        let (target, payload) = parse_udp_request(datagram)
+            .map_err(|e| format!("SOCKS5 UDP reply: {e:?}"))?;
+        Ok((payload.to_vec(), target))
     }
 
     /// Распаковать SOCKS5 UDP Response: вернуть (payload, source).
@@ -838,6 +1149,48 @@ mod tests {
         );
         let _ = writer.join();
         drop(server_peer);
+    }
+
+    #[test]
+    fn connect_target_passes_domain_atyp_without_local_dns() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let proxy_port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut hello = [0u8; 3];
+            conn.read_exact(&mut hello).expect("hello");
+            assert_eq!(hello, [5, 1, 0]);
+            conn.write_all(&[5, 0]).expect("method reply");
+            let mut head = [0u8; 4];
+            conn.read_exact(&mut head).expect("request head");
+            assert_eq!(&head[..3], &[5, 1, 0]);
+            assert_eq!(head[3], 3, "домен обязан уйти как ATYP=0x03");
+            let mut len = [0u8; 1];
+            conn.read_exact(&mut len).expect("domain len");
+            let mut domain = vec![0u8; len[0] as usize];
+            conn.read_exact(&mut domain).expect("domain");
+            assert_eq!(domain, b"example.org");
+            let mut port = [0u8; 2];
+            conn.read_exact(&mut port).expect("port");
+            assert_eq!(u16::from_be_bytes(port), 443);
+            conn.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .expect("connect reply");
+            // держим соединение, пока клиент не закроет
+            let mut sink = [0u8; 1];
+            let _ = conn.read(&mut sink);
+        });
+        let cancel = AtomicBool::new(false);
+        let stream = connect_target_cancellable(
+            &Target::Domain("example.org".into(), 443),
+            proxy_port,
+            ConnectTimeouts::combo(),
+            &cancel,
+        )
+        .expect("domain connect");
+        drop(stream);
+        server.join().expect("mock server");
+        assert!(!cancel.load(AtomicOrdering::SeqCst));
     }
 
     /// 12-ответ гейт шага 3 (SOCKS): локальный прокси принимает TCP и молчит
