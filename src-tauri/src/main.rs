@@ -130,6 +130,27 @@ fn init_app(app: AppHandle) -> Result<(), String> {
     // Чужого/остаточного WinDivert не трогаем, пока жив усыновлённый winws;
     // иначе индикатор врал бы «ПРОЦЕСС АКТИВЕН» на мёртвом обходе.
     config::ensure_directories_and_files().map_err(|e| e.to_string())?;
+    // Тикет 6 (split-brain): однократная идемпотентная миграция личных данных
+    // из `%LOCALAPPDATA%\DPI_GUI\proxy` в папку демона `%LOCALAPPDATA%\proxy-channels`
+    // (тот же marker-контракт, что у `proxy-channels-core::state::migrate_from_legacy`:
+    // кто первым перенёс — тот и владелец; повторный запуск — no-op).
+    // Оригиналы не удаляются, существующие файлы демона не перезаписываются.
+    match channel_endpoints::migrate_legacy_data() {
+        Ok(report) => {
+            if report.migrated {
+                println!(
+                    "[migrate] DPI_GUI/proxy -> proxy-channels: files={:?} dirs={:?} backup={:?}",
+                    report.copied_files, report.copied_dirs, report.backup_dir
+                );
+            } else {
+                println!(
+                    "[migrate] пропущено: {}",
+                    report.skipped_reason.as_deref().unwrap_or("неизвестно")
+                );
+            }
+        }
+        Err(e) => println!("[migrate] ошибка миграции (не критична): {e}"),
+    }
     app_capture::refresh_ipv6_policy_from_config();
     // Мульти-ячейки (21.12.26): v1→v2 на диске с бэкапом (wg_creds.v1.bak.json
     // и channels.v1.bak.json). Порядок важен: сначала реестр WG-кредов (его
@@ -502,8 +523,21 @@ async fn channel_set_combo_members(
 }
 
 /// Ручной сброс истории стабильности (одной ячейки или всей).
+/// Историю ядер ведёт демон (Тикет 6): сбрасываем и у него
+/// (DELETE /api/stability/:id), локальную копию — как раньше.
 #[tauri::command]
 fn stability_reset(id: Option<String>) -> Result<(), String> {
+    let daemon_ids: Vec<String> = match &id {
+        Some(id) if !id.trim().is_empty() => vec![id.trim().to_string()],
+        _ => channels::instance_ids(&channels::load_state()),
+    };
+    if let Ok(d) = channels::daemon() {
+        for did in &daemon_ids {
+            if let Err(e) = d.stability_reset(did) {
+                log::warn!("сброс стабильности демона {}: {}", did, e);
+            }
+        }
+    }
     match id {
         Some(id) if !id.trim().is_empty() => stability::reset(&id),
         _ => stability::reset_all(),
@@ -856,14 +890,14 @@ async fn paid_countries_health(channel_id: Option<String>) -> Result<serde_json:
         .map_err(|e| format!("поток проверки стран прерван: {}", e))?
 }
 
-/// Живой тест одного канала (21.11.26, плашка «Тест каналов»): реальные пробы
-/// (ютуб/медиа/гео/страна/скорость), активный — на боевом порту, остальные —
-/// тестовый стенд 7920/9120, гашение по PID.
+/// Живой тест одного канала (плашка «Тест каналов»): реальные пробы
+/// (ютуб/медиа/гео/страна/скорость) выполняет демон — единственный владелец
+/// mihomo и тестового стенда (Тикет 6).
 /// Асинхронные команды (21.11.26): синхронные вешали main thread — окно
 /// фризило на весь прогон. Тяжёлая работа вынесена в spawn_blocking.
 #[tauri::command]
-async fn channel_test_one(app: AppHandle, id: String) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::channel_test::test_channel(&app, &id))
+async fn channel_test_one(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::channel_test::test_channel(&id))
         .await
         .map_err(|e| format!("поток теста прерван: {}", e))?
 }
