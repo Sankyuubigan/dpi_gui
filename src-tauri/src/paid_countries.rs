@@ -397,75 +397,34 @@ pub fn list(channel_id: Option<&str>) -> Result<Value, String> {
   let Some(id) = resolve_paid(channel_id) else {
     return Ok(unavailable("платный канал не включён"));
   };
-  if !port_alive(paid_api_port(&id)) {
-    return Ok(unavailable(
-      "ядро платного канала не отвечает на своём API-порту — включи канал заново",
-    ));
-  }
-  let path = crate::mihomo_api::paid_config_path(&id);
-  let text =
-    std::fs::read_to_string(&path).map_err(|e| format!("не прочитать {}: {}", path.display(), e))?;
-  let Some(group) = match_group(&text)? else {
-    return Ok(unavailable(
-      "в профиле нет MATCH-правила — выбрать страну не из чего",
-    ));
-  };
-  let proxies = api_get_str(&id, "/proxies", STATE_TIMEOUT)?;
-  let proxies = proxies.get("proxies").cloned().unwrap_or_else(|| json!({}));
-  let verdicts = crate::node_stability::node_verdicts(&id);
-  let alive = crate::node_stability::node_alive(&id);
-  let active = crate::node_stability::active_node(&id);
-  build_state(&proxies, &group, &verdicts, &alive, active.as_deref())
+  // Список стран/выбор/задержки — у демона (единственный владелец mihomo,
+  // Тикет 6): GET /api/paid/:id/countries.
+  crate::channels::daemon()?.paid_countries(&id)
 }
 
 /// Переключить верхнюю группу канала на страну / авто-группу / прямую ноду.
-/// Валидация по живому `all` ядра: имя, которого нет в группе, — честная ошибка.
+/// Валидацию по живому `all` ядра и переключение делает демон
+/// (PUT /api/paid/:id/countries).
 pub fn select(channel_id: Option<&str>, name: &str) -> Result<Value, String> {
   let name = name.trim();
   if name.is_empty() {
     return Err("пустое имя страны".into());
   }
-  let state = list(channel_id)?;
-  if !state.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
-    return Err(state
-      .get("reason")
-      .and_then(|v| v.as_str())
-      .unwrap_or("выбор страны недоступен")
-      .to_string());
-  }
-  let group = state
-    .get("group")
-    .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .to_string();
-  if group.is_empty() {
-    return Err("в состоянии нет имени группы — обнови список".into());
-  }
-
-  let id = resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
-  let path = format!("/proxies/{}", enc(&group));
-  let fresh = api_get_str(&id, &path, STATE_TIMEOUT)?;
-  let allowed = fresh
-    .get("all")
-    .and_then(|v| v.as_array())
-    .map(|a| a.iter().any(|x| x.as_str() == Some(name)))
-    .unwrap_or(false);
-  if !allowed {
-    return Err(format!(
-      "«{}» нет в группе «{}» — список устарел, обнови и повтори",
-      name, group
-    ));
-  }
-  api_put_api(&id, &path, json!({"name": name}))?;
-  list(channel_id)
+  let id =
+    resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
+  crate::channels::daemon()?.paid_countries_select(&id, &json!({ "name": name }))
 }
 
 /// Разовый замер «сейчас»: `/group/{name}/delay` для стран и авто-группы.
-/// Ограниченная конкурентность (по 3 группы), полный разбор ответа
-/// (`alive_count/total_count/best_ms`), различение dead и error.
+/// Состав групп берём из состояния демона, а саму пробу каждой группы
+/// выполняет демон (POST /api/paid/:id/countries/probe) — он знает живой
+/// порт/секрет ядра. Ограниченная конкурентность (по 3 группы), формат
+/// ответа — дословно прежний desktop-контракт `{group, probe_url,
+/// probe_label, delays}`.
 pub fn health(channel_id: Option<&str>) -> Result<Value, String> {
   let state = list(channel_id)?;
-  let id = resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
+  let id =
+    resolve_paid(channel_id).ok_or_else(|| String::from("платный канал не включён"))?;
   if !state.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
     return Err(state
       .get("reason")
@@ -473,63 +432,46 @@ pub fn health(channel_id: Option<&str>) -> Result<Value, String> {
       .unwrap_or("выбор страны недоступен")
       .to_string());
   }
-  let mut targets: Vec<(String, usize)> = Vec::new();
+  let mut targets: Vec<String> = Vec::new();
   if let Some(arr) = state.get("countries").and_then(|v| v.as_array()) {
     for c in arr {
       if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
-        let total = c
-          .get("member_count")
-          .and_then(|v| v.as_u64())
-          .unwrap_or(0) as usize;
-        targets.push((name.to_string(), total));
+        targets.push(name.to_string());
       }
     }
   }
   if let Some(auto) = state.get("auto_info") {
     if let Some(name) = auto.get("name").and_then(|v| v.as_str()) {
-      let total = auto
-        .get("member_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-      targets.push((name.to_string(), total));
+      targets.push(name.to_string());
     }
   }
 
+  let client = crate::channels::daemon()?;
   let mut delays = serde_json::Map::new();
   for chunk in targets.chunks(HEALTH_CONCURRENCY) {
-    let batch: Vec<(String, Value)> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
       let handles: Vec<(String, std::thread::ScopedJoinHandle<'_, Value>)> = chunk
         .iter()
-        .map(|(name, total)| {
+        .map(|name| {
+          let c = client.clone();
           let probe_id = id.clone();
           let probe_name = name.clone();
-          let total = *total;
-          let handle = scope.spawn(move || probe_group(&probe_id, &probe_name, total));
-          (name.clone(), handle)
+          (
+            name.clone(),
+            scope.spawn(move || match c.paid_countries_probe(&probe_id, &probe_name) {
+              Ok(v) => v,
+              Err(e) => json!({ "status": "error", "error": e, "ts": now_ts() }),
+            }),
+          )
         })
         .collect();
-      handles
-        .into_iter()
-        .map(|(name, h)| {
-          let v = match h.join() {
-            Ok(v) => v,
-            Err(_) => {
-              let mut v = parse_group_delay(
-                Err(ApiError::Transport("поток пробы упал".into())),
-                0,
-                now_ts(),
-              );
-              v["status"] = json!("error");
-              v
-            }
-          };
-          (name, v)
-        })
-        .collect()
+      for (name, h) in handles {
+        let v = h.join().unwrap_or_else(|_| {
+          json!({ "status": "error", "error": "поток пробы упал", "ts": now_ts() })
+        });
+        delays.insert(name, v);
+      }
     });
-    for (name, v) in batch {
-      delays.insert(name, v);
-    }
   }
   Ok(json!({
     "group": state.get("group"),

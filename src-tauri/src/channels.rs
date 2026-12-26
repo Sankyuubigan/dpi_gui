@@ -123,12 +123,19 @@ pub fn descriptor_of(id: &str) -> Option<&'static Descriptor> {
     descriptor(&kind)
 }
 
+/// Реестр каналов живёт в папке ДЕМОНА (`%LOCALAPPDATA%\proxy-channels`):
+/// единственный писатель — `proxy-channels-daemon.exe` (Тикет 6, split-brain).
+/// Desktop читает этот файл только на чтение (карточки UI, порты, PAC).
 fn state_path() -> PathBuf {
-    proxy_dir().join("channels.json")
+    crate::channel_endpoints::daemon_data_dir()
+        .unwrap_or_else(|_| crate::config::get_app_dir().join("proxy-channels"))
+        .join("channels.json")
 }
 
 fn backup_path() -> PathBuf {
-    proxy_dir().join("channels.v1.bak.json")
+    crate::channel_endpoints::daemon_data_dir()
+        .unwrap_or_else(|_| crate::config::get_app_dir().join("proxy-channels"))
+        .join("channels.v1.bak.json")
 }
 
 /// Отдельный listener DPI: не mihomo и не прозрачный relay-порт 58000.
@@ -371,20 +378,10 @@ fn migrate_v1(saved: &Value) -> Value {
     )
 }
 
-/// v1 → v2 на диске с бэкапом `channels.v1.bak.json` (однократно, идемпотентно).
-pub fn ensure_v2_on_disk() {
-    let path = state_path();
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    let Ok(saved) = serde_json::from_str::<Value>(&text) else { return };
-    if saved.get("version").and_then(|v| v.as_u64()) == Some(2) {
-        return;
-    }
-    if !backup_path().exists() {
-        let _ = std::fs::write(backup_path(), &text);
-    }
-    let migrated = migrate_v1(&saved);
-    let _ = save_state(&migrated);
-}
+/// v1 → v2 на диске — забота демона (`proxy-channels-core::state`): он
+/// единственный писатель `channels.json`. Desktop больше не переписывает
+/// реестр (Тикет 6): вызов оставлен no-op ради совместимости вызывающих.
+pub fn ensure_v2_on_disk() {}
 
 fn is_v2(v: &Value) -> bool {
     v.get("version").and_then(|x| x.as_u64()) == Some(2)
@@ -424,14 +421,11 @@ pub fn load_state() -> Value {
     migrate_v1(&saved)
 }
 
-pub fn save_state(st: &Value) -> Result<(), String> {
-    let dir = proxy_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
-    let path = state_path();
-    let text = serde_json::to_string_pretty(st).map_err(|e| format!("channels.json: {}", e))?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|e| format!("не записать {}: {}", temp.display(), e))?;
-    crate::atomic_file::replace(&temp, &path)
+/// Запись реестра — ТОЛЬКО через демона (`DaemonClient`). Локального
+/// `save_state` больше нет: два писателя одного `channels.json` — это и был
+/// split-brain (Тикет 6).
+pub(crate) fn daemon() -> Result<crate::channel_endpoints::DaemonClient, String> {
+    crate::channel_endpoints::DaemonClient::open()
 }
 
 /// id ячеек в порядке реестра.
@@ -847,95 +841,99 @@ fn add_instance_inner(kind: &str, name: &str, config: Value) -> Result<String, S
         ));
     }
     let config = normalize_config(kind, &config)?;
-    let mut st = load_state();
+    let st = load_state();
     let name = validate_name(&st, name, None)?;
     let id = allocate_instance_id(&st, kind)?;
-    let slot = allocate_slot(&st, kind, &id)?;
     let port = allocate_port(&st, kind)?;
-    let inst = json!({
+    // Владелец реестра — демон (Тикет 6): он выделяет slot и пишет channels.json.
+    let resp = daemon()?.create_channel(&json!({
+        "id": id,
         "kind": kind,
-        "name": name,
-        "enabled": false,
         "port": port,
-        "intercept": false,
-        "slot": slot,
+        "name": name,
         "config": config,
-    });
-    let Some(map) = st.get_mut("instances").and_then(|v| v.as_object_mut()) else {
-        return Err("channels.json повреждён".into());
-    };
-    map.insert(id.clone(), inst);
-    if let Some(order) = st.get_mut("order").and_then(|v| v.as_array_mut()) {
-        order.push(json!(id));
-    } else {
-        st["order"] = json!([id]);
-    }
-    save_state(&st)?;
-    Ok(id)
+    }))?;
+    Ok(resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or(id))
 }
 
-/// Создать платный канал атомарно с его подпиской: `setup(id)` пишет
-/// per-channel YAML/метаданные. При ошибке setup канал откатывается, файлов
-/// и половины ячейки не остаётся.
-pub fn create_paid_channel<F>(name: &str, setup: F) -> Result<String, String>
-where
-    F: FnOnce(&str) -> Result<(), String>,
-{
+/// Создание платного канала — у демона (`POST /api/paid/:id/create`):
+/// он же пишет per-channel YAML/метаданные и откатывает ячейку при ошибке
+/// подписки (Тикет 6: локального «движка» больше нет).
+///
+/// Локально остаётся только выбор свободного id/порта и проверка имени —
+/// чтобы ошибки UI были понятными до похода в демона.
+pub fn create_paid_channel_via_daemon(
+    name: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+) -> Result<String, String> {
     let _tx = channel_config_tx()?;
-    let mut st = load_state();
+    let st = load_state();
     let name = validate_name(&st, name, None)?;
     let id = allocate_instance_id(&st, PAID)?;
-    let slot = allocate_slot(&st, PAID, &id)?;
     let port = allocate_port(&st, PAID)?;
-    let inst = base_instance(PAID, &name, slot, port, json!({}));
-    let Some(map) = st.get_mut("instances").and_then(|v| v.as_object_mut()) else {
-        return Err("channels.json повреждён".into());
-    };
-    map.insert(id.clone(), inst);
-    if let Some(order) = st.get_mut("order").and_then(|v| v.as_array_mut()) {
-        order.push(json!(&id));
-    } else {
-        st["order"] = json!([&id]);
+    let mut body = json!({});
+    if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+        body["path"] = json!(p);
+    } else if let Some(i) = input {
+        body["input"] = json!(i);
     }
-    save_state(&st)?;
-    if let Err(e) = setup(&id) {
-        let _ = crate::proxy_core::remove_paid_channel_storage(&id);
-        let mut rollback = load_state();
-        if let Some(map) = rollback.get_mut("instances").and_then(|v| v.as_object_mut()) {
-            map.remove(&id);
-        }
-        if let Some(order) = rollback.get_mut("order").and_then(|v| v.as_array_mut()) {
-            order.retain(|x| x.as_str() != Some(id.as_str()));
-        }
-        let _ = save_state(&rollback);
+    // Ячейку создаём через /api/channels/create (свой свободный порт), а
+    // подписку заливаем через /api/paid/:id/replace: /api/paid/:id/create
+    // всегда берёт default_port(paid)=7897 и падал бы на втором платном канале.
+    daemon()?.create_channel(&json!({
+        "id": id,
+        "kind": PAID,
+        "port": port,
+        "name": name,
+        "config": {},
+    }))?;
+    if let Err(e) = daemon()?.paid_replace(&id, &body) {
+        // Полуячейки без подписки не оставляем.
+        let _ = daemon().and_then(|d| d.delete_channel(&id));
         return Err(e);
     }
     Ok(id)
 }
 
-/// Заменить config существующей ячейки (миграция старого paid_profile).
-pub fn replace_instance_config(id: &str, config: Value) -> Result<(), String> {
-    let _tx = channel_config_tx()?;
-    let mut st = load_state();
-    let kind = instance_kind_in(&st, id).ok_or_else(|| format!("канал «{}» не найден", id))?;
-    let config = if kind == COMBO {
-        normalize_combo_config_in(&st, Some(id), &config)?
-    } else {
-        config
-    };
-    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
-        return Err(format!("канал «{}» не найден", id));
-    };
-    inst["config"] = config;
-    save_state(&st)
+/// Замена подписки существующего платного канала — тоже у демона
+/// (`POST /api/paid/:id/replace`).
+pub fn replace_paid_channel_via_daemon(
+    id: &str,
+    input: Option<&str>,
+    path: Option<&str>,
+) -> Result<Value, String> {
+    let mut body = json!({});
+    if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+        body["path"] = json!(p);
+    } else if let Some(i) = input {
+        body["input"] = json!(i);
+    }
+    daemon()?.paid_replace(id, &body)
 }
 
-/// Обновить состав живого комбо: валидирует, пишет config.members в
-/// channels.json и (в Шаге 5) пушит состав в живой ComboServer без перезапуска
-/// listener и разрыва существующих сессий.
+/// Обновление подписки по сохранённому URL — у демона
+/// (`POST /api/paid/:id/refresh`).
+pub fn refresh_paid_channel_via_daemon(id: &str) -> Result<Value, String> {
+    daemon()?.paid_refresh(id)
+}
+
+/// Снять устаревшую привязку `config.paid_profile` (миграция старого
+/// реестра paid_profiles) — ключ конфига пишет демон.
+pub fn clear_paid_profile_config(id: &str) -> Result<(), String> {
+    daemon()?.bind_config(id, "paid_profile", &json!(""))?;
+    Ok(())
+}
+
+/// Обновить состав живого комбо: валидирует локально (понятные ошибки UI),
+/// но пишет реестр и пушит состав в живой ComboServer — ДЕМОН (Тикет 6).
 pub fn set_combo_members(id: &str, members: &[String]) -> Result<Value, String> {
     let _tx = channel_config_tx()?;
-    let mut st = load_state();
+    let st = load_state();
     let Some(kind) = instance_kind_in(&st, id) else {
         return Err(format!("канал «{}» не найден", id));
     };
@@ -954,14 +952,7 @@ pub fn set_combo_members(id: &str, members: &[String]) -> Result<Value, String> 
                 .collect()
         })
         .unwrap_or_default();
-    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
-        return Err(format!("канал «{}» не найден", id));
-    };
-    inst["config"] = config;
-    save_state(&st)?;
-    // Hot-update живого listener'а: без рестарта и разрыва существующих сессий;
-    // карантин снятых участников сбрасывается в ComboPolicy::set_members.
-    crate::proxy_core::combo_update_members(id, &next_members)?;
+    daemon()?.set_members(id, &next_members)?;
     Ok(state())
 }
 
@@ -974,7 +965,7 @@ pub fn rename_instance(id: &str, name: &str) -> Result<(), String> {
 /// неизменяемый `id` (порты/конфиг/правила привязаны к нему), а `name` — только
 /// подпись в UI. Поэтому гейта `enabled` здесь нет.
 fn rename_instance_inner(id: &str, name: &str) -> Result<(), String> {
-    let mut st = load_state();
+    let st = load_state();
     let Some(kind) = instance_kind_in(&st, id) else {
         return Err(format!("канал «{}» не найден", id));
     };
@@ -985,11 +976,7 @@ fn rename_instance_inner(id: &str, name: &str) -> Result<(), String> {
         ));
     }
     let name = validate_name(&st, name, Some(id))?;
-    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
-        return Err(format!("канал «{}» не найден", id));
-    };
-    inst["name"] = json!(name);
-    save_state(&st)
+    daemon()?.rename_channel(id, &name).map(|_| ())
 }
 
 /// Сменить привязку конфига ячейки (платный профиль / WG-креды).
@@ -1020,11 +1007,8 @@ fn bind_config_inner(id: &str, key: &str, value: &str) -> Result<(), String> {
         ));
     }
     let config = normalize_config(&kind, &json!({ key: value }))?;
-    let Some(inst) = st.get_mut("instances").and_then(|v| v.get_mut(id)) else {
-        return Err(format!("канал «{}» не найден", id));
-    };
-    inst["config"] = config;
-    save_state(&st)?;
+    // Реестр пишет демон (Тикет 6): bind_config — его роут.
+    daemon()?.bind_config(id, key, &config)?;
     // Сменилась привязка конфига — поведение канала другое, история
     // стабильности к нему больше не относится (правка 7 спеца).
     crate::stability::reset_on_config_change(id);
@@ -1109,17 +1093,9 @@ fn remove_instance_inner(id: &str) -> Result<(), String> {
         ));
     }
     instance_delete_guard(&st, id, crate::app_routing::channel_referenced(id))?;
-    if let Some(map) = st.get_mut("instances").and_then(|v| v.as_object_mut()) {
-        map.remove(id);
-    }
-    if let Some(order) = st.get_mut("order").and_then(|v| v.as_array_mut()) {
-        order.retain(|x| x.as_str() != Some(id));
-    }
-    save_state(&st)?;
-    if kind == PAID {
-        crate::proxy_core::remove_paid_channel_storage(id)?;
-    }
-    // Ячейки больше нет: пробер стоп, запись истории удалена (правка 7).
+    // Реестр и per-channel хранилище (YAML подписки, история) удаляет демон.
+    daemon()?.delete_channel(id)?;
+    // Ячейки больше нет: локальные кэши истории чистим и у себя.
     crate::stability::forget(id);
     crate::node_stability::forget(id);
     Ok(())
@@ -1127,7 +1103,54 @@ fn remove_instance_inner(id: &str) -> Result<(), String> {
 
 // ===================== Флаги, порты, PAC, режимы =====================
 
+/// Флаг «DPI включён» — локальный для desktop (Тикет 6): реестр channels.json
+/// пишет только демон, а DPI-движок (winws/WinDivert) остался в desktop и
+/// демону не виден. Без этого флага карточка DPI и restore_on_startup
+/// считали бы канал выключенным.
+fn dpi_flag_path() -> PathBuf {
+    crate::config::get_app_dir().join("dpi_enabled.json")
+}
+
+pub fn dpi_enabled_flag() -> bool {
+    match std::fs::read_to_string(dpi_flag_path()) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            Err(e) => {
+                log::warn!("[DPI] флаг enabled не разобран: {}", e);
+                false
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("[DPI] флаг enabled не прочитан: {}", e);
+            false
+        }
+    }
+}
+
+pub fn set_dpi_enabled_flag(on: bool) {
+    let path = dpi_flag_path();
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("[DPI] каталог флага не создан: {}", e);
+            return;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = json!({ "enabled": on }).to_string();
+    if let Err(e) = std::fs::write(&tmp, body) {
+        log::warn!("[DPI] флаг enabled не записан: {}", e);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        log::warn!("[DPI] флаг enabled не переименован: {}", e);
+    }
+}
+
 pub fn enabled(id: &str) -> bool {
+    if id == DPI {
+        return dpi_enabled_flag();
+    }
     load_state()
         .pointer(&format!("/instances/{}/enabled", escape_ptr(id)))
         .and_then(|v| v.as_bool())
@@ -1202,7 +1225,11 @@ pub fn state() -> Value {
             "egress_scope": desc.egress_scope.as_str(),
             "port": if desc.has_socks_port { port } else { 0 },
             "api_port": if desc.has_mihomo_api { api_port(port) } else { 0 },
-            "enabled": inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "enabled": if kind == DPI {
+                dpi_enabled_flag()
+            } else {
+                inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+            },
             "running": running,
             "intercept": inst.get("intercept").and_then(|v| v.as_bool()).unwrap_or(false),
             "config": config,
@@ -1285,7 +1312,6 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
     let Some(inst) = find_instance(&before, id) else {
         return Err(format!("канал «{}» не найден в списке — добавь его заново", id));
     };
-    let was_on = inst.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     if on {
         let config = inst.get("config").cloned().unwrap_or_else(|| json!({}));
         readiness(id, desc.id, &config)?;
@@ -1301,55 +1327,43 @@ pub fn enable(app: &tauri::AppHandle, id: &str, on: bool) -> Result<Value, Strin
         }
     }
 
-    if !on && desc.id == DPI {
-        // Одна кнопка «Выключить» (14.12.26): дожимаем идемпотентный stop.
-        crate::dpi_channel::stop_bounded()?;
-        crate::proxy_core::channel_enable_id(app, id, on)?;
-    } else {
-        match crate::proxy_core::channel_enable_id(app, id, on) {
-            Ok(_) => {}
-            // P2 (02-ответ спеца): adopted scoped winws + сбой in-process
-            // перехвата возвращает Err при ЖИВОМ транспорте (phase=Running).
-            // Писать enabled=false поверх работающего обхода нельзя — статус
-            // честно остаётся включённым, а причина уходит в лог.
-            Err(e) if swallow_dpi_enable_error(on, desc.id == DPI, crate::dpi_channel::owns_transport()) => {
-                log::warn!("[DPI] включение вернуло ошибку, но транспорт жив: {}", e);
-                let _ = tauri::Emitter::emit(
-                    app,
-                    "log",
-                    format!("[DPI] канал работает, но не всё поднялось: {}", e),
-                );
+    if desc.id == DPI {
+        // DPI (winws/WinDivert) — единственный движок, оставшийся в desktop:
+        // демон на start/stop dpi отвечает 501. Реестр при этом пишет только
+        // демон (channels.json desktop не переписывает, Тикет 6).
+        if !on {
+            // Одна кнопка «Выключить» (14.12.26): дожимаем идемпотентный stop.
+            crate::dpi_channel::stop_bounded()?;
+            crate::proxy_core::channel_enable_id(app, id, on)?;
+            set_dpi_enabled_flag(false);
+        } else {
+            match crate::proxy_core::channel_enable_id(app, id, on) {
+                Ok(_) => set_dpi_enabled_flag(true),
+                // P2 (02-ответ спеца): adopted scoped winws + сбой in-process
+                // перехвата возвращает Err при ЖИВОМ транспорте (phase=Running).
+                Err(e) if swallow_dpi_enable_error(on, true, crate::dpi_channel::owns_transport()) => {
+                    log::warn!("[DPI] включение вернуло ошибку, но транспорт жив: {}", e);
+                    let _ = tauri::Emitter::emit(
+                        app,
+                        "log",
+                        format!("[DPI] канал работает, но не всё поднялось: {}", e),
+                    );
+                    set_dpi_enabled_flag(true);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
+        return Ok(state());
     }
-    let mut next = load_state();
-    if let Some(entry) = next.get_mut("instances").and_then(|v| v.get_mut(id)) {
-        entry["enabled"] = json!(on);
-    }
-    persist_enabled_or_rollback(was_on, &next, save_state, |previous| {
-        crate::proxy_core::channel_enable_id(app, id, previous).map(|_| ())
-    })?;
-    Ok(state())
-}
 
-fn persist_enabled_or_rollback(
-    was_on: bool,
-    next: &Value,
-    persist: impl FnOnce(&Value) -> Result<(), String>,
-    rollback: impl FnOnce(bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let Err(save_error) = persist(next) else { return Ok(()); };
-    match rollback(was_on) {
-        Ok(()) => Err(format!(
-            "{}; live-канал возвращён в прежнее состояние enabled={}",
-            save_error, was_on,
-        )),
-        Err(error) => Err(format!(
-            "{}; откат live-канала тоже не удался: {}",
-            save_error, error,
-        )),
+    // Остальные виды — движок и реестр демона: он стартует/гасит канал и
+    // сам пишет `enabled` в channels.json.
+    if on {
+        daemon()?.start_channel(id)?;
+    } else {
+        daemon()?.stop_channel(id)?;
     }
+    Ok(state())
 }
 
 /// Чекбокс перехвата ячейки (желаемое состояние в channels.json).
@@ -1360,12 +1374,12 @@ pub fn set_intercept(id: &str, on: bool) -> Result<Value, String> {
         if !desc.supports_intercept {
             return Err(format!("у канала «{}» нет пути перехвата программ", desc.title));
         }
-        let mut st = load_state();
+        let st = load_state();
         if find_instance(&st, id).is_none() {
             return Err(format!("канал «{}» не найден", id));
         }
-        st["instances"][id]["intercept"] = json!(on);
-        save_state(&st)?;
+        // Реестр пишет демон (Тикет 6).
+        daemon()?.set_intercept(id, on)?;
     }
     Ok(state())
 }
@@ -1395,13 +1409,13 @@ fn set_port_inner(id: &str, port: u16) -> Result<Value, String> {
         return Err(format!("у канала «{}» нет прокси-порта", desc.title));
     }
     validate_port_kind(desc, port)?;
-    let mut st = load_state();
+    let st = load_state();
     if find_instance(&st, id).is_none() {
         return Err(format!("канал «{}» не найден", id));
     }
     validate_port_against_state(&st, desc, id, port)?;
-    st["instances"][id]["port"] = json!(port);
-    save_state(&st)?;
+    // Реестр пишет демон (Тикет 6): он же валидирует порт против живых.
+    daemon()?.set_port(id, port)?;
     Ok(state())
 }
 
@@ -1423,9 +1437,8 @@ pub fn set_pac(id: &str) -> Result<Value, String> {
                 return Err(format!("канал «{}» не найден", id));
             }
         }
-        let mut st = load_state();
-        st["pac_instance"] = json!(id);
-        save_state(&st)?;
+        // Пустой id = выключить PAC (роут /api/channels/pac).
+        daemon()?.set_pac_id(id)?;
     }
     Ok(state())
 }
@@ -1836,43 +1849,6 @@ mod tests {
         assert!(e.contains("Proton-over-AWG"), "{}", e);
         let e = readiness("__pawg__", PAWG, &json!({"wg_creds": "no_such_creds_xyz"})).unwrap_err();
         assert!(e.contains("WG-креды"), "{}", e);
-    }
-
-    #[test]
-    fn failed_persistence_rolls_back_both_enable_directions() {
-        for (was_on, next_on) in [(false, true), (true, false)] {
-            let restored = std::cell::Cell::new(None);
-            let next = json!({"instances": {"dpi": {"enabled": next_on}}});
-            let error = persist_enabled_or_rollback(
-                was_on,
-                &next,
-                |requested| {
-                    assert_eq!(requested["instances"]["dpi"]["enabled"], json!(next_on));
-                    Err("синтетический сбой записи".into())
-                },
-                |previous| {
-                    restored.set(Some(previous));
-                    Ok(())
-                },
-            )
-            .expect_err("запись должна отказать");
-            assert_eq!(restored.get(), Some(was_on), "next_on={}", next_on);
-            assert!(error.contains(&format!("enabled={}", was_on)));
-        }
-    }
-
-    #[test]
-    fn failed_save_and_failed_rollback_are_reported_as_error() {
-        let error = persist_enabled_or_rollback(
-            false,
-            &json!({"instances": {"dpi": {"enabled": true}}}),
-            |_| Err("сбой сохранения".into()),
-            |_| Err("worker ещё жив".into()),
-        )
-        .expect_err("две ошибки");
-        assert!(error.contains("сбой сохранения"));
-        assert!(error.contains("worker ещё жив"));
-        assert!(!error.contains("возвращён в прежнее состояние"));
     }
 
     #[test]

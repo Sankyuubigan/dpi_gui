@@ -58,11 +58,6 @@ static CHANNEL: std::sync::LazyLock<Mutex<ChannelTable>> =
         })
     });
 
-/// Combo-каналы: in-process SOCKS5-listener'ы (без mihomo-процесса и API).
-/// Отдельный реестр, чтобы не подменять combo мнимым InstanceState/OwnedProcess.
-static COMBOS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::sync::Arc<crate::combo_socks::ComboServer>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
 /// Наблюдение за внешним завершением живых mihomo при открытой GUI (B3,
 /// 20.12.26). Ключ — id канала; значение — (pid, creation_time, уже_залогирован).
 /// Штатный стоп (stop_instance/stop_channel/kill_mihomo_any) сначала убирает
@@ -173,19 +168,38 @@ pub fn guard_owner_id() -> String {
         .unwrap_or_default()
 }
 
-/// Порт инстанса канала по id (None = инстанс не поднят).
-pub fn instance_port(id: &str) -> Option<u16> {
-    if let Ok(g) = CHANNEL.lock() {
-        if let Some(i) = g.instances.get(id) {
-            return Some(i.port);
+/// Снимок состояния демона (`GET /api/state`) — единственный источник правды
+/// о живых каналах (Тикет 6): mihomo/combo/psiphon поднимает демон.
+/// Ошибка демона — честный пустой снимок + лог (§2.2: не глотаем молча).
+fn daemon_state() -> serde_json::Value {
+    match crate::channel_endpoints::DaemonClient::open().and_then(|c| c.state()) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[Канал] состояние демона недоступно: {}", e);
+            serde_json::Value::Null
         }
     }
-    COMBOS.lock().ok().and_then(|g| g.get(id).map(|s| s.bound_port()))
+}
+
+fn daemon_instance(id: &str) -> Option<serde_json::Value> {
+    daemon_state()
+        .get("instances")
+        .and_then(|m| m.get(id))
+        .cloned()
+}
+
+/// Порт инстанса канала по id (None = инстанс не поднят).
+pub fn instance_port(id: &str) -> Option<u16> {
+    daemon_instance(id)?
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u16)
 }
 
 /// API-порт инстанса канала по id (None = не поднят).
 pub fn instance_api_port(id: &str) -> Option<u16> {
-    CHANNEL.lock().ok().and_then(|g| g.instances.get(id).map(|i| i.api_port))
+    let port = instance_port(id)?;
+    Some(crate::channels::api_port(port))
 }
 
 /// Порт инстанса канала по id правила релея: пустой channel / не поднят → боевой.
@@ -197,18 +211,27 @@ pub fn port_for_channel_id(id: &str) -> u16 {
 }
 
 /// Все служебные порты живых инстансов (WinDivert-фильтр перехватчика):
-/// proxy+api каждого поднятого ядра.
+/// proxy+api каждого поднятого ядра. Живые ядра — у демона.
 pub fn live_service_ports() -> Vec<u16> {
     let mut v = Vec::new();
-    if let Ok(g) = CHANNEL.lock() {
-        for i in g.instances.values() {
-            v.push(i.port);
-            v.push(i.api_port);
+    let st = daemon_state();
+    if let Some(instances) = st.get("instances").and_then(|m| m.as_object()) {
+        for inst in instances.values() {
+            let running = inst.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !running {
+                continue;
+            }
+            if let Some(p) = inst.get("port").and_then(|x| x.as_u64()) {
+                v.push(p as u16);
+                v.push(crate::channels::api_port(p as u16));
+            }
         }
     }
-    if let Ok(g) = COMBOS.lock() {
-        for s in g.values() {
-            v.push(s.bound_port());
+    if let Some(combo) = st.get("combo") {
+        if combo.get("alive").and_then(|x| x.as_bool()).unwrap_or(false) {
+            if let Some(p) = combo.get("port").and_then(|x| x.as_u64()) {
+                v.push(p as u16);
+            }
         }
     }
     v
@@ -243,7 +266,11 @@ pub(crate) fn proxy_dir() -> PathBuf {
 // платные записи из него мигрируются и удаляются.
 
 fn paid_channels_dir() -> PathBuf {
-    proxy_dir().join("paid_channels")
+    // Подписки платных каналов живут в данных демона (Тикет 6): он их и пишет
+    // (`/api/paid/:id/create|replace|refresh`), и отдаёт в mihomo.
+    crate::channel_endpoints::daemon_data_dir()
+        .unwrap_or_else(|_| crate::config::get_app_dir().join("proxy-channels"))
+        .join("paid_channels")
 }
 
 fn valid_paid_channel_id(id: &str) -> bool {
@@ -582,10 +609,7 @@ fn paid_channel_create_inner(
         return Err("Имя канала не может быть пустым".into());
     }
     let sub = prepare_subscription_command(input, path, None)?;
-    let meta = sub.meta(None);
-    let id = crate::channels::create_paid_channel(name, |id| {
-        write_paid_channel_storage(id, &sub.yaml, &meta)
-    })?;
+    let id = crate::channels::create_paid_channel_via_daemon(name, input, path)?;
     emit_subscription_log(app, name, &sub, "добавлена");
     Ok(json!({ "id": id, "state": crate::channels::state() }))
 }
@@ -612,9 +636,7 @@ fn paid_channel_replace_inner(
         return Err(format!("канал «{}» не является платным", id));
     }
     let sub = prepare_subscription_command(input, path, Some(id))?;
-    let previous = read_paid_channel_meta(id);
-    let meta = sub.meta(Some(&previous));
-    write_paid_channel_storage(id, &sub.yaml, &meta)?;
+    crate::channels::replace_paid_channel_via_daemon(id, input, path)?;
     crate::stability::reset_on_config_change(id);
     crate::node_stability::reset(id);
     let name = crate::channels::instance_name(id);
@@ -722,11 +744,8 @@ fn create_migrated_paid_channel(base_name: &str, yaml: &str, meta: &Value) -> Re
         } else {
             format!("{} {}", base, n + 1)
         };
-        let yaml_owned = yaml.to_string();
-        let meta_owned = meta.clone();
-        match crate::channels::create_paid_channel(&candidate, |id| {
-            write_paid_channel_storage(id, &yaml_owned, &meta_owned)
-        }) {
+        let _ = meta;
+        match crate::channels::create_paid_channel_via_daemon(&candidate, Some(yaml), None) {
             Ok(id) => return Ok(id),
             Err(e) if e.contains("уже есть") => continue,
             Err(e) => return Err(e),
@@ -784,7 +803,7 @@ fn migrate_paid_channels_inner(app: Option<&AppHandle>) {
                 }
             }
         }
-        if let Err(e) = crate::channels::replace_instance_config(id, json!({})) {
+        if let Err(e) = crate::channels::clear_paid_profile_config(id) {
             emit_log_opt(app, format!("Не удалось очистить старый paid_profile у «{}»: {}", id, e));
         } else {
             crate::stability::reset_on_config_change(id);
@@ -828,10 +847,11 @@ fn migrate_paid_channels_inner(app: Option<&AppHandle>) {
         let old_str = old_paid.to_string_lossy().to_string();
         match prepare_subscription_yaml_file(&old_str) {
             Ok(sub) => {
-                let meta = sub.meta(None);
-                match crate::channels::create_paid_channel(crate::channels::title_of(crate::channels::PAID), |id| {
-                    write_paid_channel_storage(id, &sub.yaml, &meta)
-                }) {
+                match crate::channels::create_paid_channel_via_daemon(
+                    crate::channels::title_of(crate::channels::PAID),
+                    None,
+                    Some(&old_str),
+                ) {
                     Ok(id) => {
                         emit_log_opt(app, format!(
                             "Прежний платный профиль перенесён в канал «{}».",
@@ -2014,61 +2034,63 @@ pub(crate) fn port_alive(port: u16) -> bool {
 /// Честный статус канала для фронта. Мёртвый процесс = не «активен» (§2.2):
 /// mode при этом может оставаться «paid», но running=false — честнее зелёного бейджа.
 pub fn status() -> serde_json::Value {
-    let (mode, has_child, port) = match CHANNEL.lock() {
-        Ok(g) => match g.instances.get(&g.primary) {
-            // is_alive(&self) — единый Win32 путь: живой процесс, а не факт
-            // записи в карте (Adopted без Spawned-Child тоже честно живы).
-            Some(i) => (i.mode.clone(), i.proc.is_alive(), i.port),
-            None => (String::new(), false, PROXY_PORT),
-        },
-        Err(_) => (String::from("off"), false, PROXY_PORT),
-    };
-    // Снимок реестра под локом — и сразу отпускаем: port_alive (TCP-connect
-    // с таймаутом) и чтение channels.json обязаны идти ВНЕ CHANNEL-лока
-    // (22-ответ), иначе статус N ячеек держит глобальный лок N×timeout.
-    let rows: Vec<(String, String, u16, u16, bool)> = match CHANNEL.lock() {
-        Ok(g) => g
-            .instances
-            .iter()
-            .map(|(id, i)| {
-                (
-                    id.clone(),
-                    i.mode.clone(),
-                    i.port,
-                    i.api_port,
-                    i.proc.is_alive(),
-                )
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    let mut rows = rows;
-    if let Ok(g) = COMBOS.lock() {
-        for (id, s) in g.iter() {
-            rows.push((
-                id.clone(),
-                format!("inst:{}", id),
-                s.bound_port(),
-                0,
-                s.is_alive(),
-            ));
-        }
-    }
-    let instances: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, mode, port, api_port, alive)| {
-            json!({
+    // Живые каналы — у демона (Тикет 6): единственный владелец mihomo/combo.
+    let st = daemon_state();
+    let mut instances: Vec<Value> = Vec::new();
+    let mut primary_mode = String::new();
+    let mut primary_port = PROXY_PORT;
+    let mut primary_alive = false;
+    if let Some(map) = st.get("instances").and_then(|m| m.as_object()) {
+        for (id, inst) in map {
+            let running = inst.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+            let port = inst.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let alive = running && port != 0 && port_alive(port);
+            let mode = format!("inst:{}", id);
+            instances.push(json!({
                 "id": id,
-                "kind": crate::channels::instance_kind(&id).unwrap_or_default(),
-                "name": crate::channels::instance_name(&id),
+                "kind": inst.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": crate::channels::instance_name(id),
                 "mode": mode,
                 "port": port,
-                "api_port": api_port,
-                "running": alive && port_alive(port),
-            })
-        })
-        .collect();
-    let port_alive = port_alive(port);
+                "api_port": if port == 0 { 0 } else { crate::channels::api_port(port) },
+                "running": alive,
+            }));
+            if alive && primary_mode.is_empty() {
+                primary_mode = mode;
+                primary_port = port;
+                primary_alive = true;
+            }
+        }
+    }
+    if let Some(combo) = st.get("combo") {
+        if combo.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let port = combo.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let alive = port != 0 && port_alive(port);
+            let id = combo
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::channels::COMBO)
+                .to_string();
+            instances.push(json!({
+                "id": id,
+                "kind": crate::channels::COMBO,
+                "name": crate::channels::instance_name(&id),
+                "mode": format!("inst:{}", id),
+                "port": port,
+                "api_port": 0,
+                "running": alive,
+            }));
+            if alive && primary_mode.is_empty() {
+                primary_mode = format!("inst:{}", id);
+                primary_port = port;
+                primary_alive = true;
+            }
+        }
+    }
+    let mode = primary_mode;
+    let port = primary_port;
+    let port_alive = primary_alive;
+    let has_child = primary_alive;
     // Человеческое имя канала из реестра юзера (id файла / «__wg__» → имя,
     // заданное юзером); «off» и незнакомый id — честная пустота.
     let mode_name = if mode.is_empty() {
@@ -2134,28 +2156,49 @@ pub fn status() -> serde_json::Value {
 /// (инцидент 22.11.26: тест каналов решал «активный» по реестру и ложно
 /// отдавал «МЁРТВ» для не поднятого боевого порта).
 pub fn channel_mode() -> String {
-    CHANNEL
-        .lock()
-        .map(|g| {
-            g.instances
-                .get(&g.primary)
-                .map(|i| i.mode.clone())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+    // Живой режим — первый работающий канал демона (Тикет 6).
+    let st = daemon_state();
+    if let Some(map) = st.get("instances").and_then(|m| m.as_object()) {
+        for (id, inst) in map {
+            let running = inst.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+            let port = inst.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            if running && port != 0 && port_alive(port) {
+                return format!("inst:{}", id);
+            }
+        }
+    }
+    if let Some(combo) = st.get("combo") {
+        if combo.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let id = combo
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::channels::COMBO);
+            return format!("inst:{}", id);
+        }
+    }
+    String::new()
 }
 
 /// Живые каналы сейчас: id-шники инстансов (мульти-инстанс, этап 2).
 /// Релей и фильтр правил сверяются с этим набором, а не с одним primary.
 pub fn live_instance_ids() -> Vec<String> {
-    let mut ids: Vec<String> = CHANNEL
-        .lock()
-        .map(|g| g.instances.keys().cloned().collect())
-        .unwrap_or_default();
-    if let Ok(g) = COMBOS.lock() {
-        for id in g.keys() {
-            if !ids.iter().any(|x| x == id) {
+    let st = daemon_state();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(map) = st.get("instances").and_then(|m| m.as_object()) {
+        for (id, inst) in map {
+            let running = inst.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+            let port = inst.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            if running && port != 0 && port_alive(port) {
                 ids.push(id.clone());
+            }
+        }
+    }
+    if let Some(combo) = st.get("combo") {
+        if combo.get("alive").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(id) = combo.get("id").and_then(|v| v.as_str()) {
+                if !ids.iter().any(|x| x == id) {
+                    ids.push(id.to_string());
+                }
             }
         }
     }
@@ -2164,69 +2207,65 @@ pub fn live_instance_ids() -> Vec<String> {
 
 /// Есть ли живой ПРОКСИ-инстанс (DPI-канал инстанс не создаёт — он не proxy).
 pub fn has_live_proxy_instance() -> bool {
-    let has_mihomo = CHANNEL.lock().map(|g| !g.instances.is_empty()).unwrap_or(false);
-    let has_combo = COMBOS.lock().map(|g| !g.is_empty()).unwrap_or(false);
-    has_mihomo || has_combo
+    !live_instance_ids().is_empty()
 }
 
 /// Публичный снимок состояния live combo-канала (для карточки UI/диагностики).
+/// Живой combo — у демона (`GET /api/state` → `combo`), локального сервера нет.
 pub fn combo_status(id: &str) -> Value {
-    let Ok(g) = COMBOS.lock() else {
+    let st = daemon_state();
+    let Some(combo) = st.get("combo").filter(|v| !v.is_null()) else {
         return Value::Null;
     };
-    let Some(server) = g.get(id) else {
+    let alive = combo.get("alive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let port = combo.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let matches = port != 0 && port_alive(port);
+    // Демон держит ОДИН combo-сервер: чужой id честно отдаёт «не запущен».
+    let combo_id = combo
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(crate::channels::COMBO);
+    if combo_id != id && !matches {
         return Value::Null;
-    };
-    let stats = server.stats();
+    }
     json!({
-        "running": server.is_alive(),
-        "port": server.bound_port(),
-        "members": server.members(),
-        "last_active_member": server.last_active_member(),
-        "unavailable": server.unavailable_details(),
-        "fatal_error": server.fatal_error(),
-        "active_sessions": stats.active_sessions,
-        "tcp_connections": stats.tcp_connections,
-        "udp_associations": stats.udp_associations,
-        "udp_frag_dropped": stats.udp_frag_dropped,
-        "udp_malformed_dropped": stats.udp_malformed_dropped,
-        "dropped_over_limit": stats.dropped_over_limit,
+        "running": alive && matches,
+        "port": port,
+        "members": combo.get("members").cloned().unwrap_or_else(|| json!([])),
+        "last_active_member": combo.get("last_active_member").cloned().unwrap_or(Value::Null),
+        "unavailable": combo.get("unavailable").cloned().unwrap_or_else(|| json!([])),
+        "fatal_error": combo.get("fatal_error").cloned().unwrap_or(Value::Null),
+        "active_sessions": combo.get("active_sessions").cloned().unwrap_or(json!(0)),
+        "tcp_connections": combo.get("tcp_connections").cloned().unwrap_or(json!(0)),
+        "udp_associations": combo.get("udp_associations").cloned().unwrap_or(json!(0)),
+        "dropped_over_limit": combo.get("dropped_over_limit").cloned().unwrap_or(json!(0)),
     })
 }
 
-/// Hot-update состава участников живого combo (без рестарта listener'а и
-/// разрыва существующих сессий). Если канал не поднят — тихо Ok: новый состав
+/// Hot-update состава участников живого combo: у демона
+/// (`PUT /api/channels/:id/members`). Если канал не поднят — Ok: новый состав
 /// уже сохранён в channels.json и применится при следующем включении.
 pub fn combo_update_members(id: &str, members: &[String]) -> Result<(), String> {
-    let Ok(g) = COMBOS.lock() else {
-        return Err("реестр combo повреждён".into());
-    };
-    if let Some(server) = g.get(id) {
-        server.set_members(members.to_vec());
-    }
+    crate::channels::daemon()?.set_members(id, members)?;
     Ok(())
 }
 
 /// API-порт платного инстанса (paid_countries/reserve): если платный не поднят —
 /// честно боевой 9097, чтобы методы не падали раньше проверки port_alive.
 pub fn paid_api_port() -> u16 {
-    match CHANNEL.lock() {
-        Ok(g) => g
-            .instances
-            .get(crate::channels::PAID)
-            .map(|i| i.api_port)
-            .or_else(|| {
-                g.instances
-                    .iter()
-                    .find(|(id, _)| {
-                        crate::channels::instance_kind(id).as_deref()
-                            == Some(crate::channels::PAID)
-                    })
-                    .map(|(_, i)| i.api_port)
-            })
-            .unwrap_or(API_PORT),
-        Err(_) => API_PORT,
+    let st = daemon_state();
+    if let Some(map) = st.get("instances").and_then(|m| m.as_object()) {
+        for (id, inst) in map {
+            let kind = inst.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind != crate::channels::PAID {
+                continue;
+            }
+            if let Some(p) = inst.get("port").and_then(|v| v.as_u64()) {
+                return crate::channels::api_port(p as u16);
+            }
+        }
     }
+    API_PORT
 }
 
 /// API-порт платной ячейки по id: сначала живой инстанс, потом реестр
@@ -2449,25 +2488,13 @@ fn kill_koala(app: &AppHandle) {
 /// через OwnedProcess::terminate (Adopted умирает по (pid, creation_time),
 /// taskkill по имени добивает остальное).
 fn kill_mihomo_any() {
-    // Sidecar прежнего канала (aether Psiphon) гасим первее ядра — висячий
-    // aether держал бы datastore и socks-порт следующего запуска.
+    // Ядрами mihomo владеет демон (Тикет 6): убивать их «по имени» из desktop
+    // нельзя — это гасило бы каналы King Orch. Остался только sidecar Psiphon,
+    // который живёт вместе с desktop-GUI.
     crate::psiphon::stop_sidecar();
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", MIHOMO_EXE])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    // Все инстансы погибли вместе с именем процесса: карта чистится, handle
-    // закрывается (зомби-дескриптор не копится).
-    if let Ok(mut g) = CHANNEL.lock() {
-        for (id, mut inst) in g.instances.drain() {
-            inst.proc.terminate();
-            crate::proc_own::remove_instance(&id);
-        }
-        g.primary = String::new();
-    }
 }
 
-/// Остановка канала (без убийства по имени — только наш процесс). Для «off».
+/// Остановка всех каналов (для «off»): демон гасит свои ядра, desktop — DPI.
 fn stop_channel(app: Option<&AppHandle>) -> bool {
     GUARD_ON.store(false, Ordering::SeqCst);
     crate::reserve::stop_all_guards();
@@ -2475,43 +2502,36 @@ fn stop_channel(app: Option<&AppHandle>) -> bool {
     crate::warp::WARP_GUARD_ON.store(false, Ordering::SeqCst);
     guard_owner_clear();
     crate::psiphon::stop_sidecar(); // sidecar Psiphon умирает вместе с каналом
-    let combos: Vec<(String, std::sync::Arc<crate::combo_socks::ComboServer>)> = COMBOS
-        .lock()
-        .map(|mut g| g.drain().collect())
-        .unwrap_or_default();
-    for (id, server) in combos {
-        if let Err(e) = server.stop() {
-            log::warn!("[combo] stop «{}»: {}", id, e);
-        }
-    }
-    let had_child = if let Ok(mut g) = CHANNEL.lock() {
-        let had = !g.instances.is_empty();
-        for (id, mut inst) in g.instances.drain() {
-            let was_alive = inst.proc.is_alive();
-            inst.proc.terminate();
-            crate::proc_own::remove_instance(&id);
-            if was_alive {
-                if let Some(a) = app {
-                    emit_log(a, "Процесс mihomo остановлен.".into());
+    let mut had_child = false;
+    match crate::channels::daemon() {
+        Ok(d) => {
+            for id in live_instance_ids() {
+                match d.stop_channel(&id) {
+                    Ok(_) => had_child = true,
+                    Err(e) => log::warn!("[Канал] демон не остановил «{}»: {}", id, e),
                 }
             }
         }
-        g.primary = String::new();
-        had
-    } else {
-        false
-    };
+        Err(e) => log::warn!("[Канал] демон недоступен при остановке каналов: {}", e),
+    }
+    if crate::dpi_channel::owns_transport() {
+        if let Err(e) = crate::dpi_channel::stop_bounded() {
+            log::warn!("[DPI] остановка при выключении: {}", e);
+        }
+        crate::channels::set_dpi_enabled_flag(false);
+        had_child = true;
+    }
+    if had_child {
+        if let Some(a) = app {
+            emit_log(a, "Каналы остановлены.".into());
+        }
+    }
     had_child
 }
 
-/// Выход из приложения (09-ответ Блок 1.1): mihomo-ядра каналов НЕ убиваем —
-/// они переживают закрытие GUI, следующая GUI усыновит их при старте. Только
-/// останавливаем гарды здоровья (они крутились бы на мёртвую GUI) и фиксируем
-/// live_state для усыновления. Исключение — psiphon: aether-sidecar умирает
-/// kill-on-close вместе с GUI (TreeChild, psiphon.rs), поэтому mihomo psiphon
-/// без sidecar — мёртвый порт; гасим его здесь, чтобы следующая GUI не
-/// усыновляла его и не блокировалась на 40с в start_sidecar. Явное «Выключить»
-/// канала — это stop_instance/stop_channel, а не этот путь.
+/// Выход из приложения: каналы принадлежат демону и ПЕРЕЖИВАЮТ закрытие GUI
+/// (Тикет 6). Останавливаем только локальные ресурсы desktop'а: гарды/проберы,
+/// DPI-движок (winws) и sidecar Psiphon (kill-on-close вместе с GUI).
 pub fn shutdown_for_exit() {
     GUARD_ON.store(false, Ordering::SeqCst);
     crate::reserve::stop_all_guards();
@@ -2522,32 +2542,17 @@ pub fn shutdown_for_exit() {
     crate::stability::save_now();
     crate::node_stability::save_now();
     guard_owner_clear();
-    let mut stopped_psiphon = false;
-    if let Ok(mut g) = CHANNEL.lock() {
-        if let Some(mut inst) = g.instances.remove(crate::channels::PSIPHON) {
-            inst.proc.terminate();
-            crate::proc_own::remove_instance(crate::channels::PSIPHON);
-            stopped_psiphon = true;
+    crate::psiphon::stop_sidecar();
+    if crate::dpi_channel::owns_transport() {
+        if let Err(e) = crate::dpi_channel::stop_bounded() {
+            log::warn!("[DPI] остановка при выходе: {}", e);
         }
-        if g.primary == crate::channels::PSIPHON {
-            g.primary = g.instances.keys().next().cloned().unwrap_or_default();
-        }
+        crate::channels::set_dpi_enabled_flag(false);
     }
-    if stopped_psiphon {
-        crate::psiphon::stop_sidecar();
+    // Исключения перехватчика снимаем: фильтр не должен висеть на мёртвой GUI.
+    if let Err(e) = refresh_channel_exclude() {
+        log::warn!("[Канал] снятие исключений перехватчика при выходе: {}", e);
     }
-    // Combo-listener'ы живут только внутри GUI: закрытие окна их гасит
-    // (участники-mihomo при этом НЕ трогаются и усыновляются следующей GUI).
-    let combos: Vec<(String, std::sync::Arc<crate::combo_socks::ComboServer>)> = COMBOS
-        .lock()
-        .map(|mut g| g.drain().collect())
-        .unwrap_or_default();
-    for (id, server) in combos {
-        if let Err(e) = server.stop() {
-            log::warn!("[combo] shutdown stop «{}»: {}", id, e);
-        }
-    }
-    save_live_state_from_table();
 }
 
 /// Порты в тексте конфига: меняются ТОЛЬКО top-level `mixed-port` и
@@ -2611,150 +2616,6 @@ fn patch_instance_ports(text: &str, port: u16, api_port: u16) -> String {
 /// (bbolt держит эксклюзивную блокировку) — каталог на канал обязателен.
 pub(crate) fn instance_dir(id: &str) -> PathBuf {
     proxy_dir().join("instances").join(id)
-}
-
-/// Скопировать верхнеуровневые файлы proxy_dir в каталог инстанса (провайдеры,
-/// geo-файлы). mtime переносится fs::copy — сравнение размер+дата решает.
-fn sync_instance_files(dir: &PathBuf) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("не создать {}: {}", dir.display(), e))?;
-    let src = proxy_dir();
-    let entries = std::fs::read_dir(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let dst = dir.join(&name);
-        let need = match (std::fs::metadata(&dst), std::fs::metadata(&path)) {
-            (Ok(a), Ok(b)) => a.len() != b.len() || a.modified().ok() != b.modified().ok(),
-            _ => true,
-        };
-        if need {
-            std::fs::copy(&path, &dst)
-                .map_err(|e| format!("не копировать {} → {}: {}", path.display(), dst.display(), e))?;
-        }
-    }
-    Ok(())
-}
-
-/// Старт mihomo-ИНСТАНСА канала: свой порт, API-порт и каталог. Ребёнок
-/// кладётся в карту инстансов по id канала.
-fn start_mihomo(
-    app: &AppHandle,
-    id: &str,
-    config_path: &PathBuf,
-    port: u16,
-    api_port: u16,
-) -> Result<(), String> {
-    // Runtime-копия (AppData/runtime): боевой mihomo не лочит exe в бандле/
-    // папке сборки — запущенный канал не мешает ни пересборке, ни обновлению
-    // (инцидент 22.11.26: три случая os error 32 из-за процессов из release/bin).
-    let mihomo_path = process::runtime_file(MIHOMO_EXE)?;
-    let work_dir = instance_dir(id);
-    sync_instance_files(&work_dir)?;
-
-    // Конфиг инстанса: исходник + порты этого инстанса (patch_instance_ports).
-    let text = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("конфиг {} не прочитан: {}", config_path.display(), e))?;
-    let inst_config = work_dir.join("instance.yaml");
-    std::fs::write(&inst_config, patch_instance_ports(&text, port, api_port))
-        .map_err(|e| format!("не записать {}: {}", inst_config.display(), e))?;
-
-    // Изолированный спавн (23.12.26): mihomo переживает GUI по контракту,
-    // поэтому не должен наследовать inheritable-хэндлы релея (stale UDP 58001).
-    let mihomo_args: Vec<std::ffi::OsString> = vec![
-        std::ffi::OsString::from("-d"),
-        work_dir.clone().into_os_string(),
-        std::ffi::OsString::from("-f"),
-        inst_config.clone().into_os_string(),
-    ];
-    let mut child = crate::win_spawn::spawn_isolated(
-        &mihomo_path,
-        &mihomo_args,
-        Some(&work_dir),
-        CREATE_NO_WINDOW,
-        crate::win_spawn::StdioPolicy::Piped {
-            capture_stdout: true,
-            capture_stderr: true,
-        },
-    )
-    .map_err(|e| format!("Ошибка запуска {}: {}", MIHOMO_EXE, e))?;
-
-    emit_log(app, format!("mihomo запущен (PID {}, конфиг {})", child.id(), config_path.display()));
-
-    // stdout/stderr ядра → вкладка «Логи» (§2.5), как у winws.
-    let app_out = app.clone();
-    if let Some(out) = child.take_stdout() {
-        thread::spawn(move || {
-            use std::io::{BufRead, BufReader};
-            for line in BufReader::new(out).lines().flatten() {
-                let _ = app_out.emit("log", format!("[mihomo] {}", line));
-            }
-        });
-    }
-    let app_err = app.clone();
-    if let Some(err) = child.take_stderr() {
-        thread::spawn(move || {
-            use std::io::{BufRead, BufReader};
-            for line in BufReader::new(err).lines().flatten() {
-                let _ = app_err.emit("log", format!("[mihomo ERROR] {}", line));
-            }
-        });
-    }
-
-    // Ожидание порта до 10с: старт ядра <1с, но правило модифицирует провайдеры —
-    // запас времени на их загрузку (медленная машина не должна дать ложный отказ).
-    let mut up = false;
-    for _ in 0..20 {
-        if port_alive(port) {
-            up = true;
-            break;
-        }
-        // Мёртвый ребёнок дальше ждать бессмысленно — честная ошибка сейчас.
-        if let Ok(Some(_)) = child.try_wait() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    if !up {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "Порт {} не поднялся за 10с — смотри логи mihomo во вкладке «Логи»",
-            port
-        ));
-    }
-    emit_log(app, format!("Канал жив: порт {} принимает соединения.", port));
-
-    if let Ok(mut g) = CHANNEL.lock() {
-        // Прежний владелец этого id обязан умереть ДО перезаписи (09 Блок
-        // 1.2): иначе старый Adopted/Spawned остался бы сиротой на тех же
-        // портах и каталоге -d.
-        if let Some(old) = g.instances.get_mut(id) {
-            old.proc.terminate();
-        }
-        let entry = g.instances.entry(id.to_string()).or_insert_with(|| InstanceState {
-            proc: OwnedProcess::Adopted { pid: 0, creation_time: 0 },
-            mode: String::new(),
-            port,
-            api_port,
-            dir: work_dir.clone(),
-        });
-        entry.proc = OwnedProcess::Spawned(child);
-        entry.port = port;
-        entry.api_port = api_port;
-        entry.dir = work_dir.clone();
-    }
-    // Реестр для усыновления следующей GUI (09 Блок 1.3): mode ставит
-    // set_primary вызывающая сторона; здесь — процесс+порты, без mode
-    // усыновление само подставит paid_profile/__<id>__ ниже.
-    ensure_exit_watcher(app);
-    save_live_state_from_table();
-    Ok(())
 }
 
 /// Чистый патч строк yaml-профиля (тестируемый без ФС; инвариант proxy-only).
@@ -2886,252 +2747,33 @@ fn set_primary(id: &str, mode: &str) {
         g.primary = id.to_string();
     }
 }
-
-/// Снимок живой таблицы в live_state.json (09: усыновление при следующем
-/// старте GUI). Пишется при успешном старте ядра, усыновлении и штатном
-/// закрытии окна — реестр всегда отражает реально поднятые процессы.
-pub fn save_live_state_from_table() {
-    let mut st = crate::proc_own::load_live_state();
-    let mut rows: Vec<crate::proc_own::LiveInstance> = Vec::new();
-    if let Ok(g) = CHANNEL.lock() {
-        for (id, inst) in g.instances.iter() {
-            if inst.proc.is_alive() {
-                rows.push(crate::proc_own::LiveInstance {
-                    id: id.clone(),
-                    mode: inst.mode.clone(),
-                    port: inst.port,
-                    api_port: inst.api_port,
-                    pid: inst.proc.pid(),
-                    creation_time: inst.proc.creation_time(),
-                });
-            }
-        }
-    }
-    st.instances = rows;
-    crate::proc_own::save_live_state(&st);
-}
-
-/// Метка «усыновлённый (переживший прошлую GUI) инстанс» для лога/диагностики:
-/// в карте живёт как обычный InstanceState с OwnedProcess::Adopted.
-fn is_adopted(proc: &OwnedProcess) -> bool {
-    matches!(proc, OwnedProcess::Adopted { .. })
-}
-
-/// Порты инстанса из его instance.yaml (усыновление, когда live_state пуст
-/// или запись устарела): mixed-port / external-controller. Значения
-/// валидируются диапазоном; битый файл — None (вызывающий возьмёт дефолт).
-fn ports_from_instance_yaml(id: &str) -> Option<(u16, u16)> {
-    let text = std::fs::read_to_string(instance_dir(id).join("instance.yaml")).ok()?;
-    let value: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
-    let port = value.get("mixed-port")?.as_i64()?;
-    let api = value
-        .get("external-controller")?
-        .as_str()?
-        .rsplit(':')
-        .next()?
-        .parse::<u16>()
-        .ok()?;
-    if (1..=65535).contains(&port) && api != 0 {
-        Some((port as u16, api))
-    } else {
-        None
-    }
-}
-
-/// Усыновление живых mihomo-инстансов при старте GUI (09-ответ Блок 1.3):
-/// процессы из ТОЧНОГО runtime-пути, с `-d …/instances/<id>` в командной
-/// строке и живым смешанным портом, записываются в карту как Adopted —
-/// GUI не перезапускает ядро (связь на 7897 не рвётся), а сразу показывает
-/// канал зелёным. Чужие mihomo (Koala, ручные запуски из других папок)
-/// никогда не усыновляются: путь не совпадает строго.
-///
-/// Гарды здоровья перезапускаются как при обычном включении. Флаги
-/// channels.json синхронизируются: усыновлённые → enabled=true,
-/// отсутствующие mihomo-каналы → enabled=false (DPI не трогаем — его
-/// восстанавливает dpi_channel::restore_on_startup).
-/// Запись live_state доверяем только процессу с тем же (pid, creation_time):
-/// id сам по себе не защищает от ручного рестарта/переиспользования PID.
-fn live_row_matches(
-    row: &crate::proc_own::LiveInstance,
-    pid: u32,
-    creation_time: u64,
-) -> bool {
-    creation_time != 0 && row.pid == pid && row.creation_time == creation_time
-}
-
+/// Стартовое «усыновление» каналов (Тикет 6): ядра теперь живут в демоне
+/// `proxy-channels-daemon` и переживают закрытие GUI, поэтому desktop ничего
+/// не сканирует и не усыновляет — он читает GET /api/state демона, поднимает
+/// свои локальные гарды (резерв/WARP-сторожа, psiphon-sidecar, пробер
+/// стабильности платного канала) и пересобирает channel-exclude.
 pub fn adopt_live_instances(app: &AppHandle) {
-    use sysinfo::System;
     ensure_exit_watcher(app);
-    let expected_exe = process::runtime_dir().join(MIHOMO_EXE);
-    let mut sys = System::new_all();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
-
-    // live_state даёт справочные mode/порты прошлого запуска; cmdline —
-    // источник истины по id инстанса (каталог -d). Используем запись только
-    // при совпадении (pid, creation_time) — иначе берём instance.yaml/дефолт.
-    let live = crate::proc_own::load_live_state();
-    let live_by_id: std::collections::HashMap<&str, &crate::proc_own::LiveInstance> =
-        live.instances.iter().map(|i| (i.id.as_str(), i)).collect();
-
-    let mut adopted: Vec<String> = Vec::new();
-    let mut adopted_rows: Vec<(String, u32, u64)> = Vec::new();
-    for process in sys.processes().values() {
-        let exe = process.exe();
-        if !crate::proc_own::exe_path_matches(exe.as_deref(), &expected_exe) {
-            let is_mihomo = exe
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(MIHOMO_EXE))
-                .unwrap_or(false);
-            if is_mihomo {
-                emit_log(
-                    app,
-                    format!(
-                        "[adopt] mihomo.exe PID {} пропущен: путь {} не совпадает с runtime {}",
-                        process.pid().as_u32(),
-                        exe.map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "<недоступен>".to_string()),
-                        expected_exe.display()
-                    ),
-                );
-            }
-            continue;
-        }
-        let args: Vec<String> = process
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
-        let pid = process.pid().as_u32();
-        let Some(id) = crate::proc_own::parse_instance_id_from_args(&args) else {
-            emit_log(
-                app,
-                format!(
-                    "[adopt] runtime mihomo PID {} пропущен: в командной строке нет -d .../instances/<id>",
-                    pid
-                ),
-            );
-            continue;
-        };
-        if crate::channels::instance_kind(&id).is_none() || id == crate::channels::DPI {
-            emit_log(
-                app,
-                format!(
-                    "[adopt] runtime mihomo PID {} пропущен: id «{}» не является mihomo-каналом",
-                    pid, id
-                ),
-            );
-            continue;
-        }
-        let creation_time = crate::proc_own::proc_creation_time(pid).unwrap_or(0);
-        let matched_live = live_by_id
-            .get(id.as_str())
-            .copied()
-            .filter(|row| live_row_matches(row, pid, creation_time));
-
-        // Порты: live_state (только при совпадении pid+ct) → instance.yaml → дефолт.
-        let (mut port, mut api_port) = match matched_live {
-            Some(row) if row.port != 0 => (row.port, row.api_port),
-            _ => match ports_from_instance_yaml(&id) {
-                Some(pair) => pair,
-                None => {
-                    let p = crate::channels::port_of(&id)
-                        .unwrap_or_else(|| crate::channels::default_port(&id));
-                    (p, crate::channels::api_port(p))
-                }
-            },
-        };
-        if port == 0 {
-            port = crate::channels::port_of(&id)
-                .unwrap_or_else(|| crate::channels::default_port(&id));
-        }
-        if api_port == 0 {
-            api_port = crate::channels::api_port(port);
-        }
-        if !port_alive(port) {
-            emit_log(
-                app,
-                format!(
-                    "[adopt] runtime mihomo «{}» (PID {}) найден, но порт {} не отвечает — не усыновляю",
-                    id, pid, port
-                ),
-            );
-            continue;
-        }
-
-        let mode = mode_for_adopted(&id, matched_live);
-        let state = InstanceState {
-            proc: OwnedProcess::Adopted { pid, creation_time },
-            mode: mode.clone(),
-            port,
-            api_port,
-            dir: instance_dir(&id),
-        };
-        let mut replaced_old: Option<InstanceState> = None;
-        {
-            let mut g = CHANNEL.lock().expect("CHANNEL poisoned");
-            replaced_old = g.instances.insert(id.clone(), state);
-            if g.primary.is_empty() {
-                g.primary = id.clone();
-            }
-        }
-        // Прежний владелец этого id (тот же процесс при двойом скане) —
-        // усыновляем НОВЫЙ Adopted, старый обязан умереть, иначе два ядра
-        // на одном -d/портах. При старте GUI карта пуста — это чистый путь.
-        if let Some(mut old) = replaced_old {
-            old.proc.terminate();
-        }
-        crate::proc_own::record_instance(crate::proc_own::LiveInstance {
-            id: id.clone(),
-            mode: mode.clone(),
-            port,
-            api_port,
-            pid,
-            creation_time,
-        });
+    let ids = live_instance_ids();
+    for id in &ids {
+        let port = instance_port(id).unwrap_or(0);
         emit_log(
             app,
             format!(
-                "[adopt] канал «{}» усыновлён (runtime mihomo PID {}, порт {}, api {}) — процесс НЕ перезапускался",
-                id, pid, port, api_port
+                "[adopt] канал «{}» уже поднят демоном (порт {}) — GUI ядро не перезапускает",
+                id, port
             ),
         );
-        adopted.push(id.clone());
-        adopted_rows.push((id, pid, creation_time));
-    }
-
-    // Сверка прошлого live_state с реально усыновлёнными: каждый пропавший
-    // канал — явная строка в лог (причина видна без сниффера и догадок).
-    for row in &live.instances {
-        let found = adopted_rows.iter().any(|(id, pid, ct)| {
-            *id == row.id
-                && *pid == row.pid
-                && (*ct == row.creation_time || *ct == 0)
-        });
-        if !found {
-            emit_log(
-                app,
-                format!(
-                    "[adopt] канал «{}» (PID {}, порт {}) из live_state.json не найден — завершился вне GUI",
-                    row.id, row.pid, row.port
-                ),
-            );
-        }
-    }
-
-    // Гарды здоровья — как при обычном включении (по KIND ячейки).
-    for id in &adopted {
         let kind = crate::channels::instance_kind(id).unwrap_or_default();
         match kind.as_str() {
-            crate::channels::WG => {
-                crate::reserve::start_guard_for(app.clone(), id);
-            }
+            crate::channels::WG => crate::reserve::start_guard_for(app.clone(), id),
             crate::channels::WARP | crate::channels::AWG | crate::channels::PAWG
             | crate::channels::PSIPHON => {
                 guard_owner_add(id);
                 crate::warp_ops::start_guard_for(app.clone(), id);
-                // Psiphon: aether-sidecar прошлая GUI унесла kill-on-close'ом
-                // (TreeChild, psiphon.rs); mihomo усыновлён,
-                // поднимаем НОВЫЙ sidecar, иначе порт жив, а туннеля нет.
+                // Psiphon: aether-sidecar живёт у desktop (kill-on-close),
+                // ядро — у демона. Поднимаем НОВЫЙ sidecar, иначе порт жив,
+                // а туннеля нет.
                 if kind == crate::channels::PSIPHON {
                     if let Err(e) = crate::psiphon::start_sidecar(app) {
                         emit_log(app, format!("[adopt] psiphon sidecar не поднялся: {}", e));
@@ -3139,75 +2781,20 @@ pub fn adopt_live_instances(app: &AppHandle) {
                 }
             }
             // Платный канал: гарда нет — поднимаем пробер стабильности заново.
-            crate::channels::PAID => {
-                crate::stability::start_prober(app, id);
-            }
+            crate::channels::PAID => crate::stability::start_prober(app, id),
             _ => {}
         }
     }
-
-    // Синхронизация channels.json: живые усыновлённые → enabled, отсутствующие
-    // mihomo-каналы → выключены (DPI — отдельно). Читаем→правим→пишем под
-    // тем же локом транзакций, что и channels::enable.
-    if let Ok(_tx) = crate::channels::channel_config_tx() {
-        let mut st = crate::channels::load_state();
-        for iid in crate::channels::instance_ids(&st) {
-            if iid == crate::channels::DPI {
-                continue;
-            }
-            // Combo — in-process listener, его нельзя «усыновить» после рестарта:
-            // флаг enabled сохраняем, чтобы restore_enabled_combos поднял его заново.
-            let kind = st
-                .get("instances")
-                .and_then(|m| m.get(&iid))
-                .and_then(|i| i.get("kind"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if kind == crate::channels::COMBO {
-                continue;
-            }
-            let on = adopted.iter().any(|a| *a == iid);
-            if let Some(entry) = st.get_mut("instances").and_then(|m| m.get_mut(&iid)) {
-                entry["enabled"] = json!(on);
-            }
-        }
-        if let Err(e) = crate::channels::save_state(&st) {
-            emit_log(app, format!("[adopt] channels.json не синхронизирован: {}", e));
-        }
-    }
-
     if let Err(e) = refresh_channel_exclude() {
         emit_log(app, format!("[adopt] channel-exclude не пересобран: {}", e));
     }
-    // Чистим live_state.json от мёртвых PID (winws save не трогает) — иначе
-    // следующая сверка снова логировала бы призраков.
-    save_live_state_from_table();
-    if !adopted.is_empty() {
+    if ids.is_empty() {
+        emit_log(app, String::from("[adopt] демон не держит ни одного канала"));
+    } else {
         emit_log(
             app,
-            format!("[adopt] усыновлено каналов: {} ({})", adopted.len(), adopted.join(", ")),
+            format!("[adopt] каналов у демона: {} ({})", ids.len(), ids.join(", ")),
         );
-    }
-}
-
-/// Mode усыновлённого инстанса: live_state.mode → привязка ячейки из реестра
-/// (mode_for_instance: paid → профиль, остальные → "__<id>__").
-fn mode_for_adopted(id: &str, live: Option<&crate::proc_own::LiveInstance>) -> String {
-    if let Some(row) = live {
-        if !row.mode.is_empty() {
-            return row.mode.clone();
-        }
-    }
-    match crate::channels::instance_kind(id) {
-        Some(kind) => {
-            let mode = mode_for_instance(id, &kind);
-            if mode.is_empty() {
-                format!("__{}__", id)
-            } else {
-                mode
-            }
-        }
-        None => format!("__{}__", id),
     }
 }
 
@@ -3225,18 +2812,16 @@ fn apply_channel_exclude(app: &AppHandle, config_text: &str) {
 
 /// Активный канал («off», если ничего не включено) для health-guard'ов.
 /// PAC использует канонический id через channels::id_of_live_mode.
+/// Живые каналы — у демона (Тикет 6): спрашиваем GET /api/state, а не
+/// локальную таблицу, которая после переезда всегда пуста.
 pub fn active_channel_id() -> String {
-    match CHANNEL.lock() {
-        Ok(g) => {
-            let empty = g.primary.is_empty();
-            let mode = if empty {
-                String::new()
-            } else {
-                g.instances.get(&g.primary).map(|i| i.mode.clone()).unwrap_or_default()
-            };
-            if mode.is_empty() { String::from("off") } else { mode }
-        }
-        Err(_) => String::from("off"),
+    let live = live_instance_ids();
+    let Some(id) = live.first() else {
+        return String::from("off");
+    };
+    match crate::channels::instance_kind(id) {
+        Some(kind) if !kind.is_empty() => kind,
+        _ => id.clone(),
     }
 }
 
@@ -3339,72 +2924,62 @@ fn mode_for_instance(id: &str, kind: &str) -> String {
     }
 }
 
-/// Живая конфигурация канала для restart_instance: mode-строка инстанса.
-/// По id: встроенный тип = "__<id>__", paid = «__paid__» не бывает — paid инстанс
-/// хранит mode = id yaml-файла.
-fn instance_mode(id: &str) -> Option<String> {
-    if let Ok(g) = CHANNEL.lock() {
-        if let Some(i) = g.instances.get(id) {
-            return Some(if i.mode.is_empty() {
-                format!("__{}__", id)
-            } else {
-                i.mode.clone()
-            });
-        }
-    }
-    None
-}
-
 /// Перезапуск ОДНОГО инстанса гардом (reserve/warp_ops): тот же mode,
 /// тот же порт, только свой ребёнок. Чужие инстансы не трогаем —
 /// критично для мульти-инстанса (канал юзера живёт на том же хосте).
 pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
-    let mode = instance_mode(id)
-        .ok_or_else(|| format!("инстанс «{}» не поднят — рестарт невозможен", id))?;
     let kind = crate::channels::instance_kind(id)
         .ok_or_else(|| format!("неизвестный канал «{}»", id))?;
-    if kind == crate::channels::COMBO {
+    if kind == crate::channels::DPI {
         stop_instance(app, id)?;
         return channel_enable_id(app, id, true);
     }
-    // Вид решает генератор (мульти-ячейки: у каждой свои креды/профиль).
+    // Профиль ячейки готовим там, где его читает демон (Тикет 6):
+    // instance_dir и генераторы смотрят в данные демона.
     let st = crate::channels::load_state();
-    let config_path = match kind.as_str() {
+    match kind.as_str() {
         crate::channels::WG => {
-            // Связка ячейки: креды из config.wg_creds → reserve.yaml ячейки.
             let creds = crate::channels::instance_config_in(&st, id, "wg_creds");
             let out = instance_dir(id).join("reserve.yaml");
             crate::reserve::generate_reserve_config_for(&creds, &out)?;
-            validate_reserve_config_at(&out)?
+            validate_reserve_config_at(&out)?;
         }
         crate::channels::WARP => {
             crate::warp::generate_warp_config()?;
-            crate::warp::validate_warp_config()?
+            crate::warp::validate_warp_config()?;
         }
         crate::channels::AWG => {
             crate::awg_config::generate_awg_config()?;
-            crate::awg_config::validate_awg_config()?
+            crate::awg_config::validate_awg_config()?;
         }
         crate::channels::PAWG => {
             let creds = crate::channels::instance_config_in(&st, id, "wg_creds");
             let out = instance_dir(id).join("pawg.yaml");
             crate::awg_config::generate_pawg_config_for(&creds, &out)?;
-            crate::awg_config::validate_pawg_config_at(&out)?
+            crate::awg_config::validate_pawg_config_at(&out)?;
         }
         crate::channels::PSIPHON => {
             crate::psiphon::generate_psiphon_config()?;
-            crate::psiphon::validate_psiphon_config()?
+            crate::psiphon::validate_psiphon_config()?;
         }
-        crate::channels::PAID => generate_paid_config_for(id)?,
+        crate::channels::PAID => {
+            let _ = generate_paid_config_for(id)?;
+        }
+        crate::channels::COMBO => {}
         _ => return Err(format!("неизвестный канал «{}»", id)),
-    };
-    let (port, api_port) = match (instance_port(id), instance_api_port(id)) {
-        (Some(p), Some(a)) => (p, a),
-        _ => (PROXY_PORT, API_PORT),
-    };
-    start_mihomo(app, id, &config_path, port, api_port)?;
-    set_primary(id, &mode);
-    Ok(format!("инстанс «{}» перезапущен (порт {}).", id, port))
+    }
+    // Ядро гасит и поднимает демон — единственный владелец (Тикет 6).
+    let d = crate::channels::daemon()?;
+    if let Err(e) = d.stop_channel(id) {
+        log::warn!("[Канал] демон не остановил «{}» перед рестартом: {}", id, e);
+    }
+    let resp = d.start_channel(id)?;
+    let port = resp
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| instance_port(id).map(|p| p as u64))
+        .unwrap_or(0);
+    Ok(format!("инстанс «{}» перезапущен демоном (порт {}).", id, port))
 }
 
 /// Выключение ОДНОГО инстанса канала (этап 2): свой ребёнок + его конфиг/
@@ -3413,62 +2988,29 @@ pub fn restart_instance(app: &AppHandle, id: &str) -> Result<String, String> {
 pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     // Пробер стабильности не должен крутиться на выключенной ячейке.
     crate::stability::stop_prober(id);
-    if crate::channels::instance_kind(id).as_deref() == Some(crate::channels::COMBO) {
-        let server = COMBOS.lock().ok().and_then(|mut g| g.remove(id));
-        let mut stop_error: Option<String> = None;
-        if let Some(server) = server {
-            if let Err(e) = server.stop() {
-                stop_error = Some(e);
-            }
-        }
-        if let Err(e) = crate::app_capture::stop_channel(id) {
-            emit_log(
-                app,
-                format!("[ROUTING] перехват combo «{}» не остановлен полностью: {}", id, e),
-            );
-        }
-        let _ = refresh_channel_exclude();
-        return match stop_error {
-            Some(e) => Ok(format!(
-                "Combo-канал «{}» выключен, но сессии не завершились за {}с: {}",
-                id,
-                crate::combo_socks::SHUTDOWN_WAIT.as_secs(),
-                e
-            )),
-            None => Ok(format!("Combo-канал «{}» выключен.", id)),
-        };
-    }
     if id == crate::channels::DPI {
         crate::dpi_channel::stop(app)?;
-        if let Ok(mut g) = CHANNEL.lock() {
-            if g.primary == id {
-                g.primary = String::new();
-            }
-        }
+        crate::channels::set_dpi_enabled_flag(false);
         if let Err(e) = refresh_channel_exclude() {
             emit_log(app, format!("[ROUTING] channel-exclude после выключения DPI не пересобран: {}", e));
         }
         return Ok("DPI-канал выключен.".into());
     }
-    let mut killed = false;
-    if let Ok(mut g) = CHANNEL.lock() {
-        if let Some(mut inst) = g.instances.remove(id) {
-            let was_alive = inst.proc.is_alive();
-            inst.proc.terminate();
-            crate::proc_own::remove_instance(id);
-            killed = was_alive;
-        }
-        if g.primary == id {
-            g.primary = g.instances.keys().next().cloned().unwrap_or_default();
-        }
+    let kind = crate::channels::instance_kind(id).unwrap_or_default();
+    // Ядро (mihomo/combo) гасит демон — единственный владелец (Тикет 6).
+    let mut was_alive = false;
+    match crate::channels::daemon() {
+        Ok(d) => match d.stop_channel(id) {
+            Ok(_) => was_alive = true,
+            Err(e) => log::warn!("[Канал] демон не остановил «{}»: {}", id, e),
+        },
+        Err(e) => log::warn!("[Канал] демон недоступен при выключении «{}»: {}", id, e),
     }
-    if id == crate::channels::PSIPHON {
+    if kind == crate::channels::PSIPHON {
         crate::psiphon::stop_sidecar();
     }
-    // Перехват ячейки не должен пережить её live-процесс (22-ответ): relay
-    // без SOCKS-цели копит мёртвые соединения. Drain — ВНЕ CHANNEL-лока
-    // (join до 250мс+): глобальный лок реестра держать нельзя. Ошибка drain'а
-    // честная, но не отменяет уже выполненное выключение канала.
+    // Перехват ячейки не должен пережить её live-процесс: relay без SOCKS-цели
+    // копит мёртвые соединения. Drain — до 250мс, вне всяких глобальных локов.
     let mut drain_error: Option<String> = None;
     if let Err(e) = crate::app_capture::stop_channel(id) {
         emit_log(
@@ -3477,9 +3019,7 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
         );
         drain_error = Some(e);
     }
-    // Гард канала не должен крутиться впустую: wg-гард привязан к своей
-    // wg-ячейке, warp-гарды — к своим ячейкам (мульти-инстанс: гасим по kind).
-    let kind = crate::channels::instance_kind(id).unwrap_or_default();
+    // Гард канала не должен крутиться впустую.
     if kind == crate::channels::WG {
         crate::reserve::stop_guard_for(id);
     }
@@ -3494,7 +3034,7 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     if let Err(e) = refresh_channel_exclude() {
         emit_log(app, format!("[ROUTING] channel-exclude после выключения «{}» не пересобран: {}", id, e));
     }
-    let mut message = if killed {
+    let mut message = if was_alive {
         format!("Канал «{}» выключен.", id)
     } else {
         format!("Канал «{}» и так был выключен.", id)
@@ -3505,13 +3045,20 @@ pub fn stop_instance(app: &AppHandle, id: &str) -> Result<String, String> {
     Ok(message)
 }
 
-/// Поднять combo-каналы, которые были включены до перезапуска GUI.
-/// In-process listener не переживает закрытие процесса, в отличие от mihomo.
+/// Поднять каналы, которые были включены до перезапуска GUI.
+/// Ядро (mihomo/combo) поднимает демон (Тикет 6) — desktop только просит.
 pub fn restore_enabled_combos(app: &AppHandle) {
     let st = crate::channels::load_state();
+    let d = match crate::channels::daemon() {
+        Ok(d) => d,
+        Err(e) => {
+            emit_log(app, format!("[Канал] автозапуск каналов: демон недоступен: {}", e));
+            return;
+        }
+    };
     for id in crate::channels::instance_ids(&st) {
-        if crate::channels::instance_kind(&id).as_deref() != Some(crate::channels::COMBO) {
-            continue;
+        if crate::channels::instance_kind(&id).as_deref() == Some(crate::channels::DPI) {
+            continue; // DPI поднимает dpi_channel::restore_on_startup
         }
         let enabled = st
             .get("instances")
@@ -3522,9 +3069,9 @@ pub fn restore_enabled_combos(app: &AppHandle) {
         if !enabled {
             continue;
         }
-        match channel_enable_id(app, &id, true) {
-            Ok(msg) => emit_log(app, format!("[combo] автозапуск «{}»: {}", id, msg)),
-            Err(e) => emit_log(app, format!("[combo] автозапуск «{}» не удался: {}", id, e)),
+        match d.start_channel(&id) {
+            Ok(_) => emit_log(app, format!("[Канал] автозапуск «{}»: поднят демоном.", id)),
+            Err(e) => emit_log(app, format!("[Канал] автозапуск «{}» не удался: {}", id, e)),
         }
     }
 }
@@ -3583,71 +3130,12 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         (p, crate::channels::api_port(p))
     };
 
-    // Конфликт портов с другим ЖИВЫМ инстансом — честная ошибка (не убиваем чужого).
-    // DPI не создаёт instance/API, но его listener всё равно участвует в проверке.
-    if let Ok(g) = CHANNEL.lock() {
-        for (other_id, inst) in g.instances.iter() {
-            let proxy_collision = other_id != id && (inst.port == port || inst.api_port == port);
-            let api_collision = other_id != id && api_port != 0
-                && (inst.port == api_port || inst.api_port == api_port);
-            if proxy_collision || api_collision {
-                return Err(format!(
-                    "порт {} занят живым каналом «{}» — выключи его или смени порт в карточке",
-                    port, other_id
-                ));
-            }
-        }
-    }
-    if let Ok(g) = COMBOS.lock() {
-        for (other_id, server) in g.iter() {
-            let other_port = server.bound_port();
-            let proxy_collision = other_id != id && other_port == port;
-            let api_collision = other_id != id && api_port != 0 && other_port == api_port;
-            if proxy_collision || api_collision {
-                return Err(format!(
-                    "порт {} занят живым combo-каналом «{}» — выключи его или смени порт в карточке",
-                    port, other_id
-                ));
-            }
-        }
-    }
+    // Конфликт портов с другим ЖИВЫМ каналом больше не считаем локально:
+    // реестр и порты держит демон, он же валидирует коллизию при старте (Тикет 6).
+    let _ = api_port;
 
-    // Идемпотентность (09 Блок 1): канал уже жив — НЕ перезапускаем ядро
-    // (усыновлённый после рестарта GUI или повторное включение из UI).
-    // Сменился mode при живом процессе — гасим прежний OwnedProcess и ждём
-    // освобождения порта до 500 мс; обычный путь рестарта ниже добьёт хвост.
-    if id != crate::channels::DPI {
-        let mut already_live = false;
-        let mut restarted_old = false;
-        if let Ok(mut g) = CHANNEL.lock() {
-            if let Some(inst) = g.instances.get_mut(id) {
-                let alive = inst.proc.is_alive();
-                if alive && inst.port == port && port_alive(port) {
-                    let same = inst.mode == mode
-                        || inst.mode.is_empty()
-                        || crate::channels::id_of_mode(&inst.mode, "") == id;
-                    if same {
-                        already_live = true;
-                    } else {
-                        inst.proc.terminate();
-                        restarted_old = true;
-                    }
-                }
-            }
-        }
-        if already_live {
-            set_primary(id, &mode);
-            mark_active_channel(&active_token);
-            emit_log(app, format!("[Канал] «{}» уже жив на порту {} — перезапуск не нужен.", id, port));
-            return Ok(format!("Канал «{}» уже включён (порт {}).", id, port));
-        }
-        if restarted_old {
-            crate::proc_own::remove_instance(id);
-            let _ = crate::proc_own::wait_port_free(port, Duration::from_millis(500));
-        }
-    }
-
-    // DPI — отдельная ветка без mihomo.
+    // DPI — единственный движок, оставшийся в desktop (winws/WinDivert):
+    // демон на start/stop dpi отвечает 501 (Тикет 6).
     if id == crate::channels::DPI {
         let profile = crate::dpi_channel::selected_profile()?;
         crate::dpi_channel::start(app)?;
@@ -3659,124 +3147,19 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         return Ok(format!("Канал «{}» включён.", crate::dpi_channel::DPI_CHANNEL_NAME));
     }
 
-    // Combo — отдельная ветка без mihomo: in-process SOCKS5-listener поверх
-    // живых портов участников (резолвер читает instance_port на каждую попытку).
-    if kind == crate::channels::COMBO {
-        let members = crate::channels::validate_combo_config_in(&st_cfg, Some(id), &inst_cfg)?;
-        let existing = COMBOS.lock().ok().and_then(|g| g.get(id).cloned());
-        if let Some(server) = existing {
-            if server.is_alive() && server.bound_port() == port {
-                emit_log(
-                    app,
-                    format!("[combo] «{}» уже жив на порту {} — перезапуск не нужен.", id, port),
-                );
-                return Ok(format!("Канал «{}» уже включён (порт {}).", id, port));
-            }
-            let _ = COMBOS.lock().map(|mut g| g.remove(id));
-            if let Err(e) = server.stop() {
-                log::warn!("[combo] остановка прежнего listener «{}»: {}", id, e);
-            }
-        }
-        let resolver: std::sync::Arc<dyn crate::combo_socks::MemberPortResolver> =
-            std::sync::Arc::new(|member: &str| instance_port(member));
-        let member_count = members.len();
-        let server = crate::combo_socks::ComboServer::bind(port, members, resolver)?;
-        server.start()?;
-        if let Ok(mut g) = COMBOS.lock() {
-            g.insert(id.to_string(), server);
-        } else {
-            let _ = server.stop();
-            return Err("реестр combo повреждён — listener остановлен".into());
-        }
-        crate::stability::start_prober(app, id);
-        emit_log(
-            app,
-            format!("[combo] «{}» включён на 127.0.0.1:{} (участников: {}).", id, port, member_count),
-        );
-        return Ok(format!("Combo-канал «{}» включён (порт {}).", id, port));
+    // Все прочие виды (mihomo/combo/psiphon/paid) поднимает демон —
+    // единственный владелец ядра и реестра (Тикет 6).
+    let resp = crate::channels::daemon()?.start_channel(id)?;
+    let port = resp
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .map(|p| p as u16)
+        .unwrap_or(port);
+    set_primary(id, &mode);
+    mark_active_channel(&active_token);
+    if let Err(e) = refresh_channel_exclude() {
+        emit_log(app, format!("[ROUTING] channel-exclude после включения «{}» не пересобран: {}", id, e));
     }
-
-    // Наш инстанс уже поднят — рестарт только его (kill только своего процесса).
-    let already = instance_port(id).is_some();
-    if already {
-        if let Ok(mut g) = CHANNEL.lock() {
-            if let Some(mut inst) = g.instances.remove(id) {
-                inst.proc.terminate();
-                crate::proc_own::remove_instance(id);
-            }
-        }
-    }
-
-    // Koala Clash гасим только при запуске mihomo на стандартном порту 7897:
-    // раньше вызов был безусловным и срабатывал даже при включении combo/dpi,
-    // которые Koala не занимают. Гасим ДО проверки порта — Koala может держать 7897.
-    if port == PROXY_PORT {
-        kill_koala(app);
-    }
-
-    // Чужие mihomo-сироты на нашем порту (остатки дорестартной GUI): порт занят
-    // процессом вне нашей карты — гасим по имени ТОЛЬКО если порт свободен
-    // после stop наших. kill_mihomo_any по имени в мульти-режиме НЕ зовём.
-    if port_alive(port) {
-        return Err(format!(
-            "порт {} уже занят чужим процессом (не нашим каналом) — закрой его или смени порт канала",
-            port
-        ));
-    }
-
-    let removed = cleanup_stale_fakeip();
-    if !removed.is_empty() {
-        emit_log(app, format!("Сняты чужие fake-ip маршруты (остатки перехватчика): {}", removed.join(", ")));
-        flush_dns();
-    }
-
-    // Конфиг — по KIND ячейки и её привязке (креды/профиль), у мульти-ячеек
-    // свои файлы в instance-каталоге.
-    let config_path = match kind.as_str() {
-        crate::channels::WG => {
-            let creds = crate::channels::instance_config_in(&st_cfg, id, "wg_creds");
-            let out = instance_dir(id).join("reserve.yaml");
-            crate::reserve::generate_reserve_config_for(&creds, &out)?;
-            validate_reserve_config_at(&out)?
-        }
-        crate::channels::WARP => {
-            crate::warp::generate_warp_config()?;
-            crate::warp::validate_warp_config()?
-        }
-        crate::channels::AWG => {
-            crate::awg_config::generate_awg_config()?;
-            crate::awg_config::validate_awg_config()?
-        }
-        crate::channels::PAWG => {
-            let creds = crate::channels::instance_config_in(&st_cfg, id, "wg_creds");
-            let out = instance_dir(id).join("pawg.yaml");
-            crate::awg_config::generate_pawg_config_for(&creds, &out)?;
-            crate::awg_config::validate_pawg_config_at(&out)?
-        }
-        crate::channels::PSIPHON => {
-            crate::psiphon::generate_psiphon_config()?;
-            crate::psiphon::validate_psiphon_config()?
-        }
-        crate::channels::PAID => generate_paid_config_for(id)?,
-        _ => unreachable!(),
-    };
-
-    start_mihomo(app, id, &config_path, port, api_port)?;
-
-    if let Ok(text) = std::fs::read_to_string(&config_path) {
-        apply_channel_exclude(app, &text);
-    } else {
-        emit_log(app, "[ROUTING] конфиг канала не прочитан — channel-exclude не обновлён".into());
-    }
-
-    // Sidecar Psiphon ПОСЛЕ mihomo (как в channel_set).
-    if id == crate::channels::PSIPHON {
-        if let Err(e) = crate::psiphon::start_sidecar(app) {
-            let _ = stop_instance(app, id);
-            return Err(e);
-        }
-    }
-
     // Гарды — по KIND ячейки (каждая warp-ячейка под своим гардом).
     match kind.as_str() {
         crate::channels::WG => {
@@ -3795,8 +3178,6 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
         _ => {}
     }
-    set_primary(id, &mode);
-    mark_active_channel(&active_token);
     Ok(format!("Канал «{}» включён (порт {}).", id, port))
 }
 
@@ -3809,56 +3190,28 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
     log.extend(stop_koala_watchdog());
 
-    // Свои mihomo — ВСЕ живые инстансы (мульти-ячейки), а не только первый:
-    // иначе «починка» убивала бы вторую/третью ячейку юзера как «чужую».
-    let our_pids: std::collections::HashSet<u32> = CHANNEL
-        .lock()
-        .map(|g| {
-            g.instances
-                .values()
-                .filter(|i| i.proc.is_alive())
-                .map(|i| i.proc.pid())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut killed = Vec::new();
-    if our_pids.is_empty() {
-        // Наш канал выключен: имя mihomo.exe в системе может носить только чужой.
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", MIHOMO_EXE])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", KOALA_PROCESS])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        killed.push(String::from("mihomo.exe и Koala Clash (по имени)"));
-    } else {
-        // Канал(ы) включены: чужие mihomo гасим по PID через sysinfo
-        // (wmic удалён в новых Windows и медленный), свои ячейки не задеваем.
-        let mut sys = sysinfo::System::new_all();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
-        for process in sys.processes().values() {
-            if !process
-                .name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(MIHOMO_EXE)
-            {
-                continue;
+    // Чужие mihomo.exe и осиротевшие fakeip-маршруты теперь гасит демон —
+    // единственный владелец ядер (Тикет 6): он знает PID своих детей и не
+    // трогает живые каналы. Локальный CHANNEL пуст, поэтому убийство по
+    // имени здесь снесло бы ВСЕ каналы демона.
+    let ids = crate::channels::instance_ids(&crate::channels::load_state());
+    if let Some(id) = ids.first() {
+        match crate::channels::daemon().and_then(|d| d.fix_system(id)) {
+            Ok(v) => {
+                if let Some(lines) = v.get("lines").and_then(|l| l.as_array()) {
+                    for l in lines {
+                        if let Some(s) = l.as_str() {
+                            log.push(s.to_string());
+                        }
+                    }
+                }
             }
-            let pid = process.pid().as_u32();
-            if our_pids.contains(&pid) {
-                continue;
-            }
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            killed.push(format!("mihomo PID {}", pid));
+            Err(e) => log.push(format!("Демон не выполнил починку системы: {}", e)),
         }
-    }
-    if !killed.is_empty() {
-        log.push(format!("Погашены чужие процессы: {}.", killed.join(", ")));
+    } else {
+        log.push(String::from(
+            "Каналов в реестре демона нет — починка mihomo пропущена.",
+        ));
     }
 
     let removed = cleanup_stale_fakeip();
@@ -3887,8 +3240,7 @@ pub fn channel_fix_system(app: &AppHandle) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod instance_ports_tests {
     use super::{
-        instance_port, live_row_matches, patch_instance_ports, port_for_channel_id, API_PORT,
-        PROXY_PORT,
+        instance_port, patch_instance_ports, port_for_channel_id, API_PORT, PROXY_PORT,
     };
 
     const CFG: &str = "mixed-port: 7897\nexternal-controller: 127.0.0.1:9097\n\
@@ -3950,24 +3302,6 @@ mod instance_ports_tests {
         assert_eq!(port_for_channel_id(""), PROXY_PORT);
         assert_eq!(port_for_channel_id("__no_such_channel__"), PROXY_PORT);
         assert!(instance_port("__no_such_channel__").is_none());
-    }
-
-    /// live_state-порты доверяем только совпавшему (pid, creation_time):
-    /// тот же id с другим PID (ручной рестарт) и нулевой ct не принимаются.
-    #[test]
-    fn live_row_requires_pid_and_creation_time_match() {
-        let row = crate::proc_own::LiveInstance {
-            id: "paid".into(),
-            mode: "paid.yaml".into(),
-            port: 6546,
-            api_port: 7746,
-            pid: 70588,
-            creation_time: 133_000_000_000_000_000,
-        };
-        assert!(live_row_matches(&row, 70588, 133_000_000_000_000_000));
-        assert!(!live_row_matches(&row, 1868, 133_000_000_000_000_000));
-        assert!(!live_row_matches(&row, 70588, 133_000_000_000_000_001));
-        assert!(!live_row_matches(&row, 70588, 0));
     }
 }
 
@@ -4685,6 +4019,245 @@ mod paid_channel_tests {
     use std::sync::MutexGuard;
     use std::thread;
 
+    // ===== Мок-демон proxy-channels-daemon (Тикет 6) =====
+    // В тестовом бинаре демона нет: поднимаем ОДИН локальный HTTP-сервер на
+    // процесс, который отвечает на те же роуты, что и настоящий демон, и
+    // держит channels.json + paid_channels/ в своей папке данных
+    // (PROXY_CHANNELS_DATA_DIR), повторяя побочные эффекты демона.
+    struct MockDaemon {
+        dir: PathBuf,
+    }
+
+    static MOCK_DAEMON: std::sync::OnceLock<MockDaemon> = std::sync::OnceLock::new();
+
+    fn mock_daemon() -> &'static MockDaemon {
+        MOCK_DAEMON.get_or_init(|| {
+            let dir = std::env::temp_dir()
+                .join(format!("dpi_gui_mock_daemon_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("папка данных мок-демона");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind мок-демона");
+            let port = listener.local_addr().expect("local_addr мок-демона").port();
+            std::fs::write(dir.join("server.json"), json!({ "port": port }).to_string())
+                .expect("server.json мок-демона");
+            std::fs::write(dir.join("control.token"), "test-token")
+                .expect("control.token мок-демона");
+            std::env::set_var("PROXY_CHANNELS_DATA_DIR", &dir);
+            let dir_for_thread = dir.clone();
+            thread::spawn(move || mock_daemon_loop(listener, dir_for_thread));
+            MockDaemon { dir }
+        })
+    }
+
+    fn mock_registry_path(dir: &Path) -> PathBuf {
+        dir.join("channels.json")
+    }
+
+    fn mock_read_registry(dir: &Path) -> Value {
+        std::fs::read_to_string(mock_registry_path(dir))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| {
+                json!({ "version": 2, "instances": {}, "order": [], "pac_instance": "" })
+            })
+    }
+
+    fn mock_write_registry(dir: &Path, reg: &Value) {
+        let text = serde_json::to_string_pretty(reg).expect("сериализация реестра мок-демона");
+        std::fs::write(mock_registry_path(dir), text).expect("запись channels.json мок-демона");
+    }
+
+    /// Чистый демон перед каждым тестом: реестр пуст, подписки удалены.
+    fn reset_mock_daemon(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir.join("paid_channels"));
+        mock_write_registry(
+            dir,
+            &json!({ "version": 2, "instances": {}, "order": [], "pac_instance": "" }),
+        );
+    }
+
+    fn mock_state(dir: &Path) -> Value {
+        let reg = mock_read_registry(dir);
+        let mut instances = serde_json::Map::new();
+        if let Some(map) = reg["instances"].as_object() {
+            for (id, inst) in map {
+                instances.insert(
+                    id.clone(),
+                    json!({
+                        "id": id,
+                        "kind": inst["kind"],
+                        "name": inst["name"],
+                        "port": inst["port"],
+                        "running": false,
+                        "enabled": inst["enabled"],
+                    }),
+                );
+            }
+        }
+        json!({
+            "ok": true,
+            "instances": instances,
+            "order": reg["order"].clone(),
+            "combo": Value::Null,
+        })
+    }
+
+    fn mock_daemon_loop(listener: TcpListener, dir: PathBuf) {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Some((method, path, body)) = mock_read_request(&mut stream) else {
+                continue;
+            };
+            let (status, payload) = mock_route(&dir, &method, &path, &body);
+            let text = payload.to_string();
+            let resp = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                if status == 200 { "OK" } else { "Error" },
+                text.len(),
+                text
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+
+    fn mock_read_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Value)> {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let mut lines = head.lines();
+        let mut first = lines.next()?.split_whitespace();
+        let method = first.next()?.to_string();
+        let path = first.next()?.to_string();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while raw.len() < head_end + content_len {
+            let n = stream.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let end = raw.len().min(head_end + content_len);
+        let body = serde_json::from_slice::<Value>(&raw[head_end..end]).unwrap_or(Value::Null);
+        Some((method, path, body))
+    }
+
+    fn mock_route(dir: &Path, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match (method, segs.get(1).copied().unwrap_or("")) {
+            ("GET", "health") => (200, json!({ "ok": true })),
+            ("GET", "state") | ("GET", "channels") => (200, mock_state(dir)),
+            ("POST", "channels") if segs.get(2) == Some(&"create") => {
+                let id = body["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() {
+                    return (400, json!({ "ok": false, "error": "нет id канала" }));
+                }
+                let mut reg = mock_read_registry(dir);
+                reg["instances"][id.as_str()] = json!({
+                    "kind": body["kind"],
+                    "name": body["name"],
+                    "enabled": false,
+                    "port": body["port"],
+                    "intercept": false,
+                    "slot": 0,
+                    "config": if body["config"].is_object() {
+                        body["config"].clone()
+                    } else {
+                        json!({})
+                    },
+                });
+                let order = reg["order"].as_array_mut().expect("order мок-демона");
+                if !order.iter().any(|v| v.as_str() == Some(id.as_str())) {
+                    order.push(json!(id));
+                }
+                mock_write_registry(dir, &reg);
+                (200, json!({ "ok": true, "id": id }))
+            }
+            ("DELETE", "channels") => {
+                let id = segs.get(2).copied().unwrap_or("");
+                let mut reg = mock_read_registry(dir);
+                if let Some(obj) = reg["instances"].as_object_mut() {
+                    obj.remove(id);
+                }
+                if let Some(order) = reg["order"].as_array_mut() {
+                    order.retain(|v| v.as_str() != Some(id));
+                }
+                mock_write_registry(dir, &reg);
+                let _ = remove_paid_channel_storage(id);
+                (200, json!({ "ok": true }))
+            }
+            ("PUT", "channels") if segs.get(3) == Some(&"bind_config") => {
+                let id = segs.get(2).copied().unwrap_or("");
+                let key = body["key"].as_str().unwrap_or("");
+                let mut reg = mock_read_registry(dir);
+                if !reg["instances"].get(id).map(|i| i.is_object()).unwrap_or(false) {
+                    return (404, json!({ "ok": false, "error": "нет канала" }));
+                }
+                reg["instances"][id]["config"][key] = body["value"].clone();
+                mock_write_registry(dir, &reg);
+                (200, json!({ "ok": true }))
+            }
+            ("PUT", "channels") if segs.get(3) == Some(&"rename") => {
+                let id = segs.get(2).copied().unwrap_or("");
+                let mut reg = mock_read_registry(dir);
+                if reg["instances"].get(id).map(|i| i.is_object()).unwrap_or(false) {
+                    reg["instances"][id]["name"] = body["name"].clone();
+                    mock_write_registry(dir, &reg);
+                }
+                (200, json!({ "ok": true }))
+            }
+            ("PUT", "channels") if segs.get(3) == Some(&"port") => {
+                let id = segs.get(2).copied().unwrap_or("");
+                let mut reg = mock_read_registry(dir);
+                if reg["instances"].get(id).map(|i| i.is_object()).unwrap_or(false) {
+                    reg["instances"][id]["port"] = body["port"].clone();
+                    mock_write_registry(dir, &reg);
+                }
+                (200, json!({ "ok": true }))
+            }
+            ("POST", "paid") => {
+                let id = segs.get(2).copied().unwrap_or("");
+                let action = segs.get(3).copied().unwrap_or("");
+                match action {
+                    "create" | "replace" => {
+                        let input = body.get("input").and_then(|v| v.as_str());
+                        let path_in = body.get("path").and_then(|v| v.as_str());
+                        match prepare_subscription_command(input, path_in, Some(id)) {
+                            Ok(sub) => {
+                                match write_paid_channel_storage(id, &sub.yaml, &sub.meta(None)) {
+                                    Ok(()) => (200, json!({ "ok": true, "id": id })),
+                                    Err(e) => (500, json!({ "ok": false, "error": e })),
+                                }
+                            }
+                            Err(e) => (400, json!({ "ok": false, "error": e })),
+                        }
+                    }
+                    "refresh" => (200, json!({ "ok": true, "id": id })),
+                    _ => (404, json!({ "ok": false, "error": "неизвестный роут" })),
+                }
+            }
+            _ => (200, json!({ "ok": true })),
+        }
+    }
+
     /// Изолированный AppData для per-channel тестов + общий lock с
     /// config::tests (оба крутят DPI_GUI_APP_DIR).
     struct Sandbox {
@@ -4695,6 +4268,8 @@ mod paid_channel_tests {
     impl Sandbox {
         fn new(label: &str) -> Self {
             let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mock = mock_daemon();
+            reset_mock_daemon(&mock.dir);
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -4748,10 +4323,17 @@ mod paid_channel_tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
         let port = listener.local_addr().expect("local_addr").port();
         let handle = thread::spawn(move || {
-            for body in bodies {
+            // Мок-демон на paid/replace скачивает подписку повторно, поэтому
+            // запросов может прийти больше, чем тел: после исчерпания списка
+            // отдаём последнее тело (join не нужен — поток живёт до конца
+            // тестового процесса, слушатель на эфемерном порту).
+            let last = bodies.last().cloned().unwrap_or_default();
+            let mut queue = bodies.into_iter();
+            loop {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
+                let body = queue.next().unwrap_or_else(|| last.clone());
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
                 let response = format!(
@@ -4882,7 +4464,8 @@ mod paid_channel_tests {
         let _s = Sandbox::new("metrics_lifecycle");
         let body1 = profile_yaml("node.first.example");
         let body2 = profile_yaml("node.second.example");
-        let (url, server) = spawn_http_bodies(vec![body1, body2]);
+        // create качает подписку дважды: desktop (prepare) + мок-демон (replace).
+        let (url, server) = spawn_http_bodies(vec![body1.clone(), body1, body2]);
         let id = paid_channel_create_inner("Метрики", Some(&url), None, None)
             .expect("канал из URL")
             .get("id")
@@ -4922,7 +4505,7 @@ mod paid_channel_tests {
 
         crate::stability::reset(&id);
         crate::node_stability::reset(&id);
-        server.join().expect("HTTP-сервер завершился");
+        drop(server);
     }
 
     #[test]
@@ -4930,7 +4513,8 @@ mod paid_channel_tests {
         let _s = Sandbox::new("refresh_url");
         let body1 = profile_yaml("node.first.example");
         let body2 = profile_yaml("node.second.example");
-        let (url, server) = spawn_http_bodies(vec![body1, body2]);
+        // create качает подписку дважды: desktop (prepare) + мок-демон (replace).
+        let (url, server) = spawn_http_bodies(vec![body1.clone(), body1, body2]);
 
         let id = paid_channel_create_inner("Живая подписка", Some(&url), None, None)
             .expect("канал из URL")
@@ -4962,7 +4546,7 @@ mod paid_channel_tests {
         assert!(!text.contains("node.first.example"));
         assert_eq!(read_paid_channel_meta(&id)["url"], json!(url));
         assert_eq!(crate::channels::instance_name(&id), "Живая подписка");
-        server.join().expect("HTTP-сервер завершился");
+        drop(server);
     }
 
     #[test]
@@ -5047,7 +4631,9 @@ mod paid_channel_tests {
             "pac_instance": ""
         });
         std::fs::write(
-            proxy.join("channels.json"),
+            crate::channel_endpoints::daemon_data_dir()
+                .expect("папка данных демона")
+                .join("channels.json"),
             serde_json::to_string_pretty(&ch_state).unwrap(),
         )
         .unwrap();
