@@ -3647,9 +3647,6 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
         }
     }
 
-    // Koala Clash на первом включении (порт 7897) — как раньше.
-    kill_koala(app);
-
     // DPI — отдельная ветка без mihomo.
     if id == crate::channels::DPI {
         let profile = crate::dpi_channel::selected_profile()?;
@@ -3708,6 +3705,13 @@ pub fn channel_enable_id(app: &AppHandle, id: &str, on: bool) -> Result<String, 
                 crate::proc_own::remove_instance(id);
             }
         }
+    }
+
+    // Koala Clash гасим только при запуске mihomo на стандартном порту 7897:
+    // раньше вызов был безусловным и срабатывал даже при включении combo/dpi,
+    // которые Koala не занимают. Гасим ДО проверки порта — Koala может держать 7897.
+    if port == PROXY_PORT {
+        kill_koala(app);
     }
 
     // Чужие mihomo-сироты на нашем порту (остатки дорестартной GUI): порт занят

@@ -5,7 +5,6 @@
 //! `MemberPortResolver`, конфиг политики инжектируется. TCP-сессии и UDP-
 //! ассоциации после `REP=0x00` к участнику не мигрируют.
 
-use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
@@ -24,7 +23,6 @@ use crate::dpi_socks_framing::{ParseError, Target};
 
 pub const SESSION_LIMIT: usize = 256;
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-pub const MAX_REMOTE_IDENTITIES: usize = 512;
 const IO_POLL: Duration = Duration::from_millis(100);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -229,8 +227,19 @@ impl ComboServer {
     }
 
     /// Hot-update состава для новых соединений (без рестарта listener'а).
+    /// Если активный участник удалён из состава — сбрасываем `last_active`,
+    /// чтобы статус не показывал удалённого участника как активного.
     pub fn set_members(&self, members: Vec<String>) {
-        lock_or_recover(&self.policy).set_members(members);
+        let mut policy = lock_or_recover(&self.policy);
+        policy.set_members(members);
+        let roster = policy.members().to_vec();
+        drop(policy);
+        let mut last = lock_or_recover(&self.last_active);
+        if let Some(active) = last.as_deref() {
+            if !roster.iter().any(|m| m == active) {
+                *last = None;
+            }
+        }
     }
 
     pub fn members(&self) -> Vec<String> {
@@ -577,7 +586,6 @@ impl ComboServer {
 
         let assoc_stop = Arc::new(AtomicBool::new(false));
         let client_peer = Arc::new(Mutex::new(None));
-        let remotes = Arc::new(Mutex::new(RemoteLru::new(MAX_REMOTE_IDENTITIES)));
         let stopping = Arc::clone(&self.stopping);
         let stopped = Arc::clone(&assoc_stop);
 
@@ -589,7 +597,6 @@ impl ComboServer {
             let stopped = Arc::clone(&stopped);
             let stopping = Arc::clone(&stopping);
             let client_peer = Arc::clone(&client_peer);
-            let remotes = Arc::clone(&remotes);
             thread::Builder::new()
                 .name("combo-udp-c2u".into())
                 .spawn(move || {
@@ -612,12 +619,17 @@ impl ComboServer {
                                 }
                                 match wire::parse_udp_request(&buf[..n]) {
                                     Ok((target, payload)) => {
-                                        let key = target.host_key();
-                                        lock_or_recover(&remotes).touch(key);
                                         if let Err(e) =
                                             upstream.send_payload_target(payload, &target)
                                         {
                                             log::debug!("[combo] UDP send upstream: {e}");
+                                            if is_fatal_upstream_send_error(&e) {
+                                                log::debug!(
+                                                    "[combo] UDP: upstream RST/REFUSED — завершаем ассоциацию"
+                                                );
+                                                stopped.store(true, Ordering::SeqCst);
+                                                break;
+                                            }
                                         }
                                     }
                                     Err(ParseError::Fragment) => {
@@ -1020,34 +1032,13 @@ fn is_timeout(error: &io::Error) -> bool {
     )
 }
 
-struct RemoteLru {
-    order: VecDeque<String>,
-    set: HashSet<String>,
-    capacity: usize,
-}
-
-impl RemoteLru {
-    fn new(capacity: usize) -> Self {
-        Self {
-            order: VecDeque::new(),
-            set: HashSet::new(),
-            capacity,
-        }
-    }
-
-    fn touch(&mut self, key: String) {
-        if self.set.contains(&key) {
-            self.order.retain(|k| k != &key);
-        } else {
-            self.set.insert(key.clone());
-        }
-        self.order.push_back(key);
-        while self.order.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
-        }
-    }
+/// Фатальные ошибки отправки в upstream-сокет UDP-ассоциации: соединение
+/// сброшено (WSAECONNRESET, os error 10054) или отвергнуто (WSAECONNREFUSED,
+/// os error 10061). `send_payload_target` возвращает String, поэтому
+/// классифицируем по стабильному суффиксу `(os error N)` — локализуется только
+/// текст до него (как в analyzer_probe/diagnostics_probe).
+fn is_fatal_upstream_send_error(err: &str) -> bool {
+    err.contains("os error 10054") || err.contains("os error 10061")
 }
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
