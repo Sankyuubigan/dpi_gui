@@ -32,6 +32,28 @@ use std::path::{Path, PathBuf};
 /// Имя задачи в Планировщике заданий Windows.
 pub const TASK_NAME: &str = "ProxyHydra Autostart";
 
+// Один источник истины: имя задачи обязано начинаться с брендинга приложения
+// (installer.nsh и UI показывают его пользователю). Смена `branding::APP_NAME`
+// без синхронного переименования задачи ломает сборку здесь же.
+// `str::starts_with` не const — сравниваем байты в const fn.
+const fn starts_with_const(s: &str, prefix: &str) -> bool {
+    let s = s.as_bytes();
+    let p = prefix.as_bytes();
+    if p.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len() {
+        if s[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(starts_with_const(TASK_NAME, branding::APP_NAME));
+
 /// XML-описание задачи (UTF-16, формат Task Scheduler 1.2).
 /// `UserId` не задаём: задача регистрируется для текущего пользователя
 /// (`InteractiveToken`, `HighestAvailable` — проверено живым созданием).
@@ -144,19 +166,45 @@ pub fn delete_args(task_name: &str) -> Vec<String> {
 /// строго внутри блока. `None` — блока/флага нет (поведение планировщика по
 /// умолчанию = включено); пример: экспорт компактной задачи схлопывает
 /// `<LogonTrigger />` — это не отключённый триггер.
+///
+/// Открывающий тег матчится строго: `<tag>`, `<tag `, `<tag\n`, `<tag\r` или
+/// `<tag\t` — но не префикс другого тега (`<SettingsExtra>` не матчится как `<Settings>`).
+/// Самозакрывающийся `<Tag />` — блока нет → `None`.
 pub fn block_enabled(xml: &str, tag: &str) -> Option<bool> {
-    let open = format!("<{tag}");
+    let start = [
+        xml.find(&format!("<{tag}>")),
+        xml.find(&format!("<{tag} ")),
+        xml.find(&format!("<{tag}\n")),
+        xml.find(&format!("<{tag}\r")),
+        xml.find(&format!("<{tag}\t")),
+    ]
+    .into_iter()
+    .flatten()
+    .min()?;
+    let gt = start + xml[start..].find('>')?;
+    // Самозакрывающийся `<Tag />`: перед '>' стоит '/' — тела блока нет.
+    if xml.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+        return None;
+    }
     let close = format!("</{tag}>");
-    let start = xml.find(&open)?;
-    let body_start = xml[start..].find('>')? + start + 1;
+    let body_start = gt + 1;
     let body_end = xml[body_start..].find(&close)? + body_start;
-    let body = &xml[body_start..body_end];
-    if body.contains("<Enabled>false</Enabled>") {
-        Some(false)
-    } else if body.contains("<Enabled>true</Enabled>") {
-        Some(true)
-    } else {
-        None
+    enabled_flag(&xml[body_start..body_end])
+}
+
+/// Значение `<Enabled>` внутри тела блока: `trim()` + без учёта регистра.
+/// `None` — флага нет или значение неузнаваемо (дефолт планировщика = включено).
+fn enabled_flag(body: &str) -> Option<bool> {
+    const OPEN: &str = "<enabled>";
+    const CLOSE: &str = "</enabled>";
+    // to_ascii_lowercase не меняет длину/смещения байтов — индексы совпадают.
+    let lower = body.to_ascii_lowercase();
+    let vstart = lower.find(OPEN)? + OPEN.len();
+    let vend = lower[vstart..].find(CLOSE)? + vstart;
+    match body[vstart..vend].trim().to_ascii_lowercase().as_str() {
+        "false" => Some(false),
+        "true" => Some(true),
+        _ => None,
     }
 }
 
@@ -165,6 +213,59 @@ pub fn block_enabled(xml: &str, tag: &str) -> Option<bool> {
 /// включён»: отключённая вручную задача при входе не запустится.
 pub fn xml_task_enabled(xml: &str) -> bool {
     block_enabled(xml, "Settings").unwrap_or(true) && block_enabled(xml, "LogonTrigger").unwrap_or(true)
+}
+
+// kernel32 (линкуются неявно, без доп. фич windows-sys — как в win_divert.rs;
+// фича Win32_Globalization в Cargo.toml не включена).
+#[cfg(windows)]
+unsafe extern "C" {
+    fn GetOEMCP() -> u32;
+    fn MultiByteToWideChar(
+        codepage: u32,
+        dwflags: u32,
+        lpmultibytestr: *const u8,
+        cbmultibyte: i32,
+        lpwidecharstr: *mut u16,
+        cchwidechar: i32,
+    ) -> i32;
+}
+
+const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+/// Декодирование вывода консольных утилит: `schtasks` пишет в пайп в OEM-кодировке
+/// (CP866 на русской Windows), `from_utf8_lossy` превращал русские сообщения в
+/// «». Декодируем через `MultiByteToWideChar(GetOEMCP(), ...)`; при отказе API —
+/// честный lossy-фолбэк.
+#[cfg(windows)]
+fn decode_oem(bytes: &[u8]) -> String {
+    unsafe {
+        let cp = GetOEMCP();
+        let len = MultiByteToWideChar(
+            cp,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if len <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; len as usize];
+        let written = MultiByteToWideChar(
+            cp,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            len,
+        );
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16(&wide[..written as usize])
+            .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 #[cfg(windows)]
@@ -178,8 +279,8 @@ fn run_schtasks(args: &[String]) -> Result<(bool, String), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("schtasks.exe не запустился: {e}"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut text = decode_oem(&out.stdout);
+    let stderr = decode_oem(&out.stderr);
     if !stderr.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -354,6 +455,38 @@ mod tests {
         assert!(xml_task_enabled(compact));
         assert_eq!(block_enabled(compact, "Settings"), None);
         assert_eq!(block_enabled(compact, "LogonTrigger"), None);
+    }
+
+    #[test]
+    fn self_closed_logon_trigger_before_other_block_is_none() {
+        // `<LogonTrigger />` перед другим блоком: самозакрывающийся триггер — не
+        // отключённый, и чужой `<Enabled>false</Enabled>` из него вытекать не должен.
+        let xml = r#"<Task><Triggers><LogonTrigger /></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"#;
+        assert_eq!(block_enabled(xml, "LogonTrigger"), None);
+        assert_eq!(block_enabled(xml, "Settings"), Some(false));
+        assert!(!xml_task_enabled(xml));
+    }
+
+    #[test]
+    fn settings_extra_is_not_settings() {
+        // `<SettingsExtra>` не должен матчиться как `<Settings>`: раньше префиксный
+        // поиск уводил границу блока в чужой `<Enabled>false</Enabled>`.
+        let xml = r#"<Task><SettingsExtra><Enabled>false</Enabled></SettingsExtra><Settings><Enabled>true</Enabled></Settings></Task>"#;
+        assert_eq!(block_enabled(xml, "Settings"), Some(true));
+        assert!(xml_task_enabled(xml));
+        // Настоящего `<Settings>` нет вовсе — None (дефолт планировщика = включено).
+        let only_extra = r#"<Task><SettingsExtra><Enabled>false</Enabled></SettingsExtra></Task>"#;
+        assert_eq!(block_enabled(only_extra, "Settings"), None);
+    }
+
+    #[test]
+    fn enabled_flag_is_trimmed_and_case_insensitive() {
+        let spaced = r#"<Task><Settings><Enabled>  FALSE  </Enabled></Settings></Task>"#;
+        assert_eq!(block_enabled(spaced, "Settings"), Some(false));
+        let lower = r#"<Task><Settings><enabled>false</enabled></Settings></Task>"#;
+        assert_eq!(block_enabled(lower, "Settings"), Some(false));
+        let junk = r#"<Task><Settings><Enabled>maybe</Enabled></Settings></Task>"#;
+        assert_eq!(block_enabled(junk, "Settings"), None);
     }
 
     #[test]

@@ -54,7 +54,8 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMEZGRUE5MUIxQjVGQzUKUldURlh4c2JxZjRQYS9Bc1hUckFGUmoxTnRoNGY1ZytROTRRbTF4T09aUnZCcDlBTzNRTkQydWoK"
     },
     "about-updates": {
-      "repo": "Sankyuubigan/dpi_gui"
+      "repo": "Sankyuubigan/dpi_gui",
+      "signingCertSha256": "83c7cf8fcaf0d58ec58b047194e3e6aa02089918672fb3dc4d3f3617bb5ba26f"
     },
     "logs": {
       "log_file_name": "proxyhydra.log",
