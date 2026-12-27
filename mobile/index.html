@@ -4,316 +4,1347 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
-    <title>ProxyHydra</title>
+    <title>LocalNote</title>
     <style>
       :root {
         color-scheme: dark;
-        --bg: #0f1115;
-        --card: #171a21;
-        --card-2: #12151c;
-        --line: #262b36;
-        --text: #e6e8ee;
-        --muted: #9aa3b2;
+        --bg: #0b0d12;
+        --card: #151922;
+        --card-2: #10141c;
+        --line: #242a36;
+        --text: #e8ecf4;
+        --muted: #94a0b8;
         --accent: #3b82f6;
         --ok: #22c55e;
         --warn: #f59e0b;
         --err: #ef4444;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       }
-      * { box-sizing: border-box; }
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      [hidden] { display: none !important; }
       html, body { height: 100%; }
       body {
         margin: 0;
-        min-height: 100vh;
         background: var(--bg);
         color: var(--text);
         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-        padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+        font-size: 15px;
+        line-height: 1.4;
       }
-      main { max-width: 560px; margin: 0 auto; display: grid; gap: 14px; }
-      header { display: grid; gap: 4px; padding: 4px 2px; }
-      h1 { margin: 0; font-size: 26px; font-weight: 700; letter-spacing: 0.01em; }
-      .sub { margin: 0; color: var(--muted); font-size: 13px; }
+      /* ---------- Шапка ---------- */
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 5;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+        background: rgba(11, 13, 18, .94);
+        border-bottom: 1px solid var(--line);
+      }
+      .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: .01em; }
+      .brand .sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+      .icon-btn {
+        width: 44px; height: 44px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: var(--card);
+        color: var(--text);
+        font-size: 19px;
+        line-height: 1;
+      }
+      /* ---------- Каркас ---------- */
+      main {
+        padding: 12px 14px calc(96px + env(safe-area-inset-bottom));
+        max-width: 620px;
+        margin: 0 auto;
+        display: grid;
+        gap: 12px;
+      }
+      .panel { display: grid; gap: 12px; }
       .card {
         background: var(--card);
         border: 1px solid var(--line);
         border-radius: 16px;
-        padding: 16px;
+        padding: 14px;
         display: grid;
         gap: 12px;
       }
-      .status-row { display: flex; align-items: center; gap: 10px; }
-      .dot {
-        width: 10px; height: 10px; border-radius: 50%;
-        background: var(--muted); flex: 0 0 auto;
+      .sec {
+        margin: 6px 2px 0;
+        font-size: 13px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: .08em;
+        color: var(--muted);
       }
+      .line { margin: 0; font-size: 13px; line-height: 1.45; word-break: break-word; }
+      .hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+      .label { font-size: 14px; font-weight: 600; }
+      .warn { margin: 0; font-size: 12.5px; color: var(--warn); line-height: 1.4; word-break: break-word; }
+      .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      /* ---------- Пилюли и бейджи ---------- */
       .pill {
         display: inline-flex; align-items: center; gap: 8px;
-        padding: 6px 12px; border-radius: 999px;
+        padding: 7px 13px; border-radius: 999px;
         background: var(--card-2); border: 1px solid var(--line);
-        font-weight: 600; font-size: 14px;
+        font-size: 14px; font-weight: 600;
       }
+      .pill .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
       .pill.ok { border-color: rgba(34,197,94,.45); }
       .pill.ok .dot { background: var(--ok); box-shadow: 0 0 10px rgba(34,197,94,.6); }
       .pill.off .dot { background: #64748b; }
       .pill.err { border-color: rgba(239,68,68,.5); }
       .pill.err .dot { background: var(--err); }
-      .pill.busy .dot { background: var(--warn); animation: pulse 1s infinite alternate; }
-      @keyframes pulse { from { opacity: .35; } to { opacity: 1; } }
-      .message { margin: 0; font-size: 14px; line-height: 1.45; word-break: break-word; }
-      .message.muted { color: var(--muted); }
-      .kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: 13px; }
-      .kv dt { color: var(--muted); }
-      .kv dd { margin: 0; word-break: break-all; }
-      .rows { display: grid; gap: 8px; }
-      .proto {
-        display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      .badge {
+        display: inline-block;
+        padding: 3px 9px; border-radius: 999px;
         background: var(--card-2); border: 1px solid var(--line);
-        border-radius: 10px; padding: 10px 12px; font-size: 13px;
+        font-size: 12px; color: var(--muted); white-space: nowrap;
       }
-      .proto code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-      .proto .badge { color: var(--muted); font-size: 12px; }
-      .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-      button {
+      .badge.run { color: var(--ok); border-color: rgba(34,197,94,.4); }
+      /* ---------- Кнопки ---------- */
+      .btn {
         appearance: none;
-        border: 1px solid #33405a;
-        background: #1e2636;
-        color: var(--text);
+        min-height: 48px;
+        padding: 12px 14px;
         border-radius: 12px;
-        padding: 14px 12px;
+        border: 1px solid #33405a;
+        background: #1b2231;
+        color: var(--text);
         font-size: 15px;
         font-weight: 600;
+        font-family: inherit;
       }
-      button.primary { background: #1d4ed8; border-color: #2563eb; }
-      button.danger { background: #3a1a1f; border-color: #7f2934; }
-      button:disabled { opacity: .45; }
-      button:active:not(:disabled) { transform: translateY(1px); }
-      button.full { grid-column: 1 / -1; padding: 11px 12px; font-size: 14px; font-weight: 500; }
-      .error-box {
-        display: none;
-        background: #2a1218; border: 1px solid #7f2934; color: #fecaca;
-        border-radius: 10px; padding: 10px 12px; font-size: 13px; line-height: 1.45;
+      .btn.primary { background: #1d4ed8; border-color: #2563eb; }
+      .btn.danger { background: #3a1a1f; border-color: #7f2934; color: #fecaca; }
+      .btn.small { min-height: 44px; padding: 10px 12px; font-size: 13.5px; font-weight: 500; }
+      .btn:disabled { opacity: .45; }
+      .btn:active:not(:disabled) { transform: translateY(1px); }
+      .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      .btn-row.single { grid-template-columns: 1fr; }
+      /* ---------- Поля ---------- */
+      .field { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+      input[type="text"], input[type="search"], textarea, select {
+        width: 100%;
+        min-height: 46px;
+        padding: 11px 12px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: var(--card-2);
+        color: var(--text);
+        font-size: 15px;
+        font-family: inherit;
+      }
+      textarea { resize: vertical; font-family: var(--mono); font-size: 13px; line-height: 1.45; }
+      select { min-height: 46px; }
+      input::placeholder, textarea::placeholder { color: #5b6679; }
+      /* ---------- Карточка канала ---------- */
+      .list { display: grid; gap: 10px; }
+      .chan {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 12px 14px;
+        display: grid;
+        gap: 9px;
+      }
+      .chan.on { border-color: rgba(59,130,246,.6); }
+      .chan-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .chan-name { font-size: 16px; font-weight: 600; word-break: break-word; }
+      .chan-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+      .chan-src { font-size: 12px; color: var(--muted); word-break: break-word; }
+      .chan-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+      /* ---------- Переключатель (тач-цель 44 px) ---------- */
+      .switch {
+        position: relative;
+        flex: 0 0 auto;
+        width: 62px; height: 44px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+      }
+      .switch::before {
+        content: "";
+        position: absolute;
+        left: 0; right: 0; top: 8px; bottom: 8px;
+        border-radius: 999px;
+        background: #2a3345;
+        border: 1px solid var(--line);
+        transition: background .15s;
+      }
+      .switch .knob {
+        position: absolute;
+        top: 12px; left: 4px;
+        width: 20px; height: 20px;
+        border-radius: 50%;
+        background: #8b97ad;
+        transition: transform .15s, background .15s;
+      }
+      .switch.on::before { background: #1d4ed8; border-color: #2563eb; }
+      .switch.on .knob { transform: translateX(34px); background: #fff; }
+      /* ---------- Список приложений ---------- */
+      .app-list {
+        display: grid;
+        gap: 6px;
+        max-height: 46vh;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 6px;
+        background: var(--card-2);
+      }
+      .app-list:empty { display: none; }
+      .app-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 46px;
+        padding: 6px 8px;
+        border-radius: 10px;
+        background: var(--card);
+        border: 1px solid var(--line);
+      }
+      .app-row input { width: 22px; height: 22px; margin: 0; accent-color: var(--accent); flex: 0 0 auto; }
+      .app-text { display: grid; gap: 1px; min-width: 0; }
+      .app-label { font-size: 14px; word-break: break-word; }
+      .app-pkg { font-size: 11.5px; color: var(--muted); font-family: var(--mono); word-break: break-all; }
+      /* ---------- Логи ---------- */
+      .check { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-size: 14px; }
+      .check input { width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
+      .logbox {
+        background: var(--card-2);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 10px 12px;
+        font-family: var(--mono);
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
         word-break: break-word;
+        max-height: 58vh;
+        overflow-y: auto;
       }
-      .error-box.visible { display: block; }
-      details { font-size: 13px; color: var(--muted); }
-      details summary { cursor: pointer; padding: 4px 2px; }
-      details .kv { margin-top: 8px; color: var(--text); }
+      .log-line { display: flex; gap: 8px; padding: 1px 0; }
+      .log-ts { color: #64748b; flex: 0 0 auto; }
+      .log-lvl { flex: 0 0 auto; font-weight: 600; }
+      .log-msg { white-space: pre-wrap; word-break: break-word; }
+      .lvl-info .log-lvl { color: #7dd3fc; }
+      .lvl-warn .log-lvl { color: var(--warn); }
+      .lvl-err .log-lvl { color: var(--err); }
+      .log-empty { color: var(--muted); }
+      /* ---------- Обновления ---------- */
+      .kv { display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; margin: 0; font-size: 13px; }
+      .kv dt { color: var(--muted); }
+      .kv dd { margin: 0; word-break: break-word; }
+      /* ---------- Плашка сообщений ---------- */
+      .notice {
+        position: fixed;
+        left: 12px; right: 12px;
+        bottom: calc(78px + env(safe-area-inset-bottom));
+        z-index: 20;
+        max-width: 596px;
+        margin: 0 auto;
+        padding: 12px 14px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: #1b2231;
+        color: var(--text);
+        font-size: 13.5px;
+        line-height: 1.45;
+        word-break: break-word;
+        max-height: 38vh;
+        overflow-y: auto;
+        box-shadow: 0 10px 28px rgba(0,0,0,.45);
+      }
+      .notice.ok { background: #10281b; border-color: rgba(34,197,94,.5); color: #bbf7d0; }
+      .notice.err { background: #2a1218; border-color: #7f2934; color: #fecaca; }
+      /* ---------- Нижняя навигация (ровно 3 вкладки) ---------- */
+      .tabbar {
+        position: fixed;
+        left: 0; right: 0; bottom: 0;
+        z-index: 30;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
+        background: rgba(11, 13, 18, .97);
+        border-top: 1px solid var(--line);
+      }
+      .tab {
+        display: grid;
+        justify-items: center;
+        align-content: center;
+        gap: 2px;
+        min-height: 58px;
+        padding: 6px 4px;
+        border: 0;
+        border-radius: 12px;
+        background: transparent;
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+      .tab .tab-ico { font-size: 17px; line-height: 1; }
+      .tab.active { background: #1b2231; color: var(--text); box-shadow: inset 0 0 0 1px #33405a; }
     </style>
   </head>
   <body>
-    <main>
-      <header>
-        <h1>ProxyHydra</h1>
-        <p class="sub">Android · локальный прокси (proxy-only, mihomo in-process)</p>
-      </header>
+    <header class="topbar">
+      <div class="brand">
+        <h1>LocalNote</h1>
+        <p class="sub" id="topSub">Каналы, VPN и логи</p>
+      </div>
+      <button class="icon-btn" id="btnRefreshAll" aria-label="Обновить">⟳</button>
+    </header>
 
-      <section class="card" id="statusCard">
-        <div class="status-row">
-          <span class="pill busy" id="pill"><span class="dot"></span><span id="pillText">Проверка…</span></span>
-        </div>
-        <p class="message" id="message">Читаю статус канала…</p>
-        <div class="rows" id="rows" hidden>
-          <div class="proto" id="protoSocks" hidden>
-            <span>SOCKS5</span>
-            <code id="socksAddr">—</code>
+    <main>
+      <!-- ===================== Каналы ===================== -->
+      <section class="panel" id="panel-channels">
+        <div class="card">
+          <div class="row">
+            <span class="pill off" id="modePill"><span class="dot"></span><span id="modeText">Проверка…</span></span>
           </div>
-          <div class="proto" id="protoHttp" hidden>
-            <span>HTTP</span>
-            <code id="httpAddr">—</code>
+          <p class="line" id="statusLine">Читаю состояние…</p>
+          <div class="btn-row">
+            <button class="btn primary" id="btnStart">Запустить прокси</button>
+            <button class="btn danger" id="btnStopAll">Остановить всё</button>
+          </div>
+          <div class="btn-row single">
+            <button class="btn" id="btnRefreshCh">Обновить</button>
           </div>
         </div>
-        <div class="error-box" id="errorBox"></div>
+
+        <h2 class="sec">Каналы</h2>
+        <div class="list" id="channelList"></div>
+
+        <div class="card" id="dpiCard" hidden>
+          <div class="row-between">
+            <span class="label" id="dpiTitle">Профиль ByeDPI</span>
+            <button class="btn small" id="btnDpiCancel">Отмена</button>
+          </div>
+          <label class="field">
+            <span>Аргументы ByeDPI</span>
+            <textarea id="dpiArgs" rows="3" spellcheck="false" placeholder="--desync-http=1 --split-http=2"></textarea>
+          </label>
+          <label class="field">
+            <span>Хостлист (по одному в строке)</span>
+            <textarea id="dpiHosts" rows="3" spellcheck="false" placeholder="youtube.com&#10;googlevideo.com"></textarea>
+          </label>
+          <button class="btn primary" id="btnDpiSave">Применить профиль</button>
+          <p class="hint">Пустые аргументы — применится дефолтная стратегия движка. Пустой хостлист — десинк по всему трафику канала.</p>
+        </div>
+
+        <h2 class="sec">Импорт профиля</h2>
+        <div class="card">
+          <label class="field">
+            <span>Название канала</span>
+            <input id="impName" type="text" autocomplete="off" autocapitalize="off" placeholder="Например: Основной" />
+          </label>
+          <label class="field">
+            <span>Что импортируем</span>
+            <select id="impMode">
+              <option value="profile">Ссылка подписки / URI / base64 / YAML</option>
+              <option value="yaml">YAML-текст профиля</option>
+              <option value="dpi">ByeDPI (аргументы + хостлист)</option>
+            </select>
+          </label>
+          <label class="field" id="impTextField">
+            <span id="impTextLabel">Ссылка, URI, base64 или YAML</span>
+            <textarea id="impText" rows="4" spellcheck="false" placeholder="Вставьте ссылку подписки, vless/vmess/trojan URI или base64-подписку"></textarea>
+          </label>
+          <div id="impDpiFields" hidden>
+            <label class="field">
+              <span>Аргументы ByeDPI</span>
+              <textarea id="impArgs" rows="3" spellcheck="false" placeholder="--desync-http=1 --split-http=2"></textarea>
+            </label>
+            <label class="field">
+              <span>Хостлист (по одному в строке)</span>
+              <textarea id="impHosts" rows="3" spellcheck="false" placeholder="youtube.com&#10;googlevideo.com"></textarea>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="btnImport">Импортировать</button>
+            <button class="btn" id="btnImportQr">Импорт по QR</button>
+          </div>
+          <p class="hint">Новый профиль сохраняется под своим именем; включённым остаётся только один канал.</p>
+        </div>
+
+        <h2 class="sec">VPN</h2>
+        <div class="card">
+          <p class="line" id="vpnLine">Состояние VPN не прочитано.</p>
+          <div class="btn-row">
+            <button class="btn primary" id="btnVpnStart">Включить VPN</button>
+            <button class="btn" id="btnVpnStop">Выключить VPN</button>
+          </div>
+          <p class="hint">
+            VPN работает только для отмеченных приложений: остальной трафик идёт мимо туннеля.
+            Банки и маркетплейсы отмечать не нужно — они обычно ломаются под чужим IP.
+          </p>
+
+          <div class="row-between">
+            <span class="label">Приложения под VPN</span>
+            <span class="badge" id="selCount">выбрано 0</span>
+          </div>
+          <button class="btn" id="btnLoadApps">Загрузить список приложений</button>
+          <input id="appSearch" type="search" placeholder="Поиск по названию или пакету" />
+          <div class="app-list" id="appList"></div>
+
+          <div class="row-between">
+            <div>
+              <div class="label">Автозапуск после перезагрузки</div>
+              <div class="hint" id="autostartHint">Состояние не прочитано</div>
+            </div>
+            <button class="switch" id="swAutostart" role="switch" aria-checked="false" aria-label="Автозапуск"><span class="knob"></span></button>
+          </div>
+
+          <button class="btn" id="btnBattery">Не усыплять в фоне (батарея)</button>
+          <p class="hint" id="batteryLine">Разрешение ещё не запрашивалось.</p>
+        </div>
       </section>
 
-      <section class="card">
-        <div class="actions">
-          <button class="primary" id="start">Запустить</button>
-          <button class="danger" id="stop">Остановить</button>
-          <button class="full" id="refresh">Обновить статус</button>
+      <!-- ===================== Логи ===================== -->
+      <section class="panel" id="panel-logs" hidden>
+        <div class="card">
+          <div class="row-between">
+            <label class="check"><input type="checkbox" id="logErrorsOnly" /> только ошибки</label>
+            <label class="check"><input type="checkbox" id="logAuto" checked /> автообновление</label>
+          </div>
+          <div class="btn-row">
+            <button class="btn" id="btnLogCopy">Копировать</button>
+            <button class="btn danger" id="btnLogClear">Очистить</button>
+          </div>
+          <p class="hint" id="logMeta">Лог ещё не загружен.</p>
         </div>
-        <details id="details">
-          <summary>Технические детали</summary>
-          <dl class="kv" id="kv"></dl>
-        </details>
+        <div class="logbox" id="logBox"><div class="log-empty">Лог ещё не загружен.</div></div>
+      </section>
+
+      <!-- ===================== Обновления ===================== -->
+      <section class="panel" id="panel-updates" hidden>
+        <div class="card">
+          <dl class="kv" id="verList"></dl>
+          <div class="btn-row">
+            <button class="btn primary" id="btnCheckUpdates">Проверить обновления</button>
+            <button class="btn" id="btnDashboard">Открыть дашборд</button>
+          </div>
+          <p class="line" id="updLine">Проверка обновлений ещё не запускалась.</p>
+        </div>
+        <p class="hint">
+          Установка обновлений из мобильной сборки не подключена: новая версия ставится обычным
+          пакетом поверх текущей.
+        </p>
       </section>
     </main>
+
+    <div id="notice" class="notice" hidden></div>
+
+    <nav class="tabbar">
+      <button class="tab active" data-tab="channels" aria-selected="true"><span class="tab-ico">▤</span><span>Каналы</span></button>
+      <button class="tab" data-tab="logs" aria-selected="false"><span class="tab-ico">≡</span><span>Логи</span></button>
+      <button class="tab" data-tab="updates" aria-selected="false"><span class="tab-ico">⟳</span><span>Обновления</span></button>
+    </nav>
 
     <script>
       (function () {
         "use strict";
 
-        const $ = (id) => document.getElementById(id);
-        const pill = $("pill");
-        const pillText = $("pillText");
-        const message = $("message");
-        const errorBox = $("errorBox");
-        const rows = $("rows");
-        const protoSocks = $("protoSocks");
-        const protoHttp = $("protoHttp");
-        const socksAddr = $("socksAddr");
-        const httpAddr = $("httpAddr");
-        const kv = $("kv");
-        const startBtn = $("start");
-        const stopBtn = $("stop");
-        const refreshBtn = $("refresh");
+        const PLUGIN = "plugin:proxy-channels|";
+        const TABS = ["channels", "logs", "updates"];
+        const LOG_INTERVAL_MS = 2000;
+        const APP_LIST_LIMIT = 60;
 
-        let status = null;
-        let busy = false;
+        const state = {
+          tab: "channels",
+          tauri: false,
+          list: null,
+          status: null,
+          vpn: null,
+          apps: null,
+          selected: new Set(),
+          logs: [],
+          logsTimer: null,
+          logsBusy: false,
+          dpi: null,
+          appQuery: "",
+        };
 
-        function setPill(kind, text) {
-          pill.className = "pill " + kind;
-          pillText.textContent = text;
-        }
+        const byId = (id) => document.getElementById(id);
 
-        function showError(text) {
-          if (!text) {
-            errorBox.classList.remove("visible");
-            errorBox.textContent = "";
-            return;
-          }
-          errorBox.textContent = text;
-          errorBox.classList.add("visible");
-        }
-
-        function errText(e) {
-          if (!e) return "Неизвестная ошибка";
-          if (typeof e === "string") return e;
-          if (e.message) return String(e.message);
-          return String(e);
-        }
-
-        function invoke(cmd) {
-          const tauri = window.__TAURI__;
-          if (!tauri || !tauri.core || !tauri.core.invoke) {
-            return Promise.reject(new Error("Tauri IPC недоступен (страница открыта вне приложения)."));
-          }
-          return tauri.core.invoke("plugin:proxy-channels|" + cmd);
-        }
-
-        function renderDetails(st) {
-          kv.textContent = "";
-          if (!st) return;
-          const fields = [
-            ["Поддержка", st.supported ? "да" : "нет"],
-            ["Установлен", st.installed ? "да" : "нет"],
-            ["Запущен", st.running ? "да" : "нет"],
-            ["Версия", st.version || "—"],
-            ["Порт", st.port ? String(st.port) : "—"],
-            ["Каталог данных", st.data_dir || "—"],
-          ];
-          for (const [label, value] of fields) {
-            const dt = document.createElement("dt");
-            dt.textContent = label;
-            const dd = document.createElement("dd");
-            dd.textContent = value;
-            kv.appendChild(dt);
-            kv.appendChild(dd);
-          }
-        }
-
-        function render(st) {
-          status = st || null;
-          if (!st) {
-            setPill("err", "Нет данных");
-            message.textContent = "Статус недоступен.";
-            message.classList.add("muted");
-            rows.hidden = true;
-            renderDetails(null);
-            updateButtons();
-            return;
-          }
-
-          const running = Boolean(st.running);
-          const supported = Boolean(st.supported);
-          if (!supported) {
-            setPill("err", "Не поддерживается");
-          } else if (running) {
-            setPill("ok", "Канал работает");
-          } else {
-            setPill("off", "Остановлен");
-          }
-
-          message.textContent = st.message || (running ? "Локальный прокси активен." : "Канал остановлен.");
-          message.classList.toggle("muted", !running);
-
-          const addr = st.port ? "127.0.0.1:" + st.port : "";
-          if (running && addr) {
-            rows.hidden = false;
-            protoSocks.hidden = false;
-            protoHttp.hidden = false;
-            socksAddr.textContent = addr;
-            httpAddr.textContent = addr;
-          } else {
-            rows.hidden = true;
-          }
-
-          renderDetails(st);
-          updateButtons();
-        }
-
-        function updateButtons() {
-          const running = Boolean(status && status.running);
-          const supported = status ? Boolean(status.supported) : true;
-          startBtn.disabled = busy || !supported || running;
-          stopBtn.disabled = busy || !running;
-          refreshBtn.disabled = busy;
-          startBtn.textContent = running ? "Канал уже запущен" : "Запустить";
-        }
-
-        async function loadStatus(silent) {
-          if (busy) return;
-          busy = true;
-          if (!silent) showError("");
-          updateButtons();
-          try {
-            const st = await invoke("get_status");
-            render(st);
-            if (!silent) showError("");
-          } catch (e) {
-            render(null);
-            setPill("err", "Ошибка");
-            message.textContent = "Не удалось получить статус канала.";
-            message.classList.add("muted");
-            showError(errText(e));
-          } finally {
-            busy = false;
-            updateButtons();
-          }
-        }
-
-        async function runAction(cmd, busyText) {
-          if (busy) return;
-          busy = true;
-          showError("");
-          setPill("busy", busyText);
-          message.textContent = "Выполняется…";
-          message.classList.add("muted");
-          updateButtons();
-          try {
-            const st = await invoke(cmd);
-            render(st);
-            showError("");
-          } catch (e) {
-            showError(errText(e));
-            try {
-              const st = await invoke("get_status");
-              render(st);
-            } catch (_) {
-              render(status);
+        /* ---------- DOM-хелпер (без innerHTML, чтобы имена каналов не ломали разметку) ---------- */
+        function h(tag, attrs, ...kids) {
+          const node = document.createElement(tag);
+          if (attrs) {
+            for (const key of Object.keys(attrs)) {
+              const value = attrs[key];
+              if (value === null || value === undefined || value === false) continue;
+              if (key === "class") node.className = value;
+              else if (key === "text") node.textContent = String(value);
+              else if (key === "checked") node.checked = Boolean(value);
+              else if (key === "value") node.value = String(value);
+              else if (key.startsWith("on") && typeof value === "function") {
+                node.addEventListener(key.slice(2), value);
+              } else node.setAttribute(key, value === true ? "" : String(value));
             }
-          } finally {
-            busy = false;
-            updateButtons();
+          }
+          for (const kid of kids.flat(3)) {
+            if (kid === null || kid === undefined || kid === false) continue;
+            node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+          }
+          return node;
+        }
+
+        /* ---------- Ошибки и сообщения ---------- */
+        function errText(e) {
+          if (typeof e === "string") return e;
+          if (e && e.message) return String(e.message);
+          if (e === null || e === undefined) return "неизвестная ошибка";
+          try {
+            return JSON.stringify(e);
+          } catch (jsonErr) {
+            return String(e) + " (не удалось разобрать ошибку: " + String(jsonErr) + ")";
           }
         }
 
-        startBtn.addEventListener("click", () => runAction("start", "Запуск…"));
-        stopBtn.addEventListener("click", () => runAction("stop", "Остановка…"));
-        refreshBtn.addEventListener("click", () => loadStatus(false));
+        let noticeTimer = null;
+        function notice(text, kind) {
+          const box = byId("notice");
+          if (!text) {
+            box.hidden = true;
+            box.textContent = "";
+            box.className = "notice";
+            return;
+          }
+          box.hidden = false;
+          box.className = "notice " + (kind || "info");
+          box.textContent = text;
+          if (noticeTimer) {
+            clearTimeout(noticeTimer);
+            noticeTimer = null;
+          }
+          if (kind !== "err") {
+            noticeTimer = setTimeout(function () { notice(""); }, 6000);
+          }
+        }
+        const ok = (text) => notice(text, "ok");
+        const fail = (what, e) => notice(what + ": " + errText(e), "err");
+        const warnTxt = (list) =>
+          Array.isArray(list) && list.length ? " · " + list.join("; ") : "";
 
-        render(null);
-        updateButtons();
-        loadStatus(true);
+        /* ---------- Вызов команд плагина ---------- */
+        function hasTauri() {
+          const t = window.__TAURI__;
+          return !!(t && t.core && typeof t.core.invoke === "function");
+        }
+
+        function invokeCmd(cmd, args) {
+          if (!hasTauri()) {
+            return Promise.reject(
+              new Error("команды доступны только внутри приложения — страница открыта в браузере")
+            );
+          }
+          return window.__TAURI__.core.invoke(PLUGIN + cmd, args || {});
+        }
+
+        async function invokeOther(pluginCmd) {
+          if (!hasTauri()) {
+            throw new Error("команды доступны только внутри приложения — страница открыта в браузере");
+          }
+          return window.__TAURI__.core.invoke(pluginCmd);
+        }
+
+        /* ---------- Вкладки (ровно 3) ---------- */
+        function setTab(name) {
+          if (TABS.indexOf(name) === -1) return;
+          state.tab = name;
+          for (const key of TABS) {
+            byId("panel-" + key).hidden = key !== name;
+            const btn = document.querySelector('.tab[data-tab="' + key + '"]');
+            if (btn) {
+              btn.classList.toggle("active", key === name);
+              btn.setAttribute("aria-selected", key === name ? "true" : "false");
+            }
+          }
+          if (name === "logs") {
+            startLogs();
+            loadLogs();
+          } else {
+            stopLogs();
+          }
+          if (name === "channels") {
+            refreshChannels();
+            refreshVpn();
+          }
+          if (name === "updates") renderUpdates();
+        }
+
+        /* ---------- Статус режима ---------- */
+        function modeInfo() {
+          const vpn = state.vpn;
+          const st = state.status;
+          if (vpn && vpn.vpn_active) return { cls: "ok", text: "VPN включён" };
+          const proxyOnly = (vpn && vpn.proxy_only_active) || (st && st.running);
+          if (proxyOnly) return { cls: "ok", text: "Proxy-only (без VPN)" };
+          return { cls: "off", text: "Выключен" };
+        }
+
+        function activeChannelId() {
+          const vpn = state.vpn;
+          if (vpn && vpn.active_channel) return vpn.active_channel;
+          if (state.list && state.list.active_channel) return state.list.active_channel;
+          return null;
+        }
+
+        function renderStatus() {
+          const info = modeInfo();
+          byId("modePill").className = "pill " + info.cls;
+          byId("modeText").textContent = info.text;
+
+          const parts = [];
+          const id = activeChannelId();
+          const channels = (state.list && state.list.channels) || [];
+          const active = id ? channels.find(function (c) { return c.id === id; }) : null;
+          parts.push(id ? "Активный канал: " + (active ? active.name || id : id) : "Активный канал не выбран");
+          if (state.status && state.status.port) {
+            parts.push("локальный прокси на порту " + state.status.port);
+          }
+          if (state.vpn && state.vpn.vpn_active) {
+            parts.push("VPN пропускает только отмеченные приложения");
+          } else if (info.cls === "ok") {
+            parts.push("флаг VPN приложениям не выставляется (нет TRANSPORT_VPN)");
+          }
+          if (state.status && state.status.warning) parts.push(state.status.warning);
+          if (state.status && state.status.message && state.status.message !== "") {
+            parts.push(state.status.message);
+          }
+          byId("statusLine").textContent = parts.join(" · ");
+        }
+
+        /* ---------- Список каналов ---------- */
+        function kindLabel(ch) {
+          if (ch.kind === "dpi") return "ByeDPI";
+          if (ch.kind === "paid") return ch.engine ? "mihomo · " + ch.engine : "mihomo";
+          if (ch.kind === "combo") return "combo";
+          return ch.kind || ch.engine || "канал";
+        }
+
+        function channelCard(ch) {
+          const enabled = Boolean(ch.enabled);
+          const switchBtn = h(
+            "button",
+            {
+              class: "switch" + (enabled ? " on" : ""),
+              role: "switch",
+              "aria-checked": enabled ? "true" : "false",
+              "aria-label": "Включить канал " + (ch.name || ch.id),
+              onclick: function () { toggleChannel(ch); },
+            },
+            h("span", { class: "knob" })
+          );
+
+          const actions = h("div", { class: "chan-actions" });
+          if (ch.kind === "dpi") {
+            actions.append(
+              h("button", { class: "btn small", text: "Профиль ByeDPI", onclick: function () { openDpiEditor(ch); } })
+            );
+          }
+          const delBtn = h("button", { class: "btn small danger", text: "Удалить" });
+          delBtn.addEventListener("click", function () { removeChannel(ch, delBtn); });
+          actions.append(delBtn);
+
+          return h(
+            "div",
+            { class: "chan" + (enabled ? " on" : "") },
+            h(
+              "div",
+              { class: "chan-head" },
+              h("div", { class: "chan-name", text: ch.name || ch.id }),
+              switchBtn
+            ),
+            h(
+              "div",
+              { class: "chan-meta" },
+              h("span", { class: "badge", text: kindLabel(ch) }),
+              h("span", { class: "badge" + (ch.running ? " run" : ""), text: ch.running ? "запущен" : "остановлен" }),
+              h("span", { class: "badge", text: "порт " + (ch.port ? ch.port : "—") }),
+              ch.kind !== "dpi" && ch.has_profile === false
+                ? h("span", { class: "badge", text: "профиль не скачан" })
+                : null
+            ),
+            ch.source ? h("div", { class: "chan-src", text: "источник: " + ch.source }) : null,
+            (ch.warnings || []).map(function (w) { return h("p", { class: "warn", text: "• " + w }); }),
+            actions
+          );
+        }
+
+        function renderChannels() {
+          const wrap = byId("channelList");
+          wrap.textContent = "";
+          const list = state.list;
+          if (!list) {
+            wrap.append(
+              h("p", { class: "hint", text: state.tauri ? "Список каналов ещё не загружен." : "Открыто в браузере — список каналов недоступен." })
+            );
+            return;
+          }
+          const channels = Array.isArray(list.channels) ? list.channels : [];
+          if (!channels.length) {
+            wrap.append(h("p", { class: "hint", text: "Каналов пока нет — импортируйте профиль ниже." }));
+          }
+          for (const ch of channels) wrap.append(channelCard(ch));
+          for (const w of list.warnings || []) wrap.append(h("p", { class: "warn", text: "• " + w }));
+        }
+
+        async function refreshChannels() {
+          if (!state.tauri) {
+            renderStatus();
+            renderChannels();
+            return;
+          }
+          try {
+            state.list = await invokeCmd("channels_list");
+          } catch (e) {
+            fail("Список каналов не получен", e);
+          }
+          try {
+            state.status = await invokeCmd("get_status");
+          } catch (e) {
+            fail("Статус локального прокси не получен", e);
+          }
+          renderChannels();
+          renderStatus();
+        }
+
+        async function toggleChannel(ch) {
+          const want = !ch.enabled;
+          try {
+            const out = await invokeCmd("channel_enable_mobile", { id: ch.id, enabled: want });
+            ok(
+              (want ? "Канал включён: " : "Канал выключен: ") +
+                (ch.name || ch.id) +
+                warnTxt(out && out.warnings)
+            );
+            await refreshChannels();
+            await refreshVpn();
+          } catch (e) {
+            fail("Не удалось переключить канал «" + (ch.name || ch.id) + "»", e);
+          }
+        }
+
+        async function removeChannel(ch, btn) {
+          if (btn.dataset.armed !== "1") {
+            btn.dataset.armed = "1";
+            btn.textContent = "Нажмите ещё раз";
+            return;
+          }
+          btn.disabled = true;
+          try {
+            const out = await invokeCmd("channel_delete_mobile", { id: ch.id });
+            ok(
+              (out && out.deleted === false ? "Канал не удалён: " : "Канал удалён: ") +
+                (ch.name || ch.id) +
+                warnTxt(out && out.warnings)
+            );
+            await refreshChannels();
+            await refreshVpn();
+          } catch (e) {
+            btn.disabled = false;
+            fail("Не удалось удалить канал «" + (ch.name || ch.id) + "»", e);
+          }
+        }
+
+        /* ---------- Профиль ByeDPI ---------- */
+        function openDpiEditor(ch) {
+          state.dpi = ch;
+          byId("dpiTitle").textContent = "Профиль ByeDPI · " + (ch.name || ch.id);
+          byId("dpiArgs").value = "";
+          byId("dpiHosts").value = "";
+          byId("dpiCard").hidden = false;
+          byId("dpiCard").scrollIntoView({ block: "center" });
+        }
+
+        function closeDpiEditor() {
+          state.dpi = null;
+          byId("dpiCard").hidden = true;
+        }
+
+        async function saveDpiProfile() {
+          const ch = state.dpi;
+          if (!ch) return;
+          try {
+            const out = await invokeCmd("channel_set_byedpi_profile", {
+              id: ch.id,
+              byedpi_args: byId("dpiArgs").value,
+              hostlist: byId("dpiHosts").value,
+            });
+            ok(
+              "Профиль ByeDPI сохранён: аргументов " +
+                (out && out.args !== undefined ? out.args : "?") +
+                ", доменов " +
+                (out && out.hostlist_lines !== undefined ? out.hostlist_lines : "?") +
+                warnTxt(out && out.warnings)
+            );
+            closeDpiEditor();
+            await refreshChannels();
+          } catch (e) {
+            fail("Не удалось сохранить профиль ByeDPI", e);
+          }
+        }
+
+        /* ---------- Импорт профиля ---------- */
+        function syncImportMode() {
+          const mode = byId("impMode").value;
+          const dpi = mode === "dpi";
+          byId("impTextField").hidden = dpi;
+          byId("impDpiFields").hidden = !dpi;
+          byId("impTextLabel").textContent =
+            mode === "yaml" ? "YAML-текст профиля (можно base64)" : "Ссылка, URI, base64 или YAML";
+        }
+
+        async function importProfile() {
+          const name = byId("impName").value.trim();
+          const mode = byId("impMode").value;
+          if (!name) {
+            notice("Укажите название канала — без него импорт невозможен.", "err");
+            return;
+          }
+          const req = { name: name };
+          if (mode === "dpi") {
+            const args = byId("impArgs").value.trim();
+            const hosts = byId("impHosts").value.trim();
+            if (!args && !hosts) {
+              notice("Для ByeDPI-канала заполните аргументы или хостлист.", "err");
+              return;
+            }
+            req.byedpi_args = args;
+            req.hostlist = hosts;
+          } else {
+            const text = byId("impText").value.trim();
+            if (!text) {
+              notice(
+                mode === "yaml" ? "Вставьте YAML-текст профиля." : "Вставьте ссылку, URI, base64 или YAML.",
+                "err"
+              );
+              return;
+            }
+            if (mode === "yaml") req.yaml_text = text;
+            else req.input = text;
+          }
+
+          const btn = byId("btnImport");
+          btn.disabled = true;
+          notice("Импорт «" + name + "» выполняется…", "info");
+          try {
+            const out = await invokeCmd("channel_import_profile", req);
+            ok(
+              "Импортирован канал «" +
+                ((out && out.name) || name) +
+                "» (" +
+                (out && out.kind ? out.kind : "?") +
+                "), узлов: " +
+                (out && out.nodes !== undefined ? out.nodes : "?") +
+                (out && out.fetched === false ? ", профиль не скачан — сохранена только ссылка" : "") +
+                (out && out.enabled ? ", канал сразу включён" : "") +
+                warnTxt(out && out.warnings)
+            );
+            byId("impName").value = "";
+            byId("impText").value = "";
+            byId("impArgs").value = "";
+            byId("impHosts").value = "";
+            await refreshChannels();
+            await refreshVpn();
+          } catch (e) {
+            fail("Импорт не выполнен", e);
+          } finally {
+            btn.disabled = false;
+          }
+        }
+
+        async function importByQr() {
+          try {
+            const out = await invokeCmd("profile_import_qr");
+            ok("Импорт по QR: " + (out && out.name ? out.name : "готово"));
+            await refreshChannels();
+          } catch (e) {
+            notice("Импорт по QR недоступен: " + errText(e), "err");
+          }
+        }
+
+        /* ---------- VPN ---------- */
+        function renderVpn() {
+          const vpn = state.vpn;
+          const line = byId("vpnLine");
+          if (!vpn) {
+            line.textContent = state.tauri ? "Состояние VPN не прочитано." : "Открыто в браузере — состояние VPN недоступно.";
+            byId("autostartHint").textContent = "Состояние не прочитано";
+            setSwitch(byId("swAutostart"), false);
+            renderApps();
+            return;
+          }
+          const parts = [];
+          parts.push("VPN: " + (vpn.vpn_active ? "включён" : "выключен"));
+          parts.push("Proxy-only: " + (vpn.proxy_only_active ? "активен" : "нет"));
+          if (vpn.supported === false && vpn.reason) parts.push("Причина: " + vpn.reason);
+          const allowed = Array.isArray(vpn.allowed_packages) ? vpn.allowed_packages : [];
+          if (vpn.vpn_active) parts.push("приложений в туннеле: " + allowed.length);
+          line.textContent = parts.join(" · ");
+          byId("autostartHint").textContent =
+            vpn.supported === false
+              ? "Недоступно: " + (vpn.reason || "причина не указана")
+              : vpn.autostart
+                ? "Включён"
+                : "Выключен";
+          setSwitch(byId("swAutostart"), Boolean(vpn.autostart));
+          const startBtn = byId("btnVpnStart");
+          const stopBtn = byId("btnVpnStop");
+          startBtn.disabled = vpn.supported === false;
+          stopBtn.disabled = vpn.supported === false || !vpn.vpn_active;
+        }
+
+        function setSwitch(btn, on) {
+          btn.classList.toggle("on", Boolean(on));
+          btn.setAttribute("aria-checked", on ? "true" : "false");
+        }
+
+        async function refreshVpn() {
+          if (!state.tauri) {
+            renderVpn();
+            return;
+          }
+          try {
+            const vpn = await invokeCmd("vpn_get_state");
+            state.vpn = vpn;
+            const allowed = vpn && Array.isArray(vpn.allowed_packages) ? vpn.allowed_packages : [];
+            if (state.selected.size === 0 && allowed.length) {
+              for (const pkg of allowed) state.selected.add(pkg);
+            }
+          } catch (e) {
+            fail("Состояние VPN не получено", e);
+          }
+          renderVpn();
+          renderApps();
+        }
+
+        async function vpnStart() {
+          const packages = Array.from(state.selected);
+          if (!packages.length) {
+            notice("Отметьте хотя бы одно приложение: VPN работает только для выбранных приложений.", "err");
+            return;
+          }
+          try {
+            const out = await invokeCmd("vpn_start", { allowed_packages: packages });
+            if (out && out.supported === false) {
+              notice("VPN недоступен: " + (out.reason || "причина не указана"), "err");
+            } else {
+              ok(
+                "VPN запрошен для приложений: " +
+                  packages.length +
+                  (out && out.vpn_active ? " (активен)" : "") +
+                  warnTxt(out && out.warnings)
+              );
+            }
+            await refreshVpn();
+            await refreshChannels();
+          } catch (e) {
+            fail("Не удалось включить VPN", e);
+          }
+        }
+
+        async function vpnStop() {
+          try {
+            const out = await invokeCmd("vpn_stop");
+            if (out && out.supported === false) {
+              notice("VPN недоступен: " + (out.reason || "причина не указана"), "err");
+            } else {
+              ok(out && out.vpn_active ? "VPN всё ещё активен — повторите остановку." : "VPN остановлен.");
+            }
+            await refreshVpn();
+            await refreshChannels();
+          } catch (e) {
+            fail("Не удалось остановить VPN", e);
+          }
+        }
+
+        async function loadApps() {
+          try {
+            const out = await invokeCmd("installed_apps_list");
+            state.apps = out;
+            if (out && out.supported === false) {
+              notice("Список приложений недоступен: " + (out.reason || "причина не указана"), "err");
+            } else {
+              ok("Приложений получено: " + ((out && out.apps && out.apps.length) || 0));
+            }
+            renderApps();
+          } catch (e) {
+            fail("Список приложений не получен", e);
+          }
+        }
+
+        function renderApps() {
+          const wrap = byId("appList");
+          wrap.textContent = "";
+          const apps = state.apps && Array.isArray(state.apps.apps) ? state.apps.apps : [];
+          byId("selCount").textContent = "выбрано " + state.selected.size;
+
+          if (!apps.length) {
+            const reason =
+              state.apps && state.apps.reason
+                ? state.apps.reason
+                : state.tauri
+                  ? "нажмите «Загрузить список приложений»"
+                  : "открыто в браузере";
+            wrap.append(h("p", { class: "hint", text: "Список приложений пуст: " + reason }));
+            return;
+          }
+
+          const q = state.appQuery.trim().toLowerCase();
+          const filtered = apps.filter(function (a) {
+            if (!q) return true;
+            const label = String(a.label || "").toLowerCase();
+            const pkg = String(a.package || "").toLowerCase();
+            return label.indexOf(q) !== -1 || pkg.indexOf(q) !== -1;
+          });
+          if (!filtered.length) {
+            wrap.append(h("p", { class: "hint", text: "По запросу ничего не найдено." }));
+            return;
+          }
+          const shown = filtered.slice(0, APP_LIST_LIMIT);
+          for (const app of shown) {
+            const pkg = String(app.package || "");
+            const box = h("input", { type: "checkbox", checked: state.selected.has(pkg) });
+            box.addEventListener("change", function () {
+              if (box.checked) state.selected.add(pkg);
+              else state.selected.delete(pkg);
+              byId("selCount").textContent = "выбрано " + state.selected.size;
+            });
+            wrap.append(
+              h(
+                "label",
+                { class: "app-row" },
+                box,
+                h(
+                  "span",
+                  { class: "app-text" },
+                  h("span", { class: "app-label", text: app.label || pkg }),
+                  h("span", { class: "app-pkg", text: pkg })
+                )
+              )
+            );
+          }
+          if (filtered.length > shown.length) {
+            wrap.append(
+              h("p", {
+                class: "hint",
+                text: "Показано " + shown.length + " из " + filtered.length + " — уточните поиск.",
+              })
+            );
+          }
+        }
+
+        async function toggleAutostart() {
+          const want = !(state.vpn && state.vpn.autostart);
+          try {
+            const out = await invokeCmd("mobile_autostart_set", { enabled: want });
+            if (out && out.supported === false) {
+              notice("Автозапуск недоступен: " + (out.reason || "причина не указана"), "err");
+            } else {
+              ok(out && out.enabled ? "Автозапуск включён." : "Автозапуск выключен.");
+            }
+            await refreshVpn();
+          } catch (e) {
+            fail("Не удалось изменить автозапуск", e);
+          }
+        }
+
+        async function requestBattery() {
+          try {
+            const out = await invokeCmd("request_battery_exemption");
+            if (out && out.supported === false) {
+              byId("batteryLine").textContent = "Недоступно: " + (out.reason || "причина не указана");
+              notice("Исключение из оптимизации батареи недоступно: " + (out.reason || "причина не указана"), "err");
+              return;
+            }
+            if (out && out.granted) {
+              byId("batteryLine").textContent = "Разрешение выдано: приложение не будет усыпляться в фоне.";
+              ok("Разрешение на работу в фоне выдано.");
+            } else {
+              const reason = (out && out.reason) || "система не выдала разрешение";
+              byId("batteryLine").textContent = "Разрешение не выдано: " + reason;
+              notice("Разрешение не выдано: " + reason, "err");
+            }
+          } catch (e) {
+            fail("Не удалось запросить исключение из оптимизации батареи", e);
+          }
+        }
+
+        /* ---------- Логи ---------- */
+        function fmtTime(tsMs) {
+          const d = new Date(Number(tsMs) || 0);
+          if (isNaN(d.getTime())) return "--:--:--";
+          const p = (n) => (n < 10 ? "0" + n : String(n));
+          return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+        }
+
+        function levelClass(level) {
+          const lvl = String(level || "").toUpperCase();
+          if (lvl === "ERROR" || lvl === "ERR") return "lvl-err";
+          if (lvl === "WARN" || lvl === "WARNING") return "lvl-warn";
+          return "lvl-info";
+        }
+
+        function renderLogs() {
+          const box = byId("logBox");
+          box.textContent = "";
+          const errorsOnly = byId("logErrorsOnly").checked;
+          const lines = state.logs.filter(function (l) {
+            if (!errorsOnly) return true;
+            const lvl = String(l.level || "").toUpperCase();
+            return lvl === "ERROR" || lvl === "ERR" || lvl === "WARN" || lvl === "WARNING";
+          });
+          if (!lines.length) {
+            box.append(
+              h("div", {
+                class: "log-empty",
+                text: errorsOnly ? "Строк с ошибками и предупреждениями нет." : "Лог пуст.",
+              })
+            );
+            return;
+          }
+          const frag = document.createDocumentFragment();
+          for (const l of lines) {
+            frag.append(
+              h(
+                "div",
+                { class: "log-line " + levelClass(l.level) },
+                h("span", { class: "log-ts", text: fmtTime(l.ts_ms) }),
+                h("span", { class: "log-lvl", text: String(l.level || "INFO").toUpperCase() }),
+                h("span", {
+                  class: "log-msg",
+                  text: (l.target ? String(l.target) + ": " : "") + String(l.message || ""),
+                })
+              )
+            );
+          }
+          box.append(frag);
+          box.scrollTop = box.scrollHeight;
+        }
+
+        async function loadLogs() {
+          if (!state.tauri) {
+            byId("logMeta").textContent = "Открыто в браузере — лог приложения недоступен.";
+            renderLogs();
+            return;
+          }
+          if (state.logsBusy) return;
+          state.logsBusy = true;
+          try {
+            const out = await invokeCmd("logs_tail", { limit: 300 });
+            state.logs = out && Array.isArray(out.lines) ? out.lines : [];
+            byId("logMeta").textContent =
+              "записей: " + state.logs.length + (out && out.capacity ? " (буфер до " + out.capacity + ")" : "");
+            renderLogs();
+          } catch (e) {
+            byId("logMeta").textContent = "Лог не получен: " + errText(e);
+            fail("Лог не получен", e);
+          } finally {
+            state.logsBusy = false;
+          }
+        }
+
+        function startLogs() {
+          stopLogs();
+          if (!byId("logAuto").checked) return;
+          state.logsTimer = setInterval(function () {
+            if (state.tab === "logs") loadLogs();
+          }, LOG_INTERVAL_MS);
+        }
+
+        function stopLogs() {
+          if (state.logsTimer) {
+            clearInterval(state.logsTimer);
+            state.logsTimer = null;
+          }
+        }
+
+        async function clearLogs() {
+          try {
+            const n = await invokeCmd("logs_clear");
+            ok("Лог очищен, удалено записей: " + (typeof n === "number" ? n : "?"));
+            state.logs = [];
+            renderLogs();
+            await loadLogs();
+          } catch (e) {
+            fail("Не удалось очистить лог", e);
+          }
+        }
+
+        async function copyLogs() {
+          const text = state.logs
+            .map(function (l) {
+              return fmtTime(l.ts_ms) + " " + String(l.level || "") + " " + (l.target ? l.target + ": " : "") + String(l.message || "");
+            })
+            .join("\n");
+          if (!text) {
+            notice("Копировать нечего: лог пуст.", "err");
+            return;
+          }
+          try {
+            if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+              throw new Error("буфер обмена недоступен в этом WebView");
+            }
+            await navigator.clipboard.writeText(text);
+            ok("Лог скопирован в буфер обмена.");
+          } catch (e) {
+            fail("Копирование не удалось", e);
+          }
+        }
+
+        /* ---------- Обновления ---------- */
+        async function appVersionInfo() {
+          const t = window.__TAURI__;
+          if (!t || !t.app || typeof t.app.getVersion !== "function") {
+            return { value: "недоступно", error: "модуль версии приложения не подключён" };
+          }
+          try {
+            const v = await t.app.getVersion();
+            return { value: v ? String(v) : "—", error: null };
+          } catch (e) {
+            return { value: "недоступно", error: errText(e) };
+          }
+        }
+
+        async function renderUpdates() {
+          const list = byId("verList");
+          list.textContent = "";
+          const appVer = await appVersionInfo();
+          const st = state.status;
+          const rows = [
+            ["Версия приложения", appVer.error ? appVer.value + " (" + appVer.error + ")" : appVer.value],
+            ["Версия прокси-модуля", (st && st.version) || "—"],
+            ["Канал запущен", st ? (st.running ? "да" : "нет") : "—"],
+            ["Каталог данных", (st && st.data_dir) || "—"],
+          ];
+          for (const row of rows) {
+            list.append(h("dt", { text: row[0] }), h("dd", { text: row[1] }));
+          }
+        }
+
+        async function checkUpdates() {
+          byId("updLine").textContent = "Проверяю обновления…";
+          try {
+            const res = await invokeOther("plugin:about-updates|check_update");
+            const ver = res && (res.version || res.tag || res.latest);
+            byId("updLine").textContent = ver
+              ? "Доступно обновление: " + String(ver)
+              : "Обновлений нет — установлена последняя версия.";
+            ok("Проверка обновлений выполнена.");
+          } catch (e) {
+            byId("updLine").textContent = "Проверка обновлений недоступна в мобильной сборке: " + errText(e);
+          }
+        }
+
+        async function openDashboard() {
+          try {
+            const url = await invokeCmd("open_dashboard");
+            byId("updLine").textContent = url
+              ? "Адрес дашборда: " + String(url)
+              : "Дашборд недоступен: адрес не получен.";
+          } catch (e) {
+            byId("updLine").textContent = "Дашборд недоступен: " + errText(e);
+          }
+        }
+
+        /* ---------- Запуск / остановка прокси ---------- */
+        async function startProxy() {
+          try {
+            const st = await invokeCmd("start");
+            state.status = st;
+            renderStatus();
+            await refreshChannels();
+            await refreshVpn();
+            ok("Прокси запущен." + (st && st.message ? " " + st.message : ""));
+          } catch (e) {
+            fail("Не удалось запустить прокси", e);
+          }
+        }
+
+        async function stopAll() {
+          try {
+            const st = await invokeCmd("stop");
+            state.status = st;
+            renderStatus();
+            await refreshChannels();
+            ok("Прокси остановлен.");
+          } catch (e) {
+            fail("Не удалось остановить прокси", e);
+          }
+        }
+
+        /* ---------- Привязка событий ---------- */
+        function wire() {
+          for (const btn of document.querySelectorAll(".tab[data-tab]")) {
+            btn.addEventListener("click", function () { setTab(btn.dataset.tab); });
+          }
+          byId("btnRefreshAll").addEventListener("click", function () {
+            refreshChannels();
+            refreshVpn();
+            if (state.tab === "logs") loadLogs();
+            if (state.tab === "updates") renderUpdates();
+          });
+          byId("btnRefreshCh").addEventListener("click", function () {
+            refreshChannels();
+            refreshVpn();
+          });
+          byId("btnStart").addEventListener("click", startProxy);
+          byId("btnStopAll").addEventListener("click", stopAll);
+
+          byId("btnDpiSave").addEventListener("click", saveDpiProfile);
+          byId("btnDpiCancel").addEventListener("click", closeDpiEditor);
+
+          byId("impMode").addEventListener("change", syncImportMode);
+          byId("btnImport").addEventListener("click", importProfile);
+          byId("btnImportQr").addEventListener("click", importByQr);
+
+          byId("btnVpnStart").addEventListener("click", vpnStart);
+          byId("btnVpnStop").addEventListener("click", vpnStop);
+          byId("btnLoadApps").addEventListener("click", loadApps);
+          byId("appSearch").addEventListener("input", function (ev) {
+            state.appQuery = ev.target.value || "";
+            renderApps();
+          });
+          byId("swAutostart").addEventListener("click", toggleAutostart);
+          byId("btnBattery").addEventListener("click", requestBattery);
+
+          byId("logErrorsOnly").addEventListener("change", renderLogs);
+          byId("logAuto").addEventListener("change", function () {
+            if (byId("logAuto").checked) startLogs();
+            else stopLogs();
+          });
+          byId("btnLogCopy").addEventListener("click", copyLogs);
+          byId("btnLogClear").addEventListener("click", clearLogs);
+
+          byId("btnCheckUpdates").addEventListener("click", checkUpdates);
+          byId("btnDashboard").addEventListener("click", openDashboard);
+        }
+
+        /* ---------- Старт ---------- */
+        function init() {
+          state.tauri = hasTauri();
+          wire();
+          syncImportMode();
+          if (!state.tauri) {
+            notice(
+              "Открыто в браузере: команды приложения недоступны. Запустите LocalNote на телефоне.",
+              "err"
+            );
+          }
+          setTab("channels");
+        }
+
+        init();
       })();
     </script>
   </body>
