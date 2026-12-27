@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Hydra",
-  "identifier": "org.hydrachannels.app",
+  "productName": "LocalNote",
+  "identifier": "org.localnote.helper",
   "build": {
     "beforeDevCommand": "",
     "beforeBuildCommand": "npm run android:frontend",

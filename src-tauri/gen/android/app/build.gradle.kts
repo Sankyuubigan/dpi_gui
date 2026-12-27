@@ -57,10 +57,10 @@ if (releaseTaskRequested && !releaseSigningReady) {
 
 android {
     compileSdk = 36
-    namespace = "org.hydrachannels.app"
+    namespace = "org.localnote.helper"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "org.hydrachannels.app"
+        applicationId = "org.localnote.helper"
         // minSdk 29 (Android 10+): требование плана (ConnectivityManager
         // .getConnectionOwnerUid() для UID-фильтра VPN-модуля plugin-proxy-channels,
         // W^X для .so из jniLibs).

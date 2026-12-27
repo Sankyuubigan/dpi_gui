@@ -1,4 +1,4 @@
-/src/main/java/org/hydrachannels/app/generated
+/src/main/java/org/localnote/helper/generated
 /src/main/jniLibs/**/*.so
 /src/main/assets/tauri.conf.json
 /tauri.build.gradle.kts
