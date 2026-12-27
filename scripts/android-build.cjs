@@ -5,7 +5,7 @@
 // Что делает скрипт (fail-closed, без «тихих» APK):
 //   1. До сборки проверяет сгенерированный Android-проект
 //      (src-tauri/gen/android): minSdk = 29, нейтральные applicationId /
-//      namespace = org.hydrachannels.app, label Hydra (strings.xml).
+//      namespace = org.localnote.helper, label LocalNote (strings.xml).
 //   2. Для release-сборки требует креды подписи: env HYDRA_* либо
 //      signing.properties (общий release keystore King Orch/Hydra вне git).
 //      Пароли НИКОГДА не печатаются и не хранятся в репо. Debug-сборка
@@ -42,9 +42,9 @@ const stringsXmlPath = path.join(
   "strings.xml",
 );
 
-const EXPECTED_APP_ID = "org.hydrachannels.app";
+const EXPECTED_APP_ID = "org.localnote.helper";
 const EXPECTED_MIN_SDK = 29;
-const EXPECTED_LABEL = "Hydra";
+const EXPECTED_LABEL = "LocalNote";
 
 // Нативные библиотеки, без которых APK Hydra неработоспособен:
 // libhydra_lib.so — мобильный entrypoint (src-tauri/src/lib.rs, crate hydra_lib);
