@@ -126,9 +126,25 @@
       .btn:active:not(:disabled) { transform: translateY(1px); }
       .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
       .btn-row.single { grid-template-columns: 1fr; }
+      /* ---------- Отчёт переноса профиля с компьютера ---------- */
+      .report {
+        display: grid;
+        gap: 6px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: var(--card-2);
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      .report.ok { border-color: rgba(34,197,94,.45); }
+      .report.err { border-color: #7f2934; }
+      .report-title { font-weight: 600; word-break: break-word; }
+      .report-line { color: var(--muted); word-break: break-word; }
+      .file-name { margin: 0; font-size: 12.5px; color: var(--muted); word-break: break-all; }
       /* ---------- Поля ---------- */
       .field { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
-      input[type="text"], input[type="search"], textarea, select {
+      input[type="text"], input[type="search"], input[type="password"], textarea, select {
         width: 100%;
         min-height: 46px;
         padding: 11px 12px;
@@ -367,11 +383,46 @@
               <textarea id="impHosts" rows="3" spellcheck="false" placeholder="youtube.com&#10;googlevideo.com"></textarea>
             </label>
           </div>
-          <div class="btn-row">
+          <div class="btn-row single">
             <button class="btn primary" id="btnImport">Импортировать</button>
-            <button class="btn" id="btnImportQr">Импорт по QR</button>
           </div>
           <p class="hint">Новый профиль сохраняется под своим именем; включённым остаётся только один канал.</p>
+        </div>
+
+        <h2 class="sec">Перенос с компьютера</h2>
+        <div class="card" id="transferCard">
+          <p class="hint">
+            На компьютере откройте перенос настроек: QR-код (живёт 120 секунд) или файл .profileh (до 64 КБ).
+            Телефон и компьютер должны быть в одной Wi-Fi сети.
+          </p>
+
+          <div class="btn-row single">
+            <button class="btn primary" id="btnScanQr">Сканировать QR камерой</button>
+          </div>
+
+          <label class="field">
+            <span>Ссылка из QR-кода (если камеры нет — вставьте вручную)</span>
+            <textarea id="trUri" rows="2" spellcheck="false" autocapitalize="off" placeholder="localpair://pair?host=192.168.1.5&amp;port=52143&amp;key=…"></textarea>
+          </label>
+          <div class="btn-row single">
+            <button class="btn" id="btnImportUri">Импортировать по ссылке</button>
+          </div>
+
+          <div class="btn-row single">
+            <button class="btn" id="btnPickFile">Выбрать файл .profileh</button>
+          </div>
+          <input id="trFile" type="file" accept=".profileh,.txt,.json,text/plain,application/json" hidden />
+          <p class="file-name" id="trFileName">Файл не выбран</p>
+
+          <label class="field">
+            <span>Пароль файла (если задавали при экспорте)</span>
+            <input id="trPass" type="password" autocomplete="off" placeholder="Пусто — файл без пароля" />
+          </label>
+          <div class="btn-row single">
+            <button class="btn primary" id="btnImportFile">Импортировать из файла</button>
+          </div>
+
+          <div class="report" id="trReport" hidden></div>
         </div>
 
         <h2 class="sec">VPN</h2>
@@ -863,14 +914,358 @@
           }
         }
 
-        async function importByQr() {
-          try {
-            const out = await invokeCmd("profile_import_qr");
-            ok("Импорт по QR: " + (out && out.name ? out.name : "готово"));
-            await refreshChannels();
-          } catch (e) {
-            notice("Импорт по QR недоступен: " + errText(e), "err");
+        /* ---------- Перенос настроек с компьютера (QR-ссылка / файл) ---------- */
+        // Команды фасада plugin-proxy-channels, которые нужны для переноса бандла.
+        // Пока их нет — UI честно говорит «требуется команда фасада», а не делает вид, что импортировал.
+        const TRANSFER_CMDS = { uri: "profile_import_uri", file: "profile_import_file_b64" };
+        const TRANSFER_SCHEMES = ["localpair://", "kingorch://"];
+        const TRANSFER_MAX_BYTES = 64 * 1024;
+        const QR_SCAN_TIMEOUT_MS = 60000;
+        const QR_SCAN_INTERVAL_MS = 250;
+
+        function transferReport(kind, title, lines) {
+          const box = byId("trReport");
+          box.textContent = "";
+          box.hidden = false;
+          box.className = "report" + (kind ? " " + kind : "");
+          box.append(h("div", { class: "report-title", text: title }));
+          for (const line of lines || []) {
+            if (!line) continue;
+            box.append(h("div", { class: "report-line", text: line }));
           }
+        }
+
+        function transferFail(title, lines) {
+          transferReport("err", title, lines);
+          notice(title, "err");
+        }
+
+        function isMissingCommand(e) {
+          const t = errText(e).toLowerCase();
+          return t.includes("not found") || t.includes("unknown command") || t.includes("не найдена");
+        }
+
+        // Тексты ошибок ядра переноса (profile-transfer-core) → понятные человеку фразы.
+        function transferErrorText(e) {
+          const raw = errText(e);
+          const low = raw.toLowerCase();
+          if (low.includes("уже выдан") || low.includes("срок жизни") || low.includes("http 410") || low.includes("http 404")) {
+            return "Ссылка из QR-кода уже использована или срок её жизни истёк (120 секунд). Нажмите на компьютере «Показать QR» заново.";
+          }
+          if (low.includes("расшифровать") || low.includes("неверный пароль")) {
+            return "Не удалось расшифровать профиль: неверный пароль или файл повреждён.";
+          }
+          if (low.includes("крипто") || low.includes("aead")) {
+            return "Не удалось расшифровать профиль: ключ из QR-кода не подошёл (QR устарел или выдан другим компьютером). Покажите QR на компьютере заново.";
+          }
+          if (low.includes("формат зашифрованного")) {
+            return "Файл не похож на выгрузку профиля (.profileh).";
+          }
+          if (low.includes("qr-ссылка") || low.includes("схема uri") || low.includes("baduri")) {
+            return "Это не ссылка переноса: нужна ссылка вида localpair://… (или kingorch://…).";
+          }
+          if (low.includes("ошибка сети") || low.includes("network") || low.includes("timeout") || low.includes("refused") || low.includes("unreachable")) {
+            return "Нет связи с компьютером: проверьте, что телефон и компьютер в одной Wi-Fi сети и на компьютере открыт экспорт QR.";
+          }
+          return raw;
+        }
+
+        async function runTransfer(kind, args) {
+          const cmd = TRANSFER_CMDS[kind];
+          try {
+            return { ok: true, out: await invokeCmd(cmd, args) };
+          } catch (e) {
+            if (isMissingCommand(e)) return { ok: false, missing: cmd };
+            return { ok: false, error: e };
+          }
+        }
+
+        function renderTransferOutcome(out) {
+          const rep = out && typeof out === "object" ? out : {};
+          const added = Array.isArray(rep.added) ? rep.added : [];
+          const same = Array.isArray(rep.skipped_same) ? rep.skipped_same : [];
+          const conflict = Array.isArray(rep.skipped_conflict) ? rep.skipped_conflict : [];
+          const invalid = Array.isArray(rep.skipped_invalid) ? rep.skipped_invalid : [];
+          const lines = [
+            "Добавлено каналов: " + added.length + (added.length ? " — " + added.join(", ") : ""),
+            same.length ? "Уже такие же (пропущены): " + same.length + " — " + same.join(", ") : null,
+            conflict.length ? "Конфликт по имени (пропущены): " + conflict.length + " — " + conflict.join(", ") : null,
+            invalid.length ? "Не приняты: " + invalid.length + " — " + invalid.join(", ") : null,
+          ];
+          for (const w of Array.isArray(rep.warnings) ? rep.warnings : []) lines.push("• " + w);
+          const total = added.length + same.length + conflict.length + invalid.length;
+          if (!total) {
+            transferReport("err", "Импорт не дал результата: команда вернула пустой отчёт.", lines);
+            return;
+          }
+          if (added.length) {
+            transferReport("ok", "Профиль перенесён", lines);
+            ok("Профиль перенесён: добавлено каналов " + added.length);
+            return;
+          }
+          if (conflict.length || invalid.length) {
+            transferReport("err", "Ни один канал не добавлен", lines);
+            notice("Перенос не добавил ни одного канала", "err");
+            return;
+          }
+          transferReport("ok", "Все каналы уже были на телефоне", lines);
+          ok("Все каналы уже были на телефоне");
+        }
+
+        function transferNeedsFacade(cmd) {
+          transferFail("Требуется команда фасада: " + cmd, [
+            "В этой сборке команды " + cmd + " нет — профиль с компьютера не перенесён.",
+            "Нужна доработка plugin-proxy-channels: profile_import_uri (ссылка из QR) и profile_import_file_b64 (файл .profileh).",
+          ]);
+        }
+
+        async function importByUri() {
+          const field = byId("trUri");
+          const uri = String(field.value || "").replace(/\s+/g, "");
+          if (!uri) {
+            transferFail("Вставьте ссылку из QR-кода или отсканируйте код камерой.", []);
+            field.focus();
+            return;
+          }
+          const low = uri.toLowerCase();
+          if (!TRANSFER_SCHEMES.some(function (p) { return low.indexOf(p) === 0; })) {
+            transferFail("Это не ссылка переноса.", [
+              "Ожидается ссылка вида localpair://… (или kingorch://…).",
+              "Ссылки подписок и vless://… импортируйте в блоке «Импорт профиля» выше.",
+            ]);
+            return;
+          }
+          if (uri.length > TRANSFER_MAX_BYTES) {
+            transferFail("Ссылка слишком длинная (больше 64 КБ) — перенос не поддерживается.", []);
+            return;
+          }
+          const btn = byId("btnImportUri");
+          btn.disabled = true;
+          transferReport("", "Перенос по ссылке…", ["Телефон забирает профиль с компьютера по Wi-Fi."]);
+          try {
+            const res = await runTransfer("uri", { uri: uri });
+            if (res.ok) {
+              field.value = "";
+              renderTransferOutcome(res.out);
+              await refreshChannels();
+              await refreshVpn();
+              return;
+            }
+            if (res.missing) {
+              transferNeedsFacade(res.missing);
+              return;
+            }
+            transferFail("Перенос не выполнен.", [transferErrorText(res.error)]);
+          } finally {
+            btn.disabled = false;
+          }
+        }
+
+        function onTransferFilePicked() {
+          const input = byId("trFile");
+          const file = input.files && input.files[0];
+          byId("trFileName").textContent = file
+            ? "Выбран файл: " + file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " КБ)"
+            : "Файл не выбран";
+        }
+
+        // Файл .profileh — бинарный (зашифрованный бандл), поэтому читаем его как base64,
+        // а не как текст: file.text() испортил бы байты.
+        function readFileBase64(file) {
+          return new Promise(function (resolve, reject) {
+            const reader = new FileReader();
+            reader.onerror = function () {
+              const err = reader.error;
+              reject(new Error("ошибка чтения файла: " + (err && err.message ? err.message : "неизвестно")));
+            };
+            reader.onload = function () {
+              const url = String(reader.result || "");
+              const comma = url.indexOf(",");
+              if (comma < 0) {
+                reject(new Error("файл не прочитан как base64"));
+                return;
+              }
+              resolve(url.slice(comma + 1));
+            };
+            reader.readAsDataURL(file);
+          });
+        }
+
+        async function importByFile() {
+          const input = byId("trFile");
+          const file = input.files && input.files[0];
+          if (!file) {
+            transferFail("Файл не выбран.", ["Нажмите «Выбрать файл .profileh» и укажите выгрузку с компьютера."]);
+            return;
+          }
+          if (file.size > TRANSFER_MAX_BYTES) {
+            transferFail("Файл больше 64 КБ — перенос не поддерживается.", [
+              "Выбранный файл: " + file.name + " (" + Math.round(file.size / 1024) + " КБ).",
+            ]);
+            return;
+          }
+          let b64 = "";
+          try {
+            b64 = await readFileBase64(file);
+          } catch (e) {
+            transferFail("Не удалось прочитать файл.", [errText(e)]);
+            return;
+          }
+          b64 = String(b64 || "").replace(/\s+/g, "");
+          if (!b64) {
+            transferFail("Файл пустой.", [file.name]);
+            return;
+          }
+          if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+            transferFail("Файл повреждён: это не выгрузка профиля (.profileh).", [file.name]);
+            return;
+          }
+          const pass = byId("trPass").value;
+          const btn = byId("btnImportFile");
+          btn.disabled = true;
+          transferReport("", "Перенос из файла…", [file.name]);
+          try {
+            const res = await runTransfer("file", { b64: b64, password: pass ? pass : null });
+            if (res.ok) {
+              byId("trPass").value = "";
+              renderTransferOutcome(res.out);
+              await refreshChannels();
+              await refreshVpn();
+              return;
+            }
+            if (res.missing) {
+              transferNeedsFacade(res.missing);
+              return;
+            }
+            transferFail("Перенос не выполнен.", [transferErrorText(res.error)]);
+          } finally {
+            btn.disabled = false;
+          }
+        }
+
+        function qrUnavailable(reason) {
+          transferFail("Камера недоступна: " + reason, [
+            "Вставьте ссылку из QR-кода в поле выше — импорт по ссылке работает так же.",
+          ]);
+          byId("trUri").focus();
+        }
+
+        async function scanQr() {
+          const btn = byId("btnScanQr");
+          const md = navigator.mediaDevices;
+          if (!md || typeof md.getUserMedia !== "function") {
+            qrUnavailable("в этой сборке нет доступа к камере (нужно разрешение CAMERA в манифесте)");
+            return;
+          }
+          if (typeof window.BarcodeDetector !== "function") {
+            qrUnavailable("в этом WebView нет декодера QR-кодов");
+            return;
+          }
+          let detector = null;
+          try {
+            detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+          } catch (e) {
+            qrUnavailable("декодер QR не создался: " + errText(e));
+            return;
+          }
+
+          btn.disabled = true;
+          let stream = null;
+          const video = document.createElement("video");
+          video.muted = true;
+          video.setAttribute("playsinline", "");
+          video.style.cssText =
+            "position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#000;z-index:9998";
+          const hint = document.createElement("div");
+          hint.textContent = "Наведите камеру на QR-код с компьютера…";
+          hint.style.cssText =
+            "position:fixed;left:50%;top:24px;transform:translateX(-50%);background:rgba(0,0,0,.72);color:#fff;" +
+            "padding:8px 16px;border-radius:999px;font-size:14px;z-index:9999;pointer-events:none";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.textContent = "Отмена";
+          cancelBtn.style.cssText =
+            "position:fixed;left:50%;bottom:32px;transform:translateX(-50%);background:rgba(0,0,0,.72);color:#fff;" +
+            "border:1px solid rgba(255,255,255,.4);padding:10px 24px;border-radius:999px;font-size:15px;z-index:9999";
+
+          let result = null;
+          try {
+            stream = await md.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+            document.body.append(video, hint, cancelBtn);
+            video.srcObject = stream;
+            await video.play();
+            result = await new Promise(function (resolve) {
+              let settled = false;
+              let timer = 0;
+              let timeout = 0;
+              const settle = function (value) {
+                if (settled) return;
+                settled = true;
+                window.clearInterval(timer);
+                window.clearTimeout(timeout);
+                cancelBtn.removeEventListener("click", onCancel);
+                resolve(value);
+              };
+              const onCancel = function () { settle({ kind: "cancelled" }); };
+              cancelBtn.addEventListener("click", onCancel);
+              const tick = function () {
+                if (settled) return;
+                if (video.readyState < 2 || video.videoWidth <= 0) return;
+                detector
+                  .detect(video)
+                  .then(function (codes) {
+                    if (settled) return;
+                    for (const code of codes || []) {
+                      const value = code && code.rawValue ? String(code.rawValue).trim() : "";
+                      if (value) {
+                        settle({ kind: "ok", text: value });
+                        return;
+                      }
+                    }
+                  })
+                  .catch(function (e) {
+                    settle({ kind: "error", message: errText(e) });
+                  });
+              };
+              timer = window.setInterval(tick, QR_SCAN_INTERVAL_MS);
+              timeout = window.setTimeout(function () { settle({ kind: "no-qr" }); }, QR_SCAN_TIMEOUT_MS);
+              tick();
+            });
+          } catch (e) {
+            result = { kind: "error", message: errText(e) };
+          } finally {
+            if (stream) {
+              for (const track of stream.getTracks()) track.stop();
+            }
+            video.remove();
+            hint.remove();
+            cancelBtn.remove();
+            btn.disabled = false;
+          }
+
+          if (!result) {
+            transferFail("Сканер QR не сработал.", []);
+            return;
+          }
+          if (result.kind === "ok") {
+            byId("trUri").value = result.text;
+            await importByUri();
+            return;
+          }
+          if (result.kind === "no-qr") {
+            transferFail("QR-код не распознан за 60 секунд.", [
+              "Попробуйте ещё раз или вставьте ссылку из QR-кода вручную.",
+            ]);
+            return;
+          }
+          if (result.kind === "error") {
+            transferFail("Камера не открылась.", [
+              result.message,
+              "Вставьте ссылку из QR-кода вручную — импорт по ссылке работает так же.",
+            ]);
+            return;
+          }
+          transferReport("", "Сканирование отменено.", []);
         }
 
         /* ---------- VPN ---------- */
@@ -1306,7 +1701,11 @@
 
           byId("impMode").addEventListener("change", syncImportMode);
           byId("btnImport").addEventListener("click", importProfile);
-          byId("btnImportQr").addEventListener("click", importByQr);
+          byId("btnScanQr").addEventListener("click", scanQr);
+          byId("btnImportUri").addEventListener("click", importByUri);
+          byId("btnPickFile").addEventListener("click", function () { byId("trFile").click(); });
+          byId("trFile").addEventListener("change", onTransferFilePicked);
+          byId("btnImportFile").addEventListener("click", importByFile);
 
           byId("btnVpnStart").addEventListener("click", vpnStart);
           byId("btnVpnStop").addEventListener("click", vpnStop);
