@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Камера для сканирования QR «Перенос с компьютера» (mobile/index.html):
+         запрос runtime-разрешения и выдачу WebView делает wry
+         (RustWebChromeClient.onPermissionRequest -> activity.requestPermissions(CAMERA)),
+         без записи CAMERA в манифест WebView не отдаёт камеру в getUserMedia. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Камера не обязательна для установки: сканирование QR - необязательная функция -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
