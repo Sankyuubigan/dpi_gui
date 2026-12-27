@@ -7,7 +7,7 @@ use std::net::{
     UdpSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -712,5 +712,94 @@ fn udp_associate_preserves_domain_and_drops_frag() {
     assert_eq!(count, 1, "FRAG-датаграмма дошла до upstream: {after:?}");
 
     drop(control);
+    server.stop().unwrap();
+}
+
+#[test]
+fn unavailable_details_calls_resolver_outside_policy_lock() {
+    // Резолвер, который реентерно зовёт методы сервера (те берут `policy`-лок).
+    // Старый код звал резолвер ПОД `policy`-локом → гарантированный самодедлок
+    // (кейс 27.12: combo_status → unavailable_details → instance_port → COMBOS).
+    let slot: Arc<Mutex<Option<Weak<ComboServer>>>> = Arc::new(Mutex::new(None));
+    let slot_for_resolver = Arc::clone(&slot);
+    let resolver: Arc<dyn MemberPortResolver> = Arc::new(move |id: &str| -> Option<u16> {
+        let server = slot_for_resolver
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        if let Some(server) = server {
+            let _ = server.members();
+            let _ = server.last_active_member();
+        }
+        (id == "live").then_some(7900)
+    });
+    let server = ComboServer::bind_test(
+        vec!["live".to_string(), "dead".to_string()],
+        resolver,
+        fast_config(),
+    )
+    .expect("bind_test");
+    *slot.lock().unwrap() = Some(Arc::downgrade(&server));
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+    let srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = tx.send(srv.unavailable_details());
+    });
+    let details = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("резолвер вызван под policy-локом: самодедлок в unavailable_details");
+    assert!(
+        details.iter().any(|d| d == "dead: остановлен"),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().any(|d| d == "live: доступен"),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn select_calls_resolver_outside_policy_lock() {
+    // Тот же инвариант для select(): реентерный резолвер + живая SOCKS-сессия.
+    // Под `policy`-локом сессия зависала бы на этапе выбора участника.
+    let refused_port = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let slot: Arc<Mutex<Option<Weak<ComboServer>>>> = Arc::new(Mutex::new(None));
+    let slot_for_resolver = Arc::clone(&slot);
+    let resolver: Arc<dyn MemberPortResolver> = Arc::new(move |_id: &str| -> Option<u16> {
+        let server = slot_for_resolver
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        if let Some(server) = server {
+            let _ = server.members();
+        }
+        Some(refused_port)
+    });
+    let server = ComboServer::bind_test(
+        vec!["member".to_string()],
+        resolver,
+        fast_config(),
+    )
+    .expect("bind_test");
+    server.start().expect("start");
+    *slot.lock().unwrap() = Some(Arc::downgrade(&server));
+
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let port = server.bound_port();
+    thread::spawn(move || {
+        let target = Target::Domain("example.com".into(), 80);
+        let (_stream, rep) = socks_connect(port, &target);
+        let _ = tx.send(rep);
+    });
+    let rep = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("резолвер вызван под policy-локом: самодедлок в select");
+    assert_ne!(rep, wire::REP_OK);
     server.stop().unwrap();
 }

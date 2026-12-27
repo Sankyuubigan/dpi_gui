@@ -5,6 +5,7 @@
 //! `MemberPortResolver`, конфиг политики инжектируется. TCP-сессии и UDP-
 //! ассоциации после `REP=0x00` к участнику не мигрируют.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
@@ -265,19 +266,49 @@ impl ComboServer {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// Снимок состава под `policy`-локом + резолв живых портов ВНЕ лока.
+    /// Резолвер может брать собственные локи или делать блокирующие TCP-пробы
+    /// (как в демоне): звать его под `policy` нельзя — любые реентерные вызовы
+    /// (например, статус/список участников) самодедлокируются на нереентерабельном
+    /// мьютексе, а медленный резолв стопорит все combo-сессии.
+    fn resolve_member_ports(&self) -> (Vec<String>, HashMap<String, Option<u16>>) {
+        let roster = lock_or_recover(&self.policy).members().to_vec();
+        let mut ports = HashMap::with_capacity(roster.len());
+        for id in &roster {
+            ports.insert(id.clone(), self.resolver.live_port(id));
+        }
+        (roster, ports)
+    }
+
     fn select(&self) -> Selection {
-        let policy = lock_or_recover(&self.policy);
         let hint = self.health_hint.as_ref().map(|h| h.as_ref());
-        policy.select(
-            self.now_ms(),
-            |id| self.resolver.live_port(id),
-            hint,
-        )
+        for attempt in 0..3 {
+            let (roster, ports) = self.resolve_member_ports();
+            let policy = lock_or_recover(&self.policy);
+            // Состав могли поменять, пока резолвили порты: переснимаем (кроме
+            // последней попытки — там берём что есть, неизвестные = недоступны).
+            if attempt == 2 || policy.members() == roster.as_slice() {
+                return policy.select(
+                    self.now_ms(),
+                    |id| ports.get(id).copied().flatten(),
+                    hint,
+                );
+            }
+        }
+        unreachable!("select loop always returns on last attempt")
     }
 
     pub fn unavailable_details(&self) -> Vec<String> {
-        let policy = lock_or_recover(&self.policy);
-        policy.unavailable_details(self.now_ms(), |id| self.resolver.live_port(id))
+        for attempt in 0..3 {
+            let (roster, ports) = self.resolve_member_ports();
+            let policy = lock_or_recover(&self.policy);
+            if attempt == 2 || policy.members() == roster.as_slice() {
+                return policy.unavailable_details(self.now_ms(), |id| {
+                    ports.get(id).copied().flatten()
+                });
+            }
+        }
+        unreachable!("unavailable_details loop always returns on last attempt")
     }
 
     fn exhausted_reply(&self, last_target_reject_rep: Option<u8>) -> u8 {
