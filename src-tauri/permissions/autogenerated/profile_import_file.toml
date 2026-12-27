@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-profile-import-file"
+description = "Enables the profile_import_file command without any pre-configured scope."
+commands.allow = ["profile_import_file"]
+
+[[permission]]
+identifier = "deny-profile-import-file"
+description = "Denies the profile_import_file command without any pre-configured scope."
+commands.deny = ["profile_import_file"]

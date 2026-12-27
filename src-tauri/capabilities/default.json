@@ -87,6 +87,11 @@
     "allow-export-voice-diag",
     "allow-job-start",
     "allow-job-cancel",
-    "allow-job-get-state"
+    "allow-job-get-state",
+    "allow-profile-export-qr",
+    "allow-profile-export-cancel",
+    "allow-profile-import-by-uri",
+    "allow-profile-export-file",
+    "allow-profile-import-file"
   ]
 }

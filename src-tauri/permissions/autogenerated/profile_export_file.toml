@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-profile-export-file"
+description = "Enables the profile_export_file command without any pre-configured scope."
+commands.allow = ["profile_export_file"]
+
+[[permission]]
+identifier = "deny-profile-export-file"
+description = "Denies the profile_export_file command without any pre-configured scope."
+commands.deny = ["profile_export_file"]
