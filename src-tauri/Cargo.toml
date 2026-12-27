@@ -41,6 +41,11 @@ log = "0.4"
 # `cargo check --lib --target aarch64-linux-android` не тянул Windows-only стек
 # (winreg/windows-sys/headless_chrome/native-tls/WinDivert-движки и т.п.).
 [target.'cfg(windows)'.dependencies]
+# Перенос профиля Windows ↔ Android (Тикет 4b, часть 1/2): шифрование бандла,
+# LAN-выдача по QR, схема бандла — общий крейт cross-app-plugins.
+profile-transfer-core = { path = "../../cross-app-plugins/profile-transfer-core" }
+# Атомарная запись JSON-файлов каналов/настроек (tmp + rename).
+json-store = { path = "../../cross-app-plugins/json-store" }
 tauri-plugin-shell = "2.0.0"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 tauri-plugin-process = "2"

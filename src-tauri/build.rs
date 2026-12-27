@@ -149,6 +149,13 @@ fn main() {
                 "app_routing_status",
                 "app_routing_start",
                 "app_routing_stop",
+                // Перенос настроек Windows↔Android (Тикет 4b, 27.12.26):
+                // QR-хендофф по LAN + обмен файлом (profile-transfer-core).
+                "profile_export_qr",
+                "profile_export_cancel",
+                "profile_import_by_uri",
+                "profile_export_file",
+                "profile_import_file",
             ])),
     )
     .expect("failed to run tauri-build");

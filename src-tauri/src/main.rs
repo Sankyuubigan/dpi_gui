@@ -118,6 +118,7 @@ mod app_error;
 // Единый реестр долгих заданий (спец 22.12.26, Этап 3): циклы тестов живут
 // в Rust, UI — проекция через job_event; ремаунт вкладки их не теряет.
 mod job_registry;
+mod profile_transfer;
 
 use tauri::AppHandle;
 
@@ -1363,6 +1364,11 @@ fn main() {
             job_registry::job_start,
             job_registry::job_cancel,
             job_registry::job_get_state,
+            profile_transfer::profile_export_qr,
+            profile_transfer::profile_export_cancel,
+            profile_transfer::profile_import_by_uri,
+            profile_transfer::profile_export_file,
+            profile_transfer::profile_import_file,
             dpi_probe_tcp,
             pac_set,
             paid_channel_create,
@@ -1420,6 +1426,7 @@ fn main() {
                     domain_monitor::stop_domain_monitor();
                     dpi_channel::shutdown_in_process_for_exit();
                     proxy_core::shutdown_for_exit();
+                    profile_transfer::shutdown();
                 }
             }
         })
