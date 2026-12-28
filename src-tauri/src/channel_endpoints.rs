@@ -103,6 +103,240 @@ pub fn legacy_proxy_dir() -> Result<PathBuf, String> {
         .map(|base| base.join("DPI_GUI").join("proxy"))
         .ok_or_else(|| "не удалось определить LOCALAPPDATA".to_string())
 }
+ 
+// ===================== ensure_daemon: сам поднимаем демон =====================
+// Инцидент 28.12: ProxyHydra стал тонким клиентом `proxy-channels-daemon.exe`,
+// но никто его не запускал — после перезагрузки/сборки ни один канал не
+// включался («connection timed out» в логе). Демон поднимаем сами: при старте
+// приложения и лениво перед первой командой канала. Де-элевация через
+// explorer.exe — как в plugin-proxy-channels (демон обязан жить в medium IL,
+// иначе он наследует admin-токен elevated-хоста).
+ 
+/// Порт демона по умолчанию (SSOT с crates/daemon/src/main.rs).
+const DAEMON_DEFAULT_PORT: u16 = 20141;
+/// Имя бинаря демона.
+#[cfg(windows)]
+const DAEMON_EXE_NAME: &str = "proxy-channels-daemon.exe";
+#[cfg(not(windows))]
+const DAEMON_EXE_NAME: &str = "proxy-channels-daemon";
+/// Минимальный интервал между попытками поднять демон (защита от шторма).
+const ENSURE_THROTTLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Сколько ждём готовности демона после запуска.
+const ENSURE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Шаг опроса готовности.
+const ENSURE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+ 
+/// Живой демон? `server.json` читается, `/api/health` отвечает ok.
+pub fn daemon_alive() -> bool {
+    DaemonClient::open()
+        .and_then(|c| c.health())
+        .map(|h| h.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .unwrap_or(false)
+}
+ 
+/// Порт для запуска демона: из живого `server.json` (переживаем рестарт на
+/// том же порту), иначе дефолт.
+fn daemon_start_port() -> u16 {
+    fs::read_to_string(daemon_data_dir().unwrap_or_default().join("server.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
+        .filter(|p| *p > 0 && *p <= u16::MAX as u64)
+        .map(|p| p as u16)
+        .unwrap_or(DAEMON_DEFAULT_PORT)
+}
+ 
+/// Поиск бинаря демона: (a) рядом с текущим exe (+bin/, +родитель),
+/// (b) `%LOCALAPPDATA%\proxy-channels\bin`, (c) PATH.
+fn find_daemon_exe() -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(DAEMON_EXE_NAME));
+            candidates.push(dir.join("bin").join(DAEMON_EXE_NAME));
+            candidates.push(dir.join("..").join(DAEMON_EXE_NAME));
+        }
+    }
+    if let Ok(dir) = daemon_data_dir() {
+        candidates.push(dir.join("bin").join(DAEMON_EXE_NAME));
+    }
+    for c in &candidates {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    // PATH — последний резерв.
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let c = dir.join(DAEMON_EXE_NAME);
+            if c.is_file() {
+                return Ok(c);
+            }
+        }
+    }
+    Err("демон каналов не запущен: proxy-channels-daemon.exe не найден (искал рядом с ProxyHydra, в %LOCALAPPDATA%\\proxy-channels\\bin, в PATH)".to_string())
+}
+ 
+/// Elevated ли наш процесс (для де-элевации запуска демона).
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            &mut elev as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(tok);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    false
+}
+ 
+/// Запуск бинаря демона. Elevated-хост → через `explorer.exe` (medium IL,
+/// аргументы через env — explorer не передаёт argv). Иначе напрямую,
+/// CREATE_NO_WINDOW.
+fn spawn_daemon_process(exe: &Path, data_dir: &Path, port: u16) -> Result<(), String> {
+    let _ = fs::create_dir_all(data_dir);
+    log::info!(
+        "[Канал] поднимаю демон каналов {} (port={}, elevated_host={})",
+        exe.display(),
+        port,
+        is_elevated()
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        // Тестовый шов: explorer.exe НЕ пробрасывает env-переменные (демон
+        // стартует с дефолтными data_dir/портом), поэтому изолированный
+        // живой тест (temp data_dir + порт 20941) форсирует прямой запуск.
+        // В проде переменная не задаётся — де-элевация работает как в
+        // plugin-proxy-channels.
+        let force_direct = std::env::var_os("PROXY_CHANNELS_DAEMON_NO_DELEVATE").is_some();
+        if is_elevated() && !force_direct {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.arg(exe);
+            cmd.env("HYDRA_CHANNELS_DATA_DIR", data_dir);
+            cmd.env("HYDRA_CHANNELS_PORT", port.to_string());
+            return cmd
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("explorer.exe де-элевация демона: {e}"));
+        }
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--data-dir").arg(data_dir);
+        cmd.arg("--port").arg(port.to_string());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        return cmd
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("запуск {}: {e}", exe.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--data-dir").arg(data_dir);
+        cmd.arg("--port").arg(port.to_string());
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("запуск {}: {e}", exe.display()))
+    }
+}
+ 
+/// Кэш последней неудачной попытки (Instant + ошибка): живой демон проверяется
+/// всегда, троттлится только повторный spawn.
+static ENSURE_LAST: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+    std::sync::Mutex::new(None);
+ 
+/// Гарантирует живой демон: проверяет здоровье, при необходимости находит
+/// бинарь, запускает и ждёт готовности (до 10 с, шаг 200 мс). Повторные
+/// попытки поднятия — не чаще раза в 5 с (живой демон — всегда Ok без
+/// троттлинга, чтобы не ломал тесты с мок-демоном).
+pub fn ensure_daemon() -> Result<(), String> {
+    if daemon_alive() {
+        return Ok(());
+    }
+    {
+        let mut last = ENSURE_LAST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, err)) = last.as_ref() {
+            if ts.elapsed() < ENSURE_THROTTLE {
+                return Err(err.clone());
+            }
+        }
+    }
+    let data_dir = daemon_data_dir()?;
+    let exe = match find_daemon_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            *ENSURE_LAST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), e.clone()));
+            return Err(e);
+        }
+    };
+    let port = daemon_start_port();
+    if let Err(e) = spawn_daemon_process(&exe, &data_dir, port) {
+        *ENSURE_LAST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), e.clone()));
+        return Err(e);
+    }
+    let deadline = std::time::Instant::now() + ENSURE_WAIT;
+    loop {
+        if daemon_alive() {
+            log::info!(
+                "[Канал] демон каналов поднят: {} (port={})",
+                exe.display(),
+                port
+            );
+            *ENSURE_LAST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let e = format!(
+                "демон каналов не поднялся за {} мс после запуска {} (port={}; проверь логи демона)",
+                ENSURE_WAIT.as_millis(),
+                exe.display(),
+                port
+            );
+            *ENSURE_LAST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), e.clone()));
+            return Err(e);
+        }
+        std::thread::sleep(ENSURE_POLL);
+    }
+}
+ 
+/// ensure_daemon для старта приложения: результат — в лог (владелец видит
+/// причину в proxyhydra.log, а не «connection timed out» постфактум).
+pub fn ensure_daemon_logged() {
+    match ensure_daemon() {
+        Ok(()) => log::info!("[Канал] демон каналов доступен при старте"),
+        Err(e) => log::warn!("[Канал] демон каналов не поднят при старте: {e}"),
+    }
+}
+ 
 
 /// Клиент локального демона: `Authorization: Bearer <control.token>` + строгий
 /// Host/Origin (демон отвечает 401/403 на чужой Host или без токена).
@@ -889,6 +1123,127 @@ mod tests {
     fn path_segment_escapes_user_names() {
         assert_eq!(path_segment("paid"), "paid");
         assert_eq!(path_segment("cell 1/2"), "cell%201%2F2");
+    }
+
+    /// Живой прогон (гейт ТЗ, инцидент 28.12) — ИЗОЛИРОВАННЫЙ: боевой демон
+    /// (порт 20141) и боевой `%LOCALAPPDATA%\proxy-channels` НЕ трогаются.
+    /// Запуск: `cargo test --bins live_ensure_daemon -- --ignored --nocapture`
+    /// (proxy-channels-daemon.exe должен быть в PATH, напр.
+    /// D:\Programs\cargo-target\release).
+    /// Тест создаёт `temp/live/data`, кладёт туда `server.json` с портом 20941,
+    /// ставит `PROXY_CHANNELS_DATA_DIR` на эту папку, поднимает демон через
+    /// `ensure_daemon()`, проверяет `/api/health` => ok:true и гасит ТОЛЬКО
+    /// свой процесс по pid из `temp/live/data/server.json` (не по имени образа).
+    #[test]
+    #[ignore = "живой прогон: поднимает изолированный демон на temp-порту 20941"]
+    fn live_ensure_daemon_spawns_real_daemon() {
+        struct L;
+        impl log::Log for L {
+            fn enabled(&self, m: &log::Metadata) -> bool {
+                m.level() <= log::Level::Info
+            }
+            fn log(&self, r: &log::Record) {
+                if self.enabled(r.metadata()) {
+                    eprintln!("[{}] {}", r.level(), r.args());
+                }
+            }
+            fn flush(&self) {}
+        }
+        static LOGGER: L = L;
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Info);
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("temp")
+            .join("live");
+        let data_dir = root.join("data");
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).expect("temp/live/data создаётся");
+        // Изолированный порт 20941 (не боевой 20141) — daemon_start_port()
+        // возьмёт его из server.json копии.
+        fs::write(
+            data_dir.join("server.json"),
+            r#"{"pid":0,"port":20941}"#,
+        )
+        .expect("server.json копии");
+        std::env::set_var("PROXY_CHANNELS_DATA_DIR", &data_dir);
+        // explorer.exe не пробрасывает env — для изолированного порта/папки
+        // форсируем прямой запуск (тестовый шов, в проде не задаётся).
+        std::env::set_var("PROXY_CHANNELS_DAEMON_NO_DELEVATE", "1");
+        // Важно: изолированный демон НЕ должен поднимать enabled-каналы
+        // (mihomo занял бы боевые порты 6546/7897, которые держит демон владельца).
+        // Демон читает PROXY_CHANNELS_NO_RESTORE (см. crates/daemon/src/main.rs).
+        std::env::set_var("PROXY_CHANNELS_NO_RESTORE", "1");
+
+        assert!(
+            find_daemon_exe().is_ok(),
+            "proxy-channels-daemon.exe должен быть в PATH (напр. D:\\Programs\\cargo-target\\release)"
+        );
+        assert!(
+            !daemon_alive(),
+            "изолированный порт 20941 должен быть свободен до старта"
+        );
+
+        ensure_daemon().expect("ensure_daemon должен поднять изолированный демон");
+        assert!(daemon_alive(), "демон должен быть жив после ensure_daemon");
+        let client = DaemonClient::open().expect("клиент к поднятому демону");
+        let health = client.health().expect("GET /api/health");
+        assert_eq!(
+            health.get("ok").and_then(|v| v.as_bool()),
+            Some(true),
+            "health должен отвечать ok:true, получено: {health}"
+        );
+
+        // pid своего демона — из server.json копии; гасим ТОЛЬКО его.
+        let srv: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(data_dir.join("server.json")).expect("server.json демона"),
+        )
+        .expect("server.json — json");
+        let pid = srv
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .expect("pid в server.json");
+        let port = srv
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .expect("port в server.json");
+        assert_eq!(port, 20941, "демон должен слушать изолированный порт");
+        eprintln!("LIVE OK: изолированный демон pid={pid} port={port}, /api/health => {health}");
+
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .output();
+        for _ in 0..25 {
+            if !daemon_alive() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(!daemon_alive(), "изолированный демон должен быть погашен");
+    }
+
+    /// Инцидент 28.12: если бинарь демона не нашёлся — ошибка обязана быть
+    /// человеческой (где искали), а не «connection timed out».
+    #[test]
+    fn find_daemon_exe_reports_human_error_when_missing() {
+        match find_daemon_exe() {
+            Ok(path) => {
+                // На машине владельца демон может лежать в PATH — тогда
+                // проверяем только имя найденного бинаря.
+                assert_eq!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some(DAEMON_EXE_NAME),
+                    "найден не тот бинарь: {}",
+                    path.display()
+                );
+            }
+            Err(e) => {
+                assert!(e.contains("не найден"), "нет причины: {e}");
+                assert!(e.contains("%LOCALAPPDATA%"), "нет мест поиска: {e}");
+                assert!(e.contains("PATH"), "нет мест поиска: {e}");
+            }
+        }
     }
 
     #[test]

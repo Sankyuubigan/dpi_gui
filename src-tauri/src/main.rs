@@ -1330,6 +1330,13 @@ fn main() {
         // строки — INFO и выше.
         .setup(|_app| {
             log::set_max_level(log::LevelFilter::Info);
+            // Инцидент 28.12: ProxyHydra — тонкий клиент демона каналов, но
+            // никто его не запускал. Поднимаем демон в фоне при старте
+            // (в т.ч. через автозапуск Windows): не блокируем окно, ожидание
+            // готовности — до 10 с внутри ensure_daemon.
+            std::thread::spawn(|| {
+                crate::channel_endpoints::ensure_daemon_logged();
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

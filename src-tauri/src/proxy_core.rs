@@ -159,6 +159,24 @@ pub fn guard_owner_set(id: &str) {
     }
 }
 
+/// Троттлинг лога недоступности демона (инцидент 28.12): статус опрашивается
+/// каждые 3 с, а при мёртвом демоне в лог летело 3-5 строк в секунду
+/// (700+ строк в минуту). Пишем не чаще раза в 10 с.
+static DAEMON_DOWN_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Пора ли писать warn о недоступности демона (чистое правило: не чаще раза
+/// в 10 с) — вынесено для теста.
+fn daemon_down_log_due_at(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= 10_000
+}
+
 /// Первый владелец (легаси-статусы) или пустая строка.
 pub fn guard_owner_id() -> String {
     GUARD_OWNERS
@@ -175,7 +193,12 @@ fn daemon_state() -> serde_json::Value {
     match crate::channel_endpoints::DaemonClient::open().and_then(|c| c.state()) {
         Ok(v) => v,
         Err(e) => {
-            log::warn!("[Канал] состояние демона недоступно: {}", e);
+            let now = now_ms();
+            let last = DAEMON_DOWN_LOG_MS.load(Ordering::Relaxed);
+            if daemon_down_log_due_at(last, now) {
+                DAEMON_DOWN_LOG_MS.store(now, Ordering::Relaxed);
+                log::warn!("[Канал] состояние демона недоступно: {}", e);
+            }
             serde_json::Value::Null
         }
     }
@@ -4734,5 +4757,26 @@ mod paid_channel_tests {
         assert_eq!(refresh_channel_exclude_from(&domains), Ok(1));
         let exclude = std::fs::read_to_string(lists.join("channel-exclude.txt")).unwrap();
         assert!(exclude.contains("node.exclude.example"), "{}", exclude);
+    }
+
+    /// Инцидент 28.12: троттлинг лога недоступности демона — не чаще раза в 10 с
+    /// (было 3-5 строк в секунду = 700+ строк в минуту).
+    #[test]
+    fn daemon_down_log_throttled_to_once_per_10s() {
+        assert!(daemon_down_log_due_at(0, 1_000_000));
+        assert!(!daemon_down_log_due_at(1_000_000, 1_000_500));
+        assert!(!daemon_down_log_due_at(1_000_000, 1_009_999));
+        assert!(daemon_down_log_due_at(1_000_000, 1_010_000));
+        assert!(daemon_down_log_due_at(1_000_000, 1_020_000));
+    }
+
+    /// Инцидент 28.12: ensure_daemon обязан возвращать Ok, когда демон уже
+    /// жив (мок-демон поднят), и не троттлить живой путь.
+    #[test]
+    fn ensure_daemon_ok_when_mock_daemon_alive() {
+        let _s = Sandbox::new("ensure-daemon");
+        mock_daemon();
+        crate::channel_endpoints::ensure_daemon().expect("живой мок-демон => Ok");
+        crate::channel_endpoints::ensure_daemon().expect("повторный вызов живого демона => Ok");
     }
 }

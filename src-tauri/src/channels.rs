@@ -425,6 +425,9 @@ pub fn load_state() -> Value {
 /// `save_state` больше нет: два писателя одного `channels.json` — это и был
 /// split-brain (Тикет 6).
 pub(crate) fn daemon() -> Result<crate::channel_endpoints::DaemonClient, String> {
+    // Инцидент 28.12: лениво поднимаем демон перед первой командой канала
+    // (троттлинг попыток внутри ensure_daemon — не чаще раза в 5 с).
+    crate::channel_endpoints::ensure_daemon()?;
     crate::channel_endpoints::DaemonClient::open()
 }
 
