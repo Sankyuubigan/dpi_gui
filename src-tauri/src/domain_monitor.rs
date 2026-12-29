@@ -126,15 +126,14 @@ pub fn read_mode() -> MonitorMode {
 
 /// Реаниматор (PRP 10.11.26): включён ли. Config-ключ `media_reanim_mode`,
 /// дефолт «on»; тумблер двухпозиционный — всё, кроме «off», трактуем как «on».
+///
+/// 29.12.26 — фича ВРЕМЕННО СКРЫТА И ОТКЛЮЧЕНА по просьбе владельца
+/// («пока не нужна»): тумблер убран из настроек, а `read_reanim_mode` всегда
+/// `false` — старый `media_reanim_mode: "on"` в config.json больше не
+/// включает реаниматор. Вернуть прежнее чтение config, когда фичу включим.
 pub fn read_reanim_mode() -> bool {
-    let raw = match crate::config::read_config() {
-        Ok(v) => v
-            .get("media_reanim_mode")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string()),
-        Err(_) => None,
-    };
-    raw.as_deref() != Some("off")
+    let _ = crate::config::read_config();
+    false
 }
 
 /// Строка фильтра WinDivert — ровно одна функция сборки (SSOT).
