@@ -44,7 +44,24 @@ const stringsXmlPath = path.join(
 
 const EXPECTED_APP_ID = "org.localnote.helper";
 const EXPECTED_MIN_SDK = 29;
-const EXPECTED_LABEL = "LocalNote";
+const EXPECTED_LABEL = "Combo Channels";
+
+// Пресеты иконки приложения (SSOT — src-tauri/app-icons/presets.json) и их
+// Android-отражение: activity-alias `.AppIcon<Id>` в AndroidManifest.xml,
+// mipmap-* (legacy + adaptive foreground) и adaptive-icon XML.
+const appIconsDir = path.join(root, "src-tauri", "app-icons");
+const presetsJsonPath = path.join(appIconsDir, "presets.json");
+const manifestXmlPath = path.join(
+  androidProjectDir,
+  "app",
+  "src",
+  "main",
+  "AndroidManifest.xml",
+);
+const androidResDir = path.join(androidProjectDir, "app", "src", "main", "res");
+const ANDROID_MIPMAP_DENSITIES = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+const PRESET_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const ANDROID_ALIAS_RE = /^\.[A-Za-z][A-Za-z0-9_]*$/;
 
 // Нативные библиотеки, без которых APK Hydra неработоспособен:
 // libhydra_lib.so — мобильный entrypoint (src-tauri/src/lib.rs, crate hydra_lib);
@@ -155,6 +172,126 @@ function verifyGeneratedProject() {
 
   info(
     `gen/android OK: applicationId=${EXPECTED_APP_ID}, label=${EXPECTED_LABEL}, minSdk=${EXPECTED_MIN_SDK}`,
+  );
+  verifyAppIconAliases();
+}
+
+/**
+ * Fail-closed сверка пресетов иконки: presets.json ↔ AndroidManifest.xml
+ * (activity-alias .AppIcon<Id>, ровно один enabled и это default; у
+ * .MainActivity НЕТ launcher-фильтра) ↔ mipmap-* / adaptive-icon XML ↔ .ico.
+ * Дрейф ловится до сборки: сломанный alias = приложение без иконки в лаунчере.
+ */
+function verifyAppIconAliases() {
+  if (!fs.existsSync(presetsJsonPath)) fail(`не найден ${presetsJsonPath}`);
+  let presets;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(presetsJsonPath, "utf8"));
+    presets = parsed.presets;
+  } catch (e) {
+    fail(`presets.json не разобран: ${e.message}`);
+  }
+  if (!Array.isArray(presets) || presets.length === 0) {
+    fail("presets.json: пустой список presets");
+  }
+  const ids = new Set();
+  let defaultCount = 0;
+  for (const p of presets) {
+    if (!PRESET_ID_RE.test(p.id || "")) fail(`presets.json: невалидный id ${JSON.stringify(p.id)}`);
+    if (ids.has(p.id)) fail(`presets.json: дубль id ${p.id}`);
+    ids.add(p.id);
+    if (!ANDROID_ALIAS_RE.test(p.android_alias || "")) {
+      fail(`presets.json: невалидный android_alias у ${p.id}: ${JSON.stringify(p.android_alias)}`);
+    }
+    if (p.is_default) defaultCount++;
+  }
+  if (defaultCount !== 1) fail(`presets.json: ровно один is_default, сейчас ${defaultCount}`);
+
+  if (!fs.existsSync(manifestXmlPath)) fail(`не найден ${manifestXmlPath}`);
+  const manifest = fs.readFileSync(manifestXmlPath, "utf8");
+
+  const mainActivity = manifest.match(
+    /<activity\b[^>]*android:name="\.MainActivity"[\s\S]*?(?:\/>|<\/activity>)/,
+  );
+  if (!mainActivity) fail("манифест: не найден .MainActivity");
+  if (mainActivity[0].includes("android.intent.category.LAUNCHER")) {
+    fail(
+      ".MainActivity имеет LAUNCHER-фильтр — приложение покажет ДВА ярлыка; " +
+        "лаунчер-точки только у activity-alias .AppIcon<Id>",
+    );
+  }
+
+  // Alias'ы парсим до закрывающего тега целиком: внутри <intent-filter> есть
+  // самозакрывающиеся <action/>…, ленивый обрыв на первом "/>" ломал блок.
+  const aliasBlocks = [...manifest.matchAll(/<activity-alias\b[\s\S]*?<\/activity-alias>/g)].map(
+    (m) => m[0],
+  );
+  const aliasByName = new Map();
+  for (const block of aliasBlocks) {
+    const nameMatch = block.match(/android:name="([^"]+)"/);
+    if (nameMatch) aliasByName.set(nameMatch[1], block);
+  }
+  const colorsPath = path.join(androidResDir, "values", "colors.xml");
+  if (!fs.existsSync(colorsPath)) fail(`не найден ${colorsPath}`);
+  const colorsXml = fs.readFileSync(colorsPath, "utf8");
+
+  let enabledCount = 0;
+  for (const p of presets) {
+    const alias = p.android_alias;
+    const block = aliasByName.get(alias);
+    if (!block) fail(`манифест: нет activity-alias ${alias} для пресета ${p.id}`);
+    if (!block.includes('android:targetActivity=".MainActivity"')) {
+      fail(`alias ${alias}: targetActivity должен быть .MainActivity`);
+    }
+    if (!block.includes('android:exported="true"')) fail(`alias ${alias}: нужен exported="true"`);
+    const iconRes = (block.match(/android:icon="@mipmap\/([^"]+)"/) || [])[1];
+    const expectedIcon = `ic_launcher_${p.id}`;
+    if (iconRes !== expectedIcon) {
+      fail(`alias ${alias}: icon=@mipmap/${iconRes || "(нет)"}, ожидался @mipmap/${expectedIcon}`);
+    }
+    if (!block.includes('<category android:name="android.intent.category.LAUNCHER"')) {
+      fail(`alias ${alias}: нет LAUNCHER intent-filter`);
+    }
+    const enabled = /android:enabled="true"/.test(block);
+    if (enabled) enabledCount++;
+    if (enabled !== Boolean(p.is_default)) {
+      fail(
+        `alias ${alias}: enabled=${enabled}, а is_default=${Boolean(p.is_default)} ` +
+          `(включённым обязан быть ровно default-пресет)`,
+      );
+    }
+    for (const density of ANDROID_MIPMAP_DENSITIES) {
+      for (const suffix of ["", "_foreground"]) {
+        const file = path.join(androidResDir, `mipmap-${density}`, `${expectedIcon}${suffix}.png`);
+        if (!fs.existsSync(file)) fail(`нет mipmap: ${file}`);
+      }
+    }
+    const adaptivePath = path.join(androidResDir, "mipmap-anydpi-v26", `${expectedIcon}.xml`);
+    if (!fs.existsSync(adaptivePath)) fail(`нет adaptive-icon: ${adaptivePath}`);
+    const adaptiveXml = fs.readFileSync(adaptivePath, "utf8");
+    if (!adaptiveXml.includes(`@color/ic_launcher_${p.id}_background`)) {
+      fail(`${adaptivePath}: не ссылается на @color/ic_launcher_${p.id}_background`);
+    }
+    if (!adaptiveXml.includes(`@mipmap/${expectedIcon}_foreground`)) {
+      fail(`${adaptivePath}: не ссылается на @mipmap/${expectedIcon}_foreground`);
+    }
+    if (!colorsXml.includes(`name="ic_launcher_${p.id}_background"`)) {
+      fail(`colors.xml: нет цвета ic_launcher_${p.id}_background`);
+    }
+    const icoPath = path.join(appIconsDir, `${p.id}.ico`);
+    if (!fs.existsSync(icoPath)) fail(`нет .ico для Windows-ярлыков: ${icoPath}`);
+  }
+  if (enabledCount !== 1) {
+    fail(`включённых alias'ов ${enabledCount}, ожидался ровно 1`);
+  }
+  for (const name of aliasByName.keys()) {
+    if (name.startsWith(".AppIcon") && !presets.some((p) => p.android_alias === name)) {
+      fail(`манифест: неизвестный alias ${name} (нет в presets.json)`);
+    }
+  }
+  info(
+    `app-icons OK: пресетов ${presets.length}, alias'ов ${aliasByName.size}, ` +
+      `включён ${presets.find((p) => p.is_default).android_alias}`,
   );
 }
 
@@ -564,6 +701,7 @@ if (require.main !== module) {
     androidConfig,
     expectedVersionCode,
     verifyGeneratedProject,
+    verifyAppIconAliases,
     verifyTauriProperties,
     findSigningProperties,
     listZipEntryNames,

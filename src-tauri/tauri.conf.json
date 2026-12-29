@@ -34,7 +34,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../bin": "bin"
+      "../bin": "bin",
+      "app-icons": "app-icons"
     },
     "windows": {
       "certificateThumbprint": null,

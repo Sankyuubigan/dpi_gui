@@ -1,0 +1,40 @@
+{
+  "presets": [
+    {
+      "id": "default",
+      "label": "Hydra",
+      "is_default": true,
+      "android_alias": ".AppIconDefault"
+    },
+    {
+      "id": "neon",
+      "label": "Neon",
+      "is_default": false,
+      "android_alias": ".AppIconNeon"
+    },
+    {
+      "id": "dark",
+      "label": "Dark",
+      "is_default": false,
+      "android_alias": ".AppIconDark"
+    },
+    {
+      "id": "mono",
+      "label": "Mono",
+      "is_default": false,
+      "android_alias": ".AppIconMono"
+    },
+    {
+      "id": "classic",
+      "label": "Classic",
+      "is_default": false,
+      "android_alias": ".AppIconClassic"
+    },
+    {
+      "id": "kraken",
+      "label": "Kraken",
+      "is_default": false,
+      "android_alias": ".AppIconKraken"
+    }
+  ]
+}

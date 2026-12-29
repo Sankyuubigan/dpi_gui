@@ -15,10 +15,17 @@
 //! `cargo:android_library_path`). Фасад на мобильном запускает in-process
 //! proxy-only ядро (mihomo через JNI, без VpnService) и отдаёт статус канала.
 
+// Каталог пресетов иконки приложения (SSOT — app-icons/presets.json): тот же
+// файл модуля компилируется и в desktop-бинарь main.rs.
+mod app_icon_presets;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(plugin_proxy_channels::init())
+        // Выбор иконки лаунчера Android (activity-alias пресетов через JNI
+        // org.appicon.AppIconHelper; на Windows этот же код — в main.rs).
+        .plugin(plugin_app_icon::init(app_icon_presets::config()))
         .run(tauri::generate_context!())
         .expect("error while running Hydra mobile application");
 }

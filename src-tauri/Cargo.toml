@@ -33,6 +33,10 @@ tauri = { version = "2.0.0", features = ["unstable"] }
 # на desktop и честный статус supported:false на мобильном + Android-модуль
 # (build.rs плагина подключает `.android_path("android")`).
 plugin-proxy-channels = { path = "../../cross-app-plugins/plugin-proxy-channels" }
+# Выбор иконки приложения (desktop: окно/таскбар/ярлыки .lnk; Android: alias
+# лаунчера): нейтральный плагин, каталог пресетов задаёт хост
+# (src/app_icon_presets.rs, SSOT — app-icons/presets.json).
+plugin-app-icon = { path = "../../cross-app-plugins/plugin-app-icon" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"

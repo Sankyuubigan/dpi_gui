@@ -7,4 +7,12 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <!-- app-icons:begin (scripts/app-icons-gen.py) -->
+    <color name="ic_launcher_default_background">#000000</color>
+    <color name="ic_launcher_neon_background">#000000</color>
+    <color name="ic_launcher_dark_background">#020304</color>
+    <color name="ic_launcher_mono_background">#000000</color>
+    <color name="ic_launcher_classic_background">#FFFFFF</color>
+    <color name="ic_launcher_kraken_background">#FFFFFF</color>
+    <!-- app-icons:end -->
 </resources>

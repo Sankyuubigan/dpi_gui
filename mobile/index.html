@@ -278,13 +278,13 @@
       }
       .notice.ok { background: #10281b; border-color: rgba(34,197,94,.5); color: #bbf7d0; }
       .notice.err { background: #2a1218; border-color: #7f2934; color: #fecaca; }
-      /* ---------- Нижняя навигация (ровно 3 вкладки) ---------- */
+      /* ---------- Нижняя навигация (ровно 4 вкладки) ---------- */
       .tabbar {
         position: fixed;
         left: 0; right: 0; bottom: 0;
         z-index: 30;
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(4, 1fr);
         gap: 6px;
         padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
         background: rgba(11, 13, 18, .97);
@@ -307,6 +307,23 @@
       }
       .tab .tab-ico { font-size: 17px; line-height: 1; }
       .tab.active { background: #1b2231; color: var(--text); box-shadow: inset 0 0 0 1px #33405a; }
+      /* ---------- Иконка приложения (plugin-app-icon) ---------- */
+      .icon-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+      .icon-card {
+        display: grid;
+        justify-items: center;
+        gap: 6px;
+        padding: 10px 8px;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: var(--card-2);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .icon-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: #14202f; }
+      .icon-img { width: 64px; height: 64px; border-radius: 14px; }
+      .icon-state { font-size: 11px; font-weight: 400; color: var(--muted); min-height: 14px; }
     </style>
   </head>
   <body>
@@ -489,6 +506,16 @@
           пакетом поверх текущей.
         </p>
       </section>
+
+      <!-- ===================== Настройки (иконка приложения) ===================== -->
+      <section class="panel" id="panel-settings" hidden>
+        <div class="card">
+          <h2 class="sec">Иконка приложения</h2>
+          <p class="hint" id="iconHint">Читаю список иконок…</p>
+          <div class="icon-grid" id="iconGrid"></div>
+          <p class="line" id="iconReport"></p>
+        </div>
+      </section>
     </main>
 
     <div id="notice" class="notice" hidden></div>
@@ -497,6 +524,7 @@
       <button class="tab active" data-tab="channels" aria-selected="true"><span class="tab-ico">▤</span><span>Каналы</span></button>
       <button class="tab" data-tab="logs" aria-selected="false"><span class="tab-ico">≡</span><span>Логи</span></button>
       <button class="tab" data-tab="updates" aria-selected="false"><span class="tab-ico">⟳</span><span>Обновления</span></button>
+      <button class="tab" data-tab="settings" aria-selected="false"><span class="tab-ico">⚙</span><span>Настройки</span></button>
     </nav>
 
     <script>
@@ -504,7 +532,8 @@
         "use strict";
 
         const PLUGIN = "plugin:proxy-channels|";
-        const TABS = ["channels", "logs", "updates"];
+        const ICON_PLUGIN = "plugin:app-icon|";
+        const TABS = ["channels", "logs", "updates", "settings"];
         const LOG_INTERVAL_MS = 2000;
         const APP_LIST_LIMIT = 60;
 
@@ -521,6 +550,9 @@
           logsBusy: false,
           dpi: null,
           appQuery: "",
+          iconList: null,
+          iconReport: null,
+          iconBusy: null,
         };
 
         const byId = (id) => document.getElementById(id);
@@ -630,6 +662,7 @@
             refreshVpn();
           }
           if (name === "updates") renderUpdates();
+          if (name === "settings") loadIconSettings();
         }
 
         /* ---------- Статус режима ---------- */
@@ -1678,6 +1711,118 @@
           }
         }
 
+        /* ---------- Иконка приложения (plugin-app-icon) ---------- */
+        function iconApi() {
+          if (window.__appIcon) return window.__appIcon;
+          const t = window.__TAURI__;
+          const core = t && t.core;
+          if (!core || typeof core.invoke !== "function") return null;
+          return {
+            list: function () { return core.invoke(ICON_PLUGIN + "app_icon_list"); },
+            get: function () { return core.invoke(ICON_PLUGIN + "app_icon_get"); },
+            set: function (id) { return core.invoke(ICON_PLUGIN + "app_icon_set", { id: String(id) }); },
+          };
+        }
+
+        const ICON_SURFACE_LABELS = {
+          window: "Окно",
+          shortcuts: "Ярлыки",
+          pinned_taskbar: "Закреплённая панель",
+          launcher: "Лаунчер",
+        };
+        const ICON_REASON_LABELS = {
+          launcher_refresh_delayed: "лаунчер обновит не сразу",
+          alias_not_configured: "alias не объявлен в манифесте",
+          not_supported_on_platform: "не поддерживается на платформе",
+          pinned_taskbar_manual: "перекрепить вручную",
+        };
+
+        function iconStatusLine(report) {
+          if (!report || !Array.isArray(report.surfaces) || !report.surfaces.length) return "";
+          return report.surfaces
+            .map(function (s) {
+              let text =
+                (ICON_SURFACE_LABELS[s.surface] || s.surface) + ": " +
+                (s.status === "applied" ? "✓" : s.status === "failed" ? "✗" : "—");
+              if (s.reason) text += " " + (ICON_REASON_LABELS[s.reason] || s.reason);
+              if (s.detail) text += " (" + s.detail + ")";
+              return text;
+            })
+            .join(" · ");
+        }
+
+        function renderIconSettings() {
+          const list = state.iconList;
+          const grid = byId("iconGrid");
+          const rep = byId("iconReport");
+          if (!list || !grid) return;
+          grid.textContent = "";
+          if (!list.supported) {
+            rep.textContent = "Выбор иконки не сконфигурирован.";
+            return;
+          }
+          for (const preset of list.presets || []) {
+            const active = state.iconReport && state.iconReport.active_id === preset.id;
+            const busy = state.iconBusy === preset.id;
+            grid.append(
+              h(
+                "button",
+                {
+                  class: "icon-card" + (active ? " active" : ""),
+                  onclick: function () { chooseIcon(preset.id); },
+                },
+                h("img", { class: "icon-img", src: preset.preview_src, alt: preset.label }),
+                h("span", { class: "icon-name", text: preset.label || preset.id }),
+                h("span", { class: "icon-state", text: active ? "Текущая" : busy ? "Применяется…" : "" })
+              )
+            );
+          }
+          rep.textContent = iconStatusLine(state.iconReport);
+        }
+
+        async function loadIconSettings() {
+          const api = iconApi();
+          const grid = byId("iconGrid");
+          const hint = byId("iconHint");
+          const rep = byId("iconReport");
+          if (!api) {
+            hint.textContent = "Команды доступны только внутри приложения.";
+            grid.textContent = "";
+            rep.textContent = "";
+            return;
+          }
+          try {
+            state.iconList = await api.list();
+            state.iconReport = await api.get();
+            hint.textContent =
+              (state.iconList.notes && state.iconList.notes.join(" ")) ||
+              "Выберите иконку — лаунчер обновит её не сразу.";
+            renderIconSettings();
+          } catch (e) {
+            hint.textContent = "Не удалось прочитать список иконок: " + errText(e);
+            grid.textContent = "";
+          }
+        }
+
+        async function chooseIcon(id) {
+          if (state.iconBusy) return;
+          if (state.iconReport && state.iconReport.active_id === id) return;
+          const api = iconApi();
+          if (!api) return;
+          state.iconBusy = id;
+          renderIconSettings();
+          try {
+            state.iconReport = await api.set(id);
+            ok("Иконка применена. Лаунчер может обновить её с задержкой.");
+          } catch (e) {
+            fail("Не удалось применить иконку", e);
+            try { state.iconReport = await api.get(); } catch (e2) { /* отчёт останется прежним */ }
+          } finally {
+            state.iconBusy = null;
+            renderIconSettings();
+          }
+        }
+
         /* ---------- Привязка событий ---------- */
         function wire() {
           for (const btn of document.querySelectorAll(".tab[data-tab]")) {
@@ -1688,6 +1833,7 @@
             refreshVpn();
             if (state.tab === "logs") loadLogs();
             if (state.tab === "updates") renderUpdates();
+            if (state.tab === "settings") loadIconSettings();
           });
           byId("btnRefreshCh").addEventListener("click", function () {
             refreshChannels();

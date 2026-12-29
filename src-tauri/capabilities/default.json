@@ -15,6 +15,7 @@
     "dialog:allow-confirm",
     "shell:allow-open",
     "logs:default",
+    "app-icon:default",
     "allow-init-app",
     "allow-get-config",
     "allow-save-config",

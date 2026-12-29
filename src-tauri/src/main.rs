@@ -4,6 +4,8 @@ mod branding;
 mod autostart;
 mod config;
 mod atomic_file;
+// Каталог пресетов иконки приложения (SSOT — app-icons/presets.json).
+mod app_icon_presets;
 // ACL-страховка: main.rs ↔ build.rs ↔ capabilities сверяются тестом
 // (расхождение = молчаливый отказ команды в рантайме, инцидент 22.12.26).
 mod acl_check;
@@ -1312,6 +1314,9 @@ fn main() {
     // на каждый redraw) захламлял вкладку «Логи». Наши строки — INFO и выше.
     log::set_max_level(log::LevelFilter::Info);
     tauri::Builder::default()
+        // Выбор иконки приложения: WM_SETICON (окно/панель задач) + ярлыки
+        // .lnk (фоновая сверка при старте), команды app_icon_list/get/set.
+        .plugin(plugin_app_icon::init(app_icon_presets::config()))
         .plugin(plugin_log_collector::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
