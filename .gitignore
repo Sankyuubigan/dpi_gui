@@ -33,3 +33,23 @@
 # Служебное состояние agent-tools consult (не коммитить)
 /.consult_state.json
 .codemap/
+
+# TypeScript/Vite артефакты сборки: tsc-компиляция tsconfig.node.json и т.п.
+# vite.config.js ОБЯЗАТЕЛЬНО игнорировать: Vite резолвит vite.config.js РАНЬШЕ
+# vite.config.ts — stale-копия молча перекрывала исходник (prod-guard из
+# vite.config.ts не выполнялся; найдено и удалено 29.12.26).
+*.tsbuildinfo
+/vite.config.js
+/vite.config.d.ts
+
+# Логи/хвосты сборки в корне
+/build_err.txt
+/build_out.txt
+/build_*.log
+
+# Отчёты спецу (agent-tools consult) — черновики, не часть репозитория
+/report.md
+/report_full.md
+
+# Сырые оригиналы иконок владельца (SSOT — app-icons/sources/<id>.png)
+/src-tauri/app-icons/sources/_originals/
